@@ -123,9 +123,9 @@ export interface PlayerStats {
   readonly sessionAgeMs: number;
 
   // ── Quality ─────────────────────────────────────────────────
-  /** Current track bitrate (bps). */
+  /** Catalog bitrate recorded for video (bps), not measured; initially 0. A quality switch without bitrate retains the previous value. */
   readonly currentBitrate: number;
-  /** Current video resolution. null before catalog received. */
+  /** Latest catalog width and height recorded for video, not measured; null until declared. Missing dimensions retain the previous value. */
   readonly currentResolution: { width: number; height: number } | null;
   /** Current video codec string. null before catalog received. */
   readonly currentVideoCodec: string | null;

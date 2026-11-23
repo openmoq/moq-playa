@@ -154,7 +154,7 @@ export interface RecoveryCallbacks {
  *
  * `max(adaptive, static)`: the adaptive component is the video pipeline's
  * effective gap timeout (arrival-jitter EMA); the static floor is 200 ms,
- * or 50 ms when the WebTransport handshake RTT is under 5 ms (LAN/loopback).
+ * or 50 ms when the transport setup time is under 5 ms (LAN/loopback).
  */
 export function computePlaybackDelayUs(
   effectiveGapTimeoutUs: number | undefined,

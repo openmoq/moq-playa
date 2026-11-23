@@ -48,8 +48,10 @@ export interface WebTransportLike {
   readonly protocol?: string;
 
   /**
-   * QUIC handshake RTT in milliseconds. Set by the transport factory.
-   * Used by the startup buffer to classify network conditions.
+   * Milliseconds from constructing the transport to its being ready: the
+   * connection setup time, including the QUIC and TLS handshakes and the
+   * session request. Not a round-trip time sample. Set by the transport
+   * factory; the player uses it to choose its render cushion floor.
    */
   readonly handshakeRttMs?: number;
 

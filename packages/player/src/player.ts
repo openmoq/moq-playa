@@ -1307,7 +1307,7 @@ export class MoqtPlayer {
   /** Injectable clock for playback timing (microseconds). */
   private readonly clock: ClockSource;
 
-  /** QUIC handshake RTT — used for startup buffer network classification. */
+  /** Transport connection setup time (construction to ready), not a round-trip time; sets the render cushion floor. */
   private _handshakeRttMs: number | undefined;
 
 
