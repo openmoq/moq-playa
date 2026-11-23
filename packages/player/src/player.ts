@@ -167,6 +167,7 @@ import { computePlaybackDelayUs,
   handlePipelineCommand as doPipelineCommand,
   handlePipelineEvent as doPipelineEvent,
   handleRecoveryAction as doRecoveryAction,
+  videoDecoderQueueDepth,
   type TrackInfo,
 } from './player-pipeline.js';
 import {
@@ -965,6 +966,8 @@ export class MoqtPlayer {
     owner: NonNullable<MoqtPlayer['videoPayloadMeasurement']>['owner'];
     cadence: LocGroupCadence;
   } | null = null;
+  /** Stats retain the last source duration independently of adaptation's active input lifetime. */
+  private videoBufferCadence: { track: string; durationUs: number } | null = null;
   /** Group-count buffer depth remains an approximation, with a two-second fallback. */
   private get estimatedGopDurationUs(): number {
     const current = this.videoGroupCadence;
@@ -2795,6 +2798,7 @@ export class MoqtPlayer {
     } catch { /* Optional adapter measurements cannot break the stats getter. */ }
     return Object.freeze({
       ...this._stats.snapshot(locGauges),
+      ...this.readBufferDepths(),
       currentLatencyMs: captureTimestampAgeMs ?? 0,
       captureTimestampAgeMs,
       videoPlaybackQuality,
@@ -2802,6 +2806,27 @@ export class MoqtPlayer {
       videoPresentationObservation: this.readVideoPresentationObservation(),
       ...(this.audioTimingMapped ? { avSkewMs: null, avSkewEwmaMs: null } : {}),
     });
+  }
+
+  private videoBufferDurationUs(): number | null {
+    const selected = this._selection.video, measured = this.videoBufferCadence;
+    return measured && selected && measured.track === identityKey(selected.namespaceFields, selected.name)
+      ? measured.durationUs : null;
+  }
+
+  /** Buffer depths at read time. Reads only: no smoothing, measurement or cadence state advances. */
+  private readBufferDepths(): Pick<PlayerStats, 'videoBufferDepth' | 'audioBufferDepth' | 'videoDecoderQueueDepth'> {
+    let aheadUs: number | null = null;
+    try { aheadUs = this.mediaSource?.getBufferAheadUs?.() ?? null; }
+    catch { /* Optional adapter measurements cannot break the stats getter. */ }
+    const elementS = aheadUs !== null && Number.isFinite(aheadUs) && aheadUs >= 0 ? aheadUs / 1_000_000 : 0;
+    const video = this.videoPipeline, durationUs = this.videoBufferDurationUs() ?? 0;
+    return {
+      videoBufferDepth: video ? video.bufferedGroupCount * durationUs / 1_000_000
+        : this._selection.video ? elementS : 0,
+      audioBufferDepth: !this.audioPipeline && this._selection.audio ? elementS : 0,
+      videoDecoderQueueDepth: videoDecoderQueueDepth(this.videoCommandDispatcher()) ?? 0,
+    };
   }
 
   /**
@@ -11142,6 +11167,7 @@ export class MoqtPlayer {
       this.subgroupStreams.clear();
       this.mseCompletions = null;
       this.videoPipeline = null;
+      this.videoBufferCadence = null;
       this.audioPipeline = null;
       this.syncController = null;
       this.recoveryController = null;
@@ -15715,6 +15741,8 @@ export class MoqtPlayer {
     }
     // An explicitly dependent start cannot establish an independently playable Group.
     current.cadence.observe(BigInt(obj.groupId), headers.videoFrameMarking?.independent === false ? {} : headers);
+    const durationUs = current.cadence.durationUs;
+    if (durationUs !== null) this.videoBufferCadence = { track: owner.sourceKey, durationUs };
   }
 
   /** Retire receipts captured before a whole-output reset without changing media policy. */

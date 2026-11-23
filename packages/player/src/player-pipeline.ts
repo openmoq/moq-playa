@@ -21,7 +21,7 @@ import type {
 } from '@openmoq/playback';
 import type { FrameOutputAdapters, MoqtPlayerConfig } from './config.js';
 import type { CatalogTrack } from '@openmoq/msf';
-import type { MediaSourceLike } from './interfaces.js';
+import type { MediaSourceLike, VideoDecoderLike } from './interfaces.js';
 import { CommandDispatcher, type ConfiguredDecoder } from './command-dispatcher.js';
 import type { LoggerLike } from './logger.js';
 import type { LocDiagnosticKind } from './stats.js';
@@ -163,6 +163,15 @@ export function computePlaybackDelayUs(
   const staticDelayUs = handshakeRttMs !== undefined && handshakeRttMs < 5
     ? 50_000 : 200_000;
   return Math.max(effectiveGapTimeoutUs ?? 0, staticDelayUs);
+}
+
+/** The video decoder each dispatcher feeds, for reading its queue depth. */
+const dispatcherVideoDecoders = new WeakMap<CommandDispatcher, VideoDecoderLike>();
+
+/** Current decode queue depth of the dispatcher's video decoder; null without one. */
+export function videoDecoderQueueDepth(dispatcher: CommandDispatcher | null): number | null {
+  const decoder = dispatcher ? dispatcherVideoDecoders.get(dispatcher) : undefined;
+  return decoder ? decoder.queueDepth : null;
 }
 
 // ─── createPipelines ─────────────────────────────────────────────────
@@ -312,6 +321,7 @@ export function createPipelines(
       getPlaybackDelayUs: () =>
         renderCushion?.update(videoPipeline?.effectiveGapTimeoutUs) ?? cushionFloorUs,
     }));
+    if (videoDecoder) dispatcherVideoDecoders.set(commandDispatcher, videoDecoder);
   }
 
   // ── LOC video pipeline ─────────────────────────────────────────

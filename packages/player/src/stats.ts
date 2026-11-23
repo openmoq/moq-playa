@@ -85,7 +85,7 @@ export interface TTFFBreakdown {
 /**
  * Aggregate player statistics — polled snapshot of QoE metrics.
  *
- * Returned by player.stats as a plain frozen object. Deferred buffer depths and drop counters retain their numeric defaults.
+ * Returned by player.stats as a plain frozen object. Drop counters retain their numeric defaults.
  * Capture timestamp age is nullable; its legacy numeric alias uses zero
  * when unavailable.
  *
@@ -146,11 +146,17 @@ export interface PlayerStats {
   readonly videoPlaybackQuality?: Readonly<VideoPlaybackQualityStats> | null;
 
   // ── Buffer ──────────────────────────────────────────────────
-  /** Latest reported video buffer depth (seconds). */
+  /** Video buffer depth at read time (seconds). WebCodecs path: buffered groups
+   * times the retained duration of the most recently measured track, across carrier
+   * and player state changes. Only that track's duration is kept; other tracks,
+   * including a previously measured track selected again, read 0 until measurable.
+   * Media element path: playable buffer ahead. 0 without either. */
   readonly videoBufferDepth: number;
-  /** Latest reported audio buffer depth (seconds). */
+  /** Audio buffer depth at read time (seconds): the media element's playable
+   * buffer ahead of the playhead, which spans every source buffer. 0 on the
+   * WebCodecs path, which has no audio depth measurement. */
   readonly audioBufferDepth: number;
-  /** Latest reported video decoder queue depth (frames). */
+  /** Video decoder queue depth at read time (frames); 0 without a WebCodecs video decoder. */
   readonly videoDecoderQueueDepth: number;
 
   // ── Network (§10.2.1.1 Object Status) ──────────────────────
@@ -623,7 +629,7 @@ export class StatsAccumulator {
       framesRendered: this._framesRendered,
       dropRatio,
 
-      // Buffer (deferred: Item 7)
+      // Buffer depths are measured by the player, which overlays them at read time.
       videoBufferDepth: 0,
       audioBufferDepth: 0,
       videoDecoderQueueDepth: 0,

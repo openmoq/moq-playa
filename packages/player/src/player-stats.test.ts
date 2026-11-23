@@ -1,15 +1,21 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SyncController } from '@openmoq/playback';
 import { MoqtPlayer } from './player.js';
-import type { MediaSourceLike } from './interfaces.js';
+import type { MediaSourceLike, VideoDecoderLike } from './interfaces.js';
 import type { StatsAccumulator } from './stats.js';
+import { createPipelines } from './player-pipeline.js';
+import type { CommandDispatcher } from './command-dispatcher.js';
+import type { MoqtPlayerConfig } from './config.js';
 
 const players: MoqtPlayer[] = [];
 afterEach(async () => { for (const player of players.splice(0)) await player.destroy(); });
 function makePlayer() {
   const player = new MoqtPlayer({ url: 'https://relay.example.com/moq', namespace: 'stats', createTransport: vi.fn() });
   players.push(player);
-  const state = player as unknown as { syncController: SyncController | null; mediaSource: MediaSourceLike | null; _stats: StatsAccumulator };
+  const state = player as unknown as { syncController: SyncController | null; mediaSource: MediaSourceLike | null; _stats: StatsAccumulator;
+    // Narrow reach into the selection and the live LOC graph the stats getter reads.
+    _selection: { video: object | null; audio: object | null }; videoPipeline: { bufferedGroupCount: number } | null;
+    audioPipeline: object | null; commandDispatcher: CommandDispatcher | null };
   return { player, state };
 }
 function source() {
@@ -81,4 +87,46 @@ it('copies named playback-quality properties from a valid accessor adapter', () 
   total = 400;
   expect(snapshot?.totalVideoFrames).toBe(300);
   expect(player.stats.videoPlaybackQuality?.totalVideoFrames).toBe(400);
+});
+
+
+describe('player stats buffer depths', () => {
+  it('reports the media element buffer ahead for media it owns', () => {
+    const { player, state } = makePlayer();
+    let aheadUs: number | null = 1_500_000;
+    state.mediaSource = { ...source(), getBufferAheadUs: () => aheadUs };
+    expect(player.stats).toMatchObject({ videoBufferDepth: 0, audioBufferDepth: 0 });
+    state._selection = { ...state._selection, video: {}, audio: {} };
+    expect(player.stats).toMatchObject({ videoBufferDepth: 1.5, audioBufferDepth: 1.5, videoDecoderQueueDepth: 0 });
+    aheadUs = null;
+    expect(player.stats).toMatchObject({ videoBufferDepth: 0, audioBufferDepth: 0 });
+    state.mediaSource = { ...source(), getBufferAheadUs: () => { throw new Error('detached'); } };
+    expect(player.stats).toMatchObject({ videoBufferDepth: 0, audioBufferDepth: 0 });
+  });
+
+  it('reports the WebCodecs group estimate and the live decoder queue', () => {
+    const { player, state } = makePlayer();
+    state._selection = { ...state._selection, video: {}, audio: {} };
+    state.mediaSource = { ...source(), getBufferAheadUs: () => 9_000_000 };
+    state.videoPipeline = { bufferedGroupCount: 3 };
+    state.audioPipeline = {};
+    // Buffered groups have no depth measurement until their duration is known.
+    expect(player.stats).toMatchObject({ videoBufferDepth: 0, audioBufferDepth: 0 });
+    const decoder = { configure: vi.fn(), decode: vi.fn(), flush: vi.fn(async () => {}), reset: vi.fn(), destroy: vi.fn(),
+      queueDepth: 4, onFrame: null, onError: null } satisfies VideoDecoderLike;
+    const pipelines = createPipelines({ url: 'https://relay.example.com/moq', namespace: 'stats', createTransport: vi.fn(),
+      gapTimeoutMs: 500, driftThresholdMs: 30, maxBufferDepth: 60, lateFrameThresholdMs: 100, maxConsecutiveGaps: 5, maxDecodeErrors: 10,
+      createVideoDecoder: () => decoder, createRenderer: () => ({ onFirstFrame: null, onFrameRendered: null, onStall: null, enqueue: vi.fn(), flush: vi.fn(), destroy: vi.fn() }),
+    } as MoqtPlayerConfig, { now: () => 0 }, { video: { codec: 'avc1.64001e', packaging: 'loc' }, audio: undefined },
+    { onFirstFrame: vi.fn(), onStall: vi.fn(), onDecodeError: vi.fn(), onFrameRendered: vi.fn(), onFeedback: vi.fn(), onCommand: vi.fn(), onEvent: vi.fn() });
+    try {
+      state.commandDispatcher = pipelines.commandDispatcher;
+      expect(player.stats.videoDecoderQueueDepth).toBe(4);
+      decoder.queueDepth = 7;
+      expect(player.stats.videoDecoderQueueDepth).toBe(7);
+    } finally {
+      state.commandDispatcher = null;
+      pipelines.commandDispatcher?.destroy();
+    }
+  });
 });
