@@ -5314,6 +5314,7 @@ export class MoqtPlayer {
         transport.close();
         throw new Error('Player destroyed or connection superseded during transport creation');
       }
+      this._stats.recordTransportConnected();
       this._handshakeRttMs = transport.handshakeRttMs;
       if (this._handshakeRttMs !== undefined) {
         const classification = this._handshakeRttMs < 1 ? 'LAN (2 frames)'
@@ -5357,7 +5358,6 @@ export class MoqtPlayer {
     if (this.subscriptionManager) this.subscriptionManager.draftVersion = conn.draftVersion;
 
     this.watchPublisher(conn);
-    this._stats.recordTransportConnected();
     this._stats.recordSetupComplete();
     this.emitter.emit('session_established', {
       type: 'session_established',

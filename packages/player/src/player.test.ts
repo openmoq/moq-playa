@@ -5813,6 +5813,39 @@ describe('MoqtPlayer', () => {
       dateSpy.mockRestore();
     });
 
+    it('stamps transport connection and session setup at their own moments', async () => {
+      const adapter = createMockAdapter();
+      const now = Date.now();
+      const dateSpy = vi.spyOn(Date, 'now').mockReturnValue(now);
+      let resolveTransport!: (transport: never) => void;
+      const config = { ...createConfig(adapter),
+        createTransport: vi.fn(() => new Promise<never>(resolve => { resolveTransport = resolve; })) };
+      const player = new MoqtPlayer(config);
+      const loadPromise = player.load();
+      await vi.waitFor(() => expect(config.createTransport).toHaveBeenCalled());
+      dateSpy.mockReturnValue(now + 20);
+      resolveTransport({} as never);
+      await vi.waitFor(() => expect(adapter.connect).toHaveBeenCalled());
+      dateSpy.mockReturnValue(now + 50);
+      adapter._connectResolve?.();
+      await loadPromise;
+
+      expect(player.stats.ttffBreakdown).toMatchObject({ transportConnectedMs: 20, setupCompleteMs: 50 });
+      dateSpy.mockRestore();
+    });
+
+    it('leaves the transport time unknown for an already-connected adapter', async () => {
+      const adapter = createMockAdapter();
+      const player = new MoqtPlayer({ url: 'https://relay.example.com/moq', namespace: 'live/broadcast',
+        catalogBootstrap: 'subscribe', connection: adapter as unknown as MoqtConnection });
+      try {
+        await player.load();
+        expect(player.stats.ttffBreakdown!.transportConnectedMs).toBeNull();
+        expect(player.stats.ttffBreakdown!.setupCompleteMs).not.toBeNull();
+        expect(adapter.connect).not.toHaveBeenCalled();
+      } finally { await player.destroy(); }
+    });
+
     it('records catalogReceived after catalog object', async () => {
       const adapter = createMockAdapter();
       const { player } = await loadWithCatalog(adapter);

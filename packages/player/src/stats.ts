@@ -58,15 +58,17 @@ export interface VideoPresentationObservation extends Pick<VideoEncodeObservatio
 /**
  * Time-to-first-frame breakdown — each milestone relative to loadCalledMs.
  *
- * All values are milliseconds relative to when load() was called (0).
- * null means the stage has not been reached yet.
+ * All values are wall-clock (Date.now()) milliseconds relative to when load() was called (0).
+ * A system clock step can skew these durations.
+ * null means the stage has not been reached or its time is unknown.
  *
  * @see draft-jennings-moq-metrics-02 §4 (startup latency)
  */
 export interface TTFFBreakdown {
   /** Reference point — always 0. */
   readonly loadCalledMs: 0;
-  /** Time from load() to WebTransport connection established. */
+  /** Time from load() to transport connection established.
+   * null for an externally supplied, already-connected adapter: its transport time is unknown. */
   readonly transportConnectedMs: number | null;
   /** Time from load() to MOQT session setup complete (SERVER_SETUP received). */
   readonly setupCompleteMs: number | null;
