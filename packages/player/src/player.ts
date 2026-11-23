@@ -5358,10 +5358,12 @@ export class MoqtPlayer {
     if (this.subscriptionManager) this.subscriptionManager.draftVersion = conn.draftVersion;
 
     this.watchPublisher(conn);
-    this._stats.recordSetupComplete();
+    if (this._adapterOwned) this._stats.recordSetupComplete();
+    // A custom connection that reports no draft keeps the historical 0n.
+    const draft: unknown = conn.draftVersion;
     this.emitter.emit('session_established', {
       type: 'session_established',
-      selectedVersion: 0n,
+      selectedVersion: Number.isSafeInteger(draft) ? BigInt(draft as number) : 0n,
     });
 
     // Watchdog: expect catalog within 10s (unless externally injected)

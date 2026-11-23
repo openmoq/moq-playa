@@ -1011,6 +1011,19 @@ describe('MoqtPlayer', () => {
         expect.objectContaining({ type: 'session_established' }),
       );
     });
+
+    it('carries the negotiated draft in session_established', async () => {
+      const adapter = createMockAdapter();
+      adapter.draftVersion = 18;
+      const player = new MoqtPlayer(createConfig(adapter));
+      const fn = vi.fn();
+      player.on('session_established', fn);
+      const loadPromise = player.load();
+      await resolveConnect(adapter);
+      await loadPromise;
+
+      expect(fn).toHaveBeenCalledExactlyOnceWith({ type: 'session_established', selectedVersion: 18n });
+    });
   });
 
   // ─── Catalog subscribe retry (viewer arrives before publisher) ─────
@@ -5834,14 +5847,14 @@ describe('MoqtPlayer', () => {
       dateSpy.mockRestore();
     });
 
-    it('leaves the transport time unknown for an already-connected adapter', async () => {
+    it('leaves transport and setup times unknown for an already-connected adapter', async () => {
       const adapter = createMockAdapter();
       const player = new MoqtPlayer({ url: 'https://relay.example.com/moq', namespace: 'live/broadcast',
         catalogBootstrap: 'subscribe', connection: adapter as unknown as MoqtConnection });
       try {
         await player.load();
         expect(player.stats.ttffBreakdown!.transportConnectedMs).toBeNull();
-        expect(player.stats.ttffBreakdown!.setupCompleteMs).not.toBeNull();
+        expect(player.stats.ttffBreakdown!.setupCompleteMs).toBeNull();
         expect(adapter.connect).not.toHaveBeenCalled();
       } finally { await player.destroy(); }
     });

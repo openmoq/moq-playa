@@ -46,6 +46,7 @@ export interface SessionConnectingEvent {
  */
 export interface SessionEstablishedEvent {
   readonly type: 'session_established';
+  /** The negotiated MoQT draft number, for example 16n for draft-ietf-moq-transport-16; 0n when the connection reports none. */
   readonly selectedVersion: bigint;
 }
 

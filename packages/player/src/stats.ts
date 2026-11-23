@@ -70,7 +70,8 @@ export interface TTFFBreakdown {
   /** Time from load() to transport connection established.
    * null for an externally supplied, already-connected adapter: its transport time is unknown. */
   readonly transportConnectedMs: number | null;
-  /** Time from load() to MOQT session setup complete (SERVER_SETUP received). */
+  /** Time from load() to MOQT session setup complete (SERVER_SETUP received).
+   * null for an externally supplied, already-connected adapter: its setup time is unknown. */
   readonly setupCompleteMs: number | null;
   /** Time from load() to first catalog object received and parsed. */
   readonly catalogReceivedMs: number | null;
