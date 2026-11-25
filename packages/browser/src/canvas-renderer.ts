@@ -50,6 +50,9 @@ const FALLBACK_INTERVAL_MS = 16;
  */
 export class CanvasRenderer implements VideoRendererLike {
   readonly supportsOutputTiming = true;
+  private _lateFramesDiscarded = 0;
+  /** Instance lifetime frames discarded over 500 ms late while a newer frame waits; survives flush. */
+  get lateFramesDiscarded(): number { return this._lateFramesDiscarded; }
   private readonly ctx: CanvasRenderingContext2D;
   private readonly queue: QueuedFrame[] = [];
   private readonly stallThresholdMs: number;
@@ -198,6 +201,7 @@ export class CanvasRenderer implements VideoRendererLike {
       if (entry.renderTimeUs < nowUs - LATE_THRESHOLD_US && this.queue.length > 1) {
         // Late frame with newer frames behind it — drop (MUST close GPU memory)
         this.queue.shift();
+        this._lateFramesDiscarded++;
         entry.frame.close();
         this.observeFrame(entry, 'discarded', 'late frame');
         if (this.destroyed || this.queueRevision !== queueRevision) return;

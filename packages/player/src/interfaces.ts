@@ -184,6 +184,9 @@ export interface VideoFrameObservation {
 export type VideoFrameObserver = (event: VideoFrameObservation) => void | Promise<void>;
 
 export interface VideoRendererLike {
+  /** Instance lifetime frames discarded as late at display time with a newer frame waiting.
+   * Survives flush; omitted members contribute zero to player drop stats. */
+  readonly lateFramesDiscarded?: number;
   /** Preserves producing timing in actual queue/draw outcomes. */
   readonly supportsOutputTiming?: true;
   /** Most recent successful render observation; null when draw order or timing is unavailable. */
