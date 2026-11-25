@@ -7749,7 +7749,9 @@ export class MoqtConnection {
             continue;
           }
           const { datagram } = this.dataCodec!.decodeObjectDatagram(bytes, 0);
-          for (const owner of this.session.getSubscriberRequestsForAlias(datagram.trackAlias)) {
+          const owners = this.session.getSubscriberRequestsForAlias(datagram.trackAlias);
+          this.session.recordObjectReceived(owners, datagram.payload.byteLength, datagramRead?.at ?? performance.now());
+          for (const owner of owners) {
             owner.updateLargestLocation(datagram.groupId, datagram.objectId);
           }
           // A whole datagram is one complete receive, whatever routing decides next.
@@ -8746,6 +8748,7 @@ export class MoqtConnection {
     let buf: Uint8Array = initial;
     let fetchReceiver: FetchReceiverState | undefined;
     let readTerminal: DataStreamReadTerminal = 'peer-fin';
+    let subgroupStream = false;
 
     try {
       // Phase 1: Accumulate bytes and decode the stream header
@@ -8781,6 +8784,7 @@ export class MoqtConnection {
       }
 
       if (headerResult.type === 'subgroup') {
+        subgroupStream = true;
         const header = headerResult.header as SubgroupHeader;
         const subgroupAlias = header.trackAlias as bigint;
         const discardReason = this.admitSubscriberStream(subgroupAlias);
@@ -8963,6 +8967,10 @@ export class MoqtConnection {
       const terminal: DataStreamTerminal = locallyDiscarded
         ? 'local-discard'
         : streamErrorCode !== undefined ? 'reset' : 'error';
+      const alias = this.incomingSubgroupAliases.get(streamId);
+      if (subgroupStream && terminal === 'reset' && !terminated && alias !== undefined) {
+        this.session.recordSubgroupReset(this.session.getSubscriberRequestsForAlias(alias), streamErrorCode!);
+      }
       // An attempt cut off here ends before the error and stream-close notifications.
       this.objectReception?.interrupt(reader,
         locallyDiscarded ? 'local-discard' : terminated ? 'connection-closed' : terminal === 'reset' ? 'reset' : 'error',
@@ -9172,6 +9180,7 @@ export class MoqtConnection {
             previousObjectId,
             isFirstObject,
           );
+          this.session.recordObjectReceived(objectOwners ?? [], object.payload.byteLength, performance.now());
           const objectStart = buf;
           buf = buf.subarray(bytesRead);
           objectOwners = undefined;
@@ -9348,6 +9357,7 @@ export class MoqtConnection {
 
           // Distinguish between FetchObject and FetchEndOfRange
           if ('payload' in item) {
+            this.session.recordFetchedObjectReceived(item.payload.byteLength, performance.now());
             // FetchObject
             const delivered: MoqtObjectData = {
               kind: 'data',
@@ -9528,6 +9538,7 @@ export class MoqtConnection {
           isFirstObject = false;
 
           if ('payload' in item) {
+            this.session.recordFetchedObjectReceived(item.payload.byteLength, performance.now());
             const delivered: MoqtObjectData = {
               kind: 'data',
               trackAlias: 0n, // fetch objects carry no track alias

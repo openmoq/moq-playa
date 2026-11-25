@@ -83,7 +83,7 @@ import { SetupGate, SetupError } from './setup.js';
 import { RequestIdAllocator, RequestIdError, RequestIdTrackingLimitError } from './request-id.js';
 import { getProtocolProfile, type ProtocolProfile } from '../profile.js';
 import type { RequestEndpoint } from './request-endpoint.js';
-import { SubscriptionStateMachine } from './subscription.js';
+import { ReceiveCounters, SubscriptionStateMachine } from './subscription.js';
 import { FetchStateMachine } from './fetch.js';
 import { supportedPropertyFault } from '../control/property-semantics.js';
 import type { GroupOrder } from '../data/types.js';
@@ -650,6 +650,32 @@ export class Session {
   private readonly _profile: ProtocolProfile;
   private readonly requestIdAllocator: RequestIdAllocator;
   private readonly trackAliases = new TrackAliasManager();
+
+  private readonly received = new ReceiveCounters();
+  /** @internal One decoded receipt per session, once for each current subscription owner. */
+  recordObjectReceived(owners: readonly SubscriptionStateMachine[], bytes: number, atMs: number): void {
+    if (this._state === SessionState.CLOSED) return;
+    this.received.object(bytes, atMs);
+    for (const owner of owners) {
+      if (this.ownsReceiveCounters(owner)) owner.recordObjectReceived(bytes, atMs);
+    }
+  }
+  /** @internal FETCH and fill objects contribute only to session totals. */
+  recordFetchedObjectReceived(bytes: number, atMs: number): void {
+    if (this._state !== SessionState.CLOSED) this.received.object(bytes, atMs);
+  }
+  /** @internal One peer-reset subgroup stream per session and each current owner. */
+  recordSubgroupReset(owners: readonly SubscriptionStateMachine[], code: number): void {
+    if (this._state === SessionState.CLOSED) return;
+    this.received.reset(code);
+    for (const owner of owners) {
+      if (this.ownsReceiveCounters(owner)) owner.recordSubgroupReset(code);
+    }
+  }
+  private ownsReceiveCounters(owner: SubscriptionStateMachine): boolean {
+    return !owner.isTerminated && (this.subscriptions.get(owner.requestId) === owner
+      || this.incomingSubscriptions.get(owner.requestId) === owner);
+  }
 
   /** Outgoing subscriptions (as subscriber). */
   private readonly subscriptions = new Map<bigint, SubscriptionStateMachine>();

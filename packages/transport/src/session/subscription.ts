@@ -36,12 +36,63 @@ export interface Location {
   readonly objectId: bigint;
 }
 
+/** Experimental receive counts; snapshots contain no owner references. */
+export interface ReceiveStats {
+  /** Decoded objects, including status objects; session totals also include FETCH/fill. Initially zero. */
+  readonly objectsReceived: number;
+  /** Object payload bytes only, excluding headers and properties; initially zero. */
+  readonly payloadBytesReceived: number;
+  /** Last complete receipt in performance.now() milliseconds; absent before receipt. */
+  readonly lastObjectReceivedMs?: number;
+  /** Peer-reset subgroup streams by numeric reset code; absent codes count as zero. */
+  readonly subgroupStreamResetsByCode: Readonly<Record<number, number>>;
+  /** Resets with codes beyond the first 16 distinct codes; initially zero. */
+  readonly subgroupStreamResetsOverflow: number;
+}
+
+/** @internal Mutable storage shared by subscription and session owners. */
+export class ReceiveCounters {
+  objectsReceived = 0;
+  payloadBytesReceived = 0;
+  lastObjectReceivedMs: number | undefined;
+  subgroupStreamResetsByCode: Record<number, number> = {};
+  subgroupStreamResetsOverflow = 0;
+
+  object(bytes: number, atMs: number): void {
+    this.objectsReceived++;
+    this.payloadBytesReceived += bytes;
+    this.lastObjectReceivedMs = Math.max(this.lastObjectReceivedMs ?? atMs, atMs);
+  }
+
+  reset(code: number): void {
+    const prior = this.subgroupStreamResetsByCode[code];
+    // Cover ordinary protocol codes while bounding peer-controlled storage.
+    if (prior === undefined && Object.keys(this.subgroupStreamResetsByCode).length >= 16) {
+      this.subgroupStreamResetsOverflow++;
+    } else this.subgroupStreamResetsByCode[code] = (prior ?? 0) + 1;
+  }
+
+  snapshot(): ReceiveStats {
+    const { lastObjectReceivedMs, ...counts } = this;
+    return { ...counts, ...(lastObjectReceivedMs !== undefined ? { lastObjectReceivedMs } : {}),
+      subgroupStreamResetsByCode: { ...this.subgroupStreamResetsByCode } };
+  }
+}
+
 /**
  * Manages the state machine for a single subscription.
  * Priority and filter retain initial values or the last accepted update; draft 14
  * updates apply inline. These values do not prove remote scheduling or a data cutoff.
  */
 export class SubscriptionStateMachine {
+  private readonly received = new ReceiveCounters();
+  /** @experimental Counts each object received for this owner, including shared-alias receipts. */
+  get receiveStats(): ReceiveStats { return this.received.snapshot(); }
+  /** @internal Receipt accounting by the session's binding; no protocol transition. */
+  recordObjectReceived(bytes: number, atMs: number): void { this.received.object(bytes, atMs); }
+  /** @internal Peer reset accounting by the session's binding. */
+  recordSubgroupReset(code: number): void { this.received.reset(code); }
+
   requestedGroupOrder: GroupOrder | undefined;
   publisherGroupOrder: GroupOrder = 'ascending';
   locationWindow: SubscriptionWindow | undefined;
