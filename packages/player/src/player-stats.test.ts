@@ -130,3 +130,30 @@ describe('player stats buffer depths', () => {
     }
   });
 });
+
+it('uses cumulative native drops and totals across reloads and adapter replacement while retaining raw quality', () => {
+  const { player, state } = makePlayer();
+  let drops = 3, total = 100;
+  const raw = { totalVideoFrames: 100, droppedVideoFrames: 3, displayedVideoFrames: 97, creationTimeMs: 1 };
+  const read = vi.fn(() => drops);
+  state.mediaSource = { ...source(), get cumulativeDroppedVideoFrames() { return read(); },
+    get cumulativeTotalVideoFrames() { return total; }, getVideoPlaybackQuality: () => raw };
+  expect(player.stats).toMatchObject({ framesDropped: 3, dropRatio: 0.03, videoPlaybackQuality: raw });
+  raw.totalVideoFrames = 0; raw.droppedVideoFrames = 0; raw.displayedVideoFrames = 0;
+  expect(player.stats).toMatchObject({ framesDropped: 3, dropRatio: 0.03, videoPlaybackQuality: raw });
+  drops = 5; total = 200; read.mockClear();
+  state.mediaSource = { ...source(), cumulativeDroppedVideoFrames: 0, cumulativeTotalVideoFrames: 0 };
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(player.stats).toMatchObject({ framesDropped: 5, dropRatio: 0.025 });
+  expect(read).toHaveBeenCalledTimes(1);
+  state.mediaSource = null;
+  expect(player.stats).toMatchObject({ framesDropped: 5, dropRatio: 0.025 });
+});
+
+it('counts decoded frames once when the renderer discards late output', () => {
+  const { player, state } = makePlayer();
+  const counts = player as unknown as { statsRenderer: { lateFramesDiscarded: number } };
+  counts.statsRenderer = { lateFramesDiscarded: 10 };
+  for (let i = 0; i < 100; i++) state._stats.recordFrameDecoded();
+  expect(player.stats).toMatchObject({ framesDropped: 10, dropRatio: 0.1 });
+});

@@ -315,3 +315,59 @@ it('routes an automatic switch during a playing seek', async () => {
     expect(select).toHaveBeenCalledOnce();
   } finally { await f.destroy(); }
 });
+
+it('preserves discarded frame totals through video-only adoption while audio keeps its dispatcher', async () => {
+  const { f, video, audio } = await playingWithFutureCut();
+  // Modeled counter values on real output/graph owners; transport and adoption are real.
+  const oldRead = vi.fn(() => 4);
+  Object.defineProperty(video.renderer, 'lateFramesDiscarded', { get: oldRead });
+  const state = f.player as unknown as { videoPipeline: object };
+  const oldPipeline = state.videoPipeline, pipelineRead = vi.fn(() => ({ 'skipped': 3 }));
+  Object.defineProperty(oldPipeline, 'objectsDiscardedBeforeDecodeByReason', { get: pipelineRead });
+  try {
+    const operation = f.player.selectVideoTrack({ name: 'alternate-video', namespace: ns });
+    await flush(512); await supplyTarget(f); await drawTarget(f, audio); await operation;
+    expect(state.videoPipeline).not.toBe(oldPipeline);
+    expect(audio.decoder.destroy).not.toHaveBeenCalled();
+    expect(oldRead).toHaveBeenCalledTimes(1); expect(pipelineRead).toHaveBeenCalledTimes(1);
+    expect(f.player.stats.framesDropped).toBe(7);
+    const next = f.outputs[1]!.renderer;
+    Object.defineProperty(next, 'lateFramesDiscarded', { get: () => 2 });
+    expect(f.player.stats.framesDropped).toBe(9);
+    expect(f.player.stats.dropRatio).toBe(9 / (f.player.stats.framesDecoded + 3));
+    expect(oldRead).toHaveBeenCalledTimes(1); expect(pipelineRead).toHaveBeenCalledTimes(1);
+  } finally { await f.destroy(); }
+});
+
+it('captures live renderer and pipeline drops when a seek graph replaces them', async () => {
+  const f = await locSeekFixture(18, false, true, { producingOutput: true, isLive: false, catalogVersion: '1',
+    timeline: [[1000, [3, 0], 0], [3000, [4, 0], 0]] });
+  const rendererRead = vi.fn(() => 2), pipelineRead = vi.fn(() => ({ 'buffer full': 3 }));
+  Object.defineProperty(f.renderer, 'lateFramesDiscarded', { get: rendererRead });
+  const state = f.player as unknown as { videoPipeline: object };
+  Object.defineProperty(state.videoPipeline, 'objectsDiscardedBeforeDecodeByReason', { get: pipelineRead });
+  try {
+    await f.player.seek(2000); await flush(256);
+    await f.server.acceptFetch(f.fetchIds[0]!, { endOfTrack: 1, endLocation: { group: 4n, object: 0n } });
+    const stream = await f.server.openFetchStream(f.fetchIds[0]!);
+    await fetched(f, stream, 3n, 0n, 1000n); await fetched(f, stream, 3n, 1n, 2100n);
+    await fetched(f, stream, 4n, 0n, 3000n); await f.server.closeFetchStream(stream); await flush(512);
+    expect(f.seeked).toHaveBeenCalledOnce();
+    expect(rendererRead).toHaveBeenCalledTimes(1); expect(pipelineRead).toHaveBeenCalledTimes(1);
+    expect(f.player.stats.framesDropped).toBe(5);
+    Object.defineProperty(f.outputs[0]!.renderer, 'lateFramesDiscarded', { get: () => 4 });
+    expect(f.player.stats.framesDropped).toBe(9);
+    expect(rendererRead).toHaveBeenCalledTimes(1); expect(pipelineRead).toHaveBeenCalledTimes(1);
+  } finally { await f.destroy(); }
+});
+
+it('releases a seek renderer when its session closes before the player is destroyed', async () => {
+  const f = await landed(false, false, false); const renderer = f.outputs[0]!.renderer;
+  const read = vi.fn(() => 4);
+  Object.defineProperty(renderer, 'lateFramesDiscarded', { get: read });
+  try {
+    await f.disconnect(); await flush(512);
+    expect(read).toHaveBeenCalledTimes(1); read.mockReturnValue(99);
+    expect(f.player.stats.framesDropped).toBe(4); expect(read).toHaveBeenCalledTimes(1);
+  } finally { await f.destroy(); }
+});

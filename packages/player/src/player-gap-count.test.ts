@@ -1,3 +1,4 @@
+import { strongReferences } from '../test-support/strong-references.js';
 import { expect, it, vi } from 'vitest';
 import type { PlaybackPipeline, SyncController } from '@openmoq/playback';
 import { varint } from '@openmoq/transport';
@@ -97,23 +98,6 @@ it('samples displaced pipelines once without double counting a restored pipeline
   } finally { await player.destroy(); }
 });
 
-// Traverse owned data and strong collections without invoking getters or following weak keys.
-function strongReferences(root: object): Set<object> {
-  const seen = new Set<object>(), pending: object[] = [root];
-  while (pending.length) {
-    const value = pending.pop()!;
-    if (seen.has(value)) continue;
-    seen.add(value);
-    const children: unknown[] = value instanceof Map ? [...value.keys(), ...value.values()]
-      : value instanceof Set ? [...value] : [];
-    children.push(...Object.values(Object.getOwnPropertyDescriptors(value)).map(property => property.value));
-    for (const child of children) {
-      if (child !== null && (typeof child === 'object' || typeof child === 'function')) pending.push(child);
-    }
-  }
-  return seen;
-}
-
 it.each([false, true])('releases displaced pipelines without stats polling, destroyed=%s', async destroy => {
   const player = new MoqtPlayer({ url: 'https://relay.example.com/moq', namespace: 'gap', createTransport: vi.fn() });
   // Count-only doubles make retention and the number of counter reads observable.
@@ -139,5 +123,32 @@ it.each([false, true])('releases displaced pipelines without stats polling, dest
     expect(strongReferences(player).has(live)).toBe(false);
     expect(player.stats.gapCount).toBe(35);
     for (const { read } of pipelines) expect(read).toHaveBeenCalledTimes(1);
+  } finally { await player.destroy(); }
+});
+
+it('sums video discards, samples displaced parts once, and releases their strong references', async () => {
+  const player = new MoqtPlayer({ url: 'https://relay.example.com/moq', namespace: 'drops', createTransport: vi.fn() });
+  // Count-only doubles isolate replacement accounting from playback policy.
+  const state = player as unknown as { videoPipeline: object | null; audioPipeline: object | null;
+    statsRenderer: object | null; _stats: { recordFrameDecoded(): void } };
+  const pipelineRead = vi.fn(() => ({ 'buffer full': 2, 'backlog shed': 3 }));
+  const rendererRead = vi.fn(() => 4);
+  const pipeline = { get objectsDiscardedBeforeDecodeByReason() { return pipelineRead(); } };
+  const renderer = { get lateFramesDiscarded() { return rendererRead(); } };
+  try {
+    state.videoPipeline = pipeline; state.statsRenderer = renderer;
+    state.audioPipeline = { objectsDiscardedBeforeDecodeByReason: { 'stale group': 100 } };
+    expect(pipelineRead).not.toHaveBeenCalled(); expect(rendererRead).not.toHaveBeenCalled();
+    for (let i = 0; i < 100; i++) state._stats.recordFrameDecoded();
+    state.videoPipeline = { objectsDiscardedBeforeDecodeByReason: { 'buffer eviction': 1 } }; state.statsRenderer = null;
+    expect(pipelineRead).toHaveBeenCalledTimes(1); expect(rendererRead).toHaveBeenCalledTimes(1);
+    expect(player.stats).toMatchObject({ framesDropped: 10, dropRatio: 10 / 106 });
+    expect(strongReferences(player).has(pipeline)).toBe(false); expect(strongReferences(player).has(renderer)).toBe(false);
+    expect(player.stats.framesDropped).toBe(10);
+    expect(pipelineRead).toHaveBeenCalledTimes(1); expect(rendererRead).toHaveBeenCalledTimes(1);
+    state.videoPipeline = pipeline; state.statsRenderer = renderer;
+    expect(player.stats.framesDropped).toBe(10); // Restoring an owner cannot count its history twice.
+    state.videoPipeline = null; state.statsRenderer = null;
+    await player.destroy(); expect(player.stats.framesDropped).toBe(10);
   } finally { await player.destroy(); }
 });

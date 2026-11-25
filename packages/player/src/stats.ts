@@ -88,7 +88,7 @@ export interface TTFFBreakdown {
 /**
  * Aggregate player statistics — polled snapshot of QoE metrics.
  *
- * Returned by player.stats as a plain frozen object. Drop counters retain their numeric defaults.
+ * Returned by player.stats as a plain frozen object.
  * Capture timestamp age is nullable; its legacy numeric alias uses zero
  * when unavailable.
  *
@@ -157,11 +157,22 @@ export interface PlayerStats {
   // ── Frames ──────────────────────────────────────────────────
   /** Emitted video decode commands after transforms, before native dispatch. Legacy name; not decoded output. */
   readonly framesDecoded: number;
-  /** Video drops reported by the playback pipeline. */
+  /** Player lifetime (survives migration) viewer losses: canvas late display discards plus video pre-decode
+   * discards, excluding replays, superseded tracks and decoder resets. Stale Objects count only
+   * at/after the first unplayed Object in the 32 most recently skipped Groups;
+   * duplicates of played frames never count, but another copy of an unplayed
+   * skipped frame can count again. A late-filled hole in the played prefix is
+   * rejected as a replay and excluded. Very late arrivals from Groups skipped
+   * long ago may be omitted. Reset/track switch clear that record.
+   * MSE uses native dropped frames across loads. Retired totals remain included;
+   * omitted optional counters contribute zero. */
   readonly framesDropped: number;
   /** Recorded renderer callbacks, not physical display measurements. */
   readonly framesRendered: number;
-  /** Ratio of dropped to (decoded + dropped). 0 when none dropped. */
+  /** Drops / (decode commands + pre-decode viewer losses + native total frames).
+   * Late display drops are already in decode commands; native totals include native drops.
+   * All terms survive output replacement.
+   * Zero when the denominator is unavailable or zero. */
   readonly dropRatio: number;
   /** Separate media-element-load counters; null when unavailable. Legacy
    * frame fields retain their engine/pipeline scopes and are not overwritten.

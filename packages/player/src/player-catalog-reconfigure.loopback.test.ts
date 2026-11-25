@@ -1,3 +1,5 @@
+import { strongReferences } from '../test-support/strong-references.js';
+import { CanvasRenderer } from '../../browser/src/canvas-renderer.js';
 /** Real SDK catalog deltas and adapter configuration; no native playback claim. */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { MoqtPlayerConfig } from './config.js';
@@ -481,5 +483,40 @@ it('watches an accepted replacement that never delivers media', async () => {
     await vi.advanceTimersByTimeAsync(300);
     expect(attempts).toEqual([1, 2, 3]);
     expect(f.errors.some(message => message.includes('Media delivery starved'))).toBe(true);
+  } finally { await f.close(); }
+});
+
+it('releases the retired renderer during catalog teardown and really replaces the live graph', async () => {
+  vi.stubGlobal('document', { hidden: false, addEventListener() {}, removeEventListener() {} });
+  const renderers: CanvasRenderer[] = [], released: boolean[] = [];
+  let player: MoqtPlayer | undefined;
+  const f = await fixture('draft-02', {}, { createRenderer: () => {
+    const canvas = { width: 10, height: 10, getContext: () => ({ canvas, drawImage() {} }) };
+    const renderer = new CanvasRenderer(canvas as unknown as HTMLCanvasElement);
+    const destroy = renderer.destroy.bind(renderer);
+    vi.spyOn(renderer, 'destroy').mockImplementation(() => {
+      released.push(!strongReferences(player!).has(renderer)); destroy();
+    });
+    renderers.push(renderer); return renderer;
+  } });
+  player = f.player;
+  try {
+    const first = renderers[0]!;
+    first.enqueue({ timestamp: 0, close() {} }, 0); first.enqueue({ timestamp: 1, close() {} }, 600_000);
+    first.renderTick(600_000);
+    expect(player.stats.framesDropped).toBe(1);
+    await f.update({ codec: 'avc1.640032' });
+    expect(released).toEqual([true]); expect(renderers).toHaveLength(2);
+    expect(renderers[1]).not.toBe(first); expect(strongReferences(player).has(first)).toBe(false);
+    expect(player.stats.framesDropped).toBe(1);
+  } finally { await f.close(); vi.unstubAllGlobals(); }
+});
+it('releases the live renderer on public destruction and retains its final count', async () => {
+  const renderer = { lateFramesDiscarded: 4, enqueue() {}, flush() {}, destroy() {}, onFirstFrame: null, onFrameRendered: null, onStall: null };
+  const f = await fixture('draft-02', {}, { createRenderer: () => renderer });
+  try {
+    await f.player.destroy();
+    expect(strongReferences(f.player).has(renderer)).toBe(false);
+    expect(f.player.stats.framesDropped).toBe(4);
   } finally { await f.close(); }
 });

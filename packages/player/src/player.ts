@@ -153,7 +153,7 @@ interface LocmafChunkDetails {
   readonly timescale: number;
   readonly baseMediaDecodeTime: bigint;
 }
-import type { MediaSourceLike, MediaAppendQueueLease, MediaSwitchRecovery, VideoPresentation, AudioOutputLike } from './interfaces.js';
+import type { MediaSourceLike, MediaAppendQueueLease, MediaSwitchRecovery, VideoPresentation, VideoRendererLike, AudioOutputLike } from './interfaces.js';
 import { CommandDispatcher, type DispatcherOutputObserver } from './command-dispatcher.js';
 import { LiveCatchUp, type PlaybackRateOutput } from './live-catch-up.js';
 import { LocRateOutput } from './loc-rate-output.js';
@@ -988,7 +988,7 @@ export class MoqtPlayer {
   private _videoPipeline: PlaybackPipeline | null = null;
   private _audioPipeline: PlaybackPipeline | null = null;
   private get videoPipeline(): PlaybackPipeline | null { return this._videoPipeline; }
-  private set videoPipeline(value: PlaybackPipeline | null) { if (value !== this._videoPipeline) this.samplePipelineGapCount(this._videoPipeline); this._videoPipeline = value; }
+  private set videoPipeline(value: PlaybackPipeline | null) { if (value !== this._videoPipeline) { this.samplePipelineGapCount(this._videoPipeline); this.sampleFrameCounts(this._videoPipeline); } this._videoPipeline = value; }
   private get audioPipeline(): PlaybackPipeline | null { return this._audioPipeline; }
   private set audioPipeline(value: PlaybackPipeline | null) { if (value !== this._audioPipeline) this.samplePipelineGapCount(this._audioPipeline); this._audioPipeline = value; }
 
@@ -1021,7 +1021,39 @@ export class MoqtPlayer {
    * buffering, decoding, and rendering via <video>.
    * @see draft-ietf-moq-cmsf-00 §3 (CMAF Packaging)
    */
-  private mediaSource: MediaSourceLike | null = null;
+  private _mediaSource: MediaSourceLike | null = null;
+  private get mediaSource(): MediaSourceLike | null { return this._mediaSource; }
+  private set mediaSource(value: MediaSourceLike | null) {
+    if (value !== this._mediaSource) this.sampleFrameCounts(this._mediaSource);
+    this._mediaSource = value;
+  }
+  private _statsRenderer: VideoRendererLike | null = null;
+  private get statsRenderer(): VideoRendererLike | null { return this._statsRenderer; }
+  private set statsRenderer(value: VideoRendererLike | null) {
+    if (value !== this._statsRenderer) this.sampleFrameCounts(this._statsRenderer);
+    this._statsRenderer = value;
+  }
+  private readonly sampledFrameCounts = new WeakMap<object, readonly [number, number]>();
+  private framesDropped = 0;
+  private frameDenominator = 0;
+  // Weak keys prevent restored owners being counted twice without retaining retired outputs.
+  private sampleFrameCounts(part: (Pick<VideoRendererLike, 'lateFramesDiscarded'>
+    & Partial<Pick<PlaybackPipeline, 'objectsDiscardedBeforeDecodeByReason' | 'staleObjectsDiscardedFromSkippedGroups'>>
+    & Pick<MediaSourceLike, 'cumulativeDroppedVideoFrames' | 'cumulativeTotalVideoFrames'>) | null): void {
+    if (!part) return;
+    try {
+      const nativeDrops = part.cumulativeDroppedVideoFrames, nativeTotal = part.cumulativeTotalVideoFrames;
+      const lateDrops = part.lateFramesDiscarded ?? 0;
+      const drops = (nativeDrops ?? 0) + lateDrops + (part.staleObjectsDiscardedFromSkippedGroups ?? 0)
+        + Object.entries(part.objectsDiscardedBeforeDecodeByReason ?? {}).reduce((sum, [reason, count]) =>
+          ['treated as a replay', 'stale group', 'track superseded', 'decoder reset'].includes(reason) ? sum : sum + count, 0);
+      const denominator = nativeDrops !== undefined || nativeTotal !== undefined ? nativeTotal ?? 0 : drops - lateDrops;
+      const previous = this.sampledFrameCounts.get(part) ?? [0, 0];
+      this.framesDropped += Math.max(0, drops - previous[0]);
+      this.frameDenominator += Math.max(0, denominator - previous[1]);
+      this.sampledFrameCounts.set(part, [Math.max(drops, previous[0]), Math.max(denominator, previous[1])]);
+    } catch { /* Optional counters cannot interrupt playback or stats reads. */ }
+  }
   /**
    * Per-track LOCMAF reconstruction state, keyed by issued namespace and name: each decoder is
    * seeded from that track's CMAF Header and turns LOCMAF Objects back into
@@ -2655,7 +2687,7 @@ export class MoqtPlayer {
     // Invalidate old asynchronous retypes before destroying their resources.
     this.commandDispatcher = null; this.cmafAssembler = null; this.mediaSource = null;
     this.pendingRetypes.clear(); this.retypingMedia.clear(); this.mediaSelection = null;
-    this.videoPipeline = null; this.audioPipeline = null; this.audioOutput = null;
+    this.statsRenderer = null; this.videoPipeline = null; this.audioPipeline = null; this.audioOutput = null;
     this.syncController = null; this.recoveryController = null; this.locRateOutput = null;
     this.pipelinesCreated = false;
     this.cmafInitialized = false; this.cmafPendingInit = null; this.cmafVideoSynced = false;
@@ -2811,9 +2843,13 @@ export class MoqtPlayer {
         displayedVideoFrames: quality.displayedVideoFrames, creationTimeMs: quality.creationTimeMs,
       });
     } catch { /* Optional adapter measurements cannot break the stats getter. */ }
+    this.sampleFrameCounts(this.videoPipeline); this.sampleFrameCounts(this.statsRenderer); this.sampleFrameCounts(this.mediaSource);
     const snapshot = this._stats.snapshot(locGauges);
+    const totalFrames = snapshot.framesDecoded + this.frameDenominator;
     return Object.freeze({
       ...snapshot,
+      framesDropped: this.framesDropped,
+      dropRatio: totalFrames > 0 ? this.framesDropped / totalFrames : 0,
       gapCount: snapshot.gapCount + this.pipelineGapCount,
       loc: { ...snapshot.loc, gapDetectedCount: snapshot.loc.gapDetectedCount + this.pipelineGapCount },
       ...this.readBufferDepths(),
@@ -11190,7 +11226,7 @@ export class MoqtPlayer {
       for (const stream of this.subgroupStreams.values()) stream.releaseReceiving?.();
       this.subgroupStreams.clear();
       this.mseCompletions = null;
-      this.videoPipeline = null;
+      this.statsRenderer = null; this.videoPipeline = null;
       this.videoBufferCadence = null;
       this.audioPipeline = null;
       this.syncController = null;
@@ -13961,6 +13997,7 @@ export class MoqtPlayer {
     this.audioPipeline = pipelines.audioPipeline;
     this.syncController = pipelines.syncController;
     const outputs = pipelines.frameOutput;
+    this.statsRenderer = outputs?.renderer ?? null;
     this.locRateOutput = (this.config.maxCatchUpRate ?? 1) > 1 && !!(pipelines.videoPipeline || pipelines.audioPipeline)
       && (!pipelines.videoPipeline || outputs?.renderer?.setPlaybackRate)
       && (!pipelines.audioPipeline || outputs?.audioOutput?.setPlaybackRate
@@ -16474,6 +16511,7 @@ export class MoqtPlayer {
         attempt.tracks.splice(index, 1, targetTrack);
         attempt.retrievals.set('video', retrieval); attempt.preparingRetrievals.delete(retrieval);
         attempt.preparingRetrievals.add(previous); attempt.videoOutput = graph;
+        this.statsRenderer = graph.output.renderer ?? null;
         this.videoPipeline = graph.pipelines.videoPipeline;
         this.installedDecoderConfigurations.set('video', configuration);
         this.currentVideoCodec = target.codec ?? null;
@@ -17133,7 +17171,7 @@ export class MoqtPlayer {
     if (this.preparingLocSeek === attempt) this.preparingLocSeek = null;
     if (this.activeLocSeek === attempt) this.activeLocSeek = null;
     if (attempt.output && this.commandDispatcher === attempt.output.pipelines.commandDispatcher) {
-      this.commandDispatcher = null; this.videoPipeline = null; this.audioPipeline = null;
+      this.commandDispatcher = null; this.statsRenderer = null; this.videoPipeline = null; this.audioPipeline = null;
       this.frameOutputResources = [];
     }
     const failures: unknown[] = [];
@@ -17320,6 +17358,7 @@ export class MoqtPlayer {
         const initialDispatcher = attempt.initialDispatcher; attempt.initialDispatcher = null;
         attempt.output = output; attempt.videoOutput = output; this.activeLocSeek = attempt;
         if (this.preparingLocSeek === attempt) this.preparingLocSeek = null;
+        this.statsRenderer = output.output.renderer ?? null;
         this.videoPipeline = output.pipelines.videoPipeline; this.audioPipeline = output.pipelines.audioPipeline;
         this.commandDispatcher = output.pipelines.commandDispatcher; this.syncController = output.pipelines.syncController;
         this.recoveryController = output.pipelines.recoveryController; this.frameOutputResources = output.resources;
