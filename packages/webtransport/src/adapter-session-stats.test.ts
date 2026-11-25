@@ -2,6 +2,7 @@ import { expect, it } from 'vitest';
 import { varint } from '@openmoq/transport';
 import { connectedPair, ns, nm } from './testkit/pair.js';
 import { flush } from './testkit/loopback.js';
+import { object, streamHeader } from './testkit/object-reception.js';
 
 it('counts a shared object once per session and once per subscription, with detached repeatable reads', async () => {
   const f = await connectedPair(22);
@@ -136,6 +137,27 @@ for (const end of ['rollback', 'request-closed'] as const) {
     } finally { await f.client.close(); await f.server.close(); }
   });
 }
+
+it('counts owners present when a fragmented object completes', async () => {
+  const f = await connectedPair(22);
+  f.server.onSubscribe = id => { void f.server.acceptSubscribe(id, 41n); };
+  try {
+    const first = await f.client.subscribe(ns('live'), nm('video')); await flush(128);
+    const writer = (await f.b.createUnidirectionalStream()).getWriter();
+    await writer.write(streamHeader(22, { trackAlias: 41n }));
+    const bytes = object(22, 0n, new Uint8Array([1, 2, 3]), null);
+    await writer.write(bytes.subarray(0, bytes.length - 1)); await flush(128);
+    let delivered = 0;
+    const second = await f.client.subscribeTrack(ns('live'), nm('video'), { onObject: () => { delivered++; } });
+    await writer.write(bytes.subarray(bytes.length - 1)); await flush(128);
+    expect(delivered).toBe(1);
+    const stats = f.client.getStats!();
+    expect(stats.totals.objectsReceived).toBe(1);
+    expect(stats.subscriptions.find(s => s.requestId === first)?.objectsReceived).toBe(1);
+    expect(stats.subscriptions.find(s => s.requestId === second.requestId)?.objectsReceived).toBe(1);
+    await writer.close();
+  } finally { await f.client.close(); await f.server.close(); }
+});
 
 for (const draft of [14, 16, 18, 22, 23] as const) it(`excludes publisher records after peer unsubscribe in draft ${draft}`, async () => {
   const f = await connectedPair(draft);

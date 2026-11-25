@@ -229,6 +229,7 @@ function windowCoversGroup(window: SubscriptionWindow, group: bigint): boolean {
 
 type PendingAliasEvent = {
   readonly kind: 'object';
+  readonly receivedAtMs?: number | undefined;
   readonly streamId: bigint;
   readonly object: MoqtObject;
   readonly ownerGeneration: bigint;
@@ -481,7 +482,7 @@ export class MoqtConnection {
    * @experimental Detached receive snapshot, built only on call; omission means unavailable.
    * Totals count every decoded object (subgroup, datagram, standalone/joining FETCH and fill),
    * including receipts without a live owner, and peer-reset subgroup streams once.
-   * Subscriptions count the subgroup objects and datagrams received for them; FETCH/fill stay in totals.
+   * Subscriptions count only their delivered subgroup objects and datagrams; FETCH/fill stay in totals.
    * Ended summaries retain the latest 32 removals; totals never lose their contributions.
    * Close is null until the final report, or local close; reads never change state.
    */
@@ -3434,7 +3435,7 @@ export class MoqtConnection {
     return true;
   }
 
-  private deliverPublishEvent(pub: IncomingPublish, event: PendingAliasEvent): void {
+  private deliverPublishEvent(pub: IncomingPublish, event: PendingAliasEvent, owners?: readonly SubscriptionStateMachine[]): void {
     if (this.retainPublishEvent(pub.trackAlias, event, pub)) return;
     if (this._terminated || !this.publishAliasMaps.get(pub.trackAlias)?.includes(pub)) return;
     if (isDraft22(this.session.draftVersion)) {
@@ -3446,7 +3447,11 @@ export class MoqtConnection {
         if (this.hasDeliveredObject(owner, event.object)) return;
       } else if (window && !windowCoversGroup(window, event.header.groupId)) return;
     }
-    if (event.kind === 'object') pub.onObject?.(event.object);
+    if (event.kind === 'object') {
+      const owner = owners ? owners.find(sub => sub.requestId === pub.requestId) : this.session.getIncomingSubscription(pub.requestId);
+      if (owner && event.receivedAtMs !== undefined) owner.recordObjectReceived(event.object.kind === 'data' ? event.object.payload.byteLength : 0, event.receivedAtMs);
+      pub.onObject?.(event.object);
+    }
     else pub.onSubgroupClosed?.(event.header);
   }
 
@@ -3559,7 +3564,7 @@ export class MoqtConnection {
    * subscriptions; each receives it when its filter matches, at most once (the
    * publisher sends one copy per matching subscription).
    */
-  private deliverToSharedAlias(group: readonly RawSubState[], obj: MoqtObject): void {
+  private deliverToSharedAlias(group: readonly RawSubState[], obj: MoqtObject, atMs?: number, owners: readonly SubscriptionStateMachine[] = []): void {
     const groupId = BigInt(obj.groupId);
     const objectId = BigInt(obj.objectId);
     const key = `${groupId}/${String(obj.subgroupId ?? '')}/${objectId}`;
@@ -3571,6 +3576,7 @@ export class MoqtConnection {
       if (seen.has(key)) continue;
       seen.add(key);
       if (seen.size > SHARED_ALIAS_SEEN_LIMIT) seen.delete(seen.values().next().value!);
+      this.countDeliveredObject(obj, atMs, owners, raw.requestId);
       raw.sub.onObject?.(obj);
     }
   }
@@ -3629,7 +3635,16 @@ export class MoqtConnection {
       && (!owner.locationWindow || windowContains(owner.locationWindow, group, object)));
   }
 
-  private routeToTrackSubscription(streamId: bigint, obj: MoqtObject): boolean {
+  private countDeliveredObject(obj: MoqtObject, atMs: number | undefined,
+    owners: readonly SubscriptionStateMachine[], requestId?: bigint): void {
+    if (atMs === undefined || this._terminated) return; // Synthetic group-end events are not decoded objects.
+    const bytes = obj.kind === 'data' ? obj.payload.byteLength : 0;
+    for (const owner of owners) {
+      if (requestId === undefined || owner.requestId === requestId) owner.recordObjectReceived(bytes, atMs);
+    }
+  }
+
+  private routeToTrackSubscription(streamId: bigint, obj: MoqtObject, atMs?: number, owners: readonly SubscriptionStateMachine[] = []): boolean {
     const alias = BigInt(obj.trackAlias);
     if (!this.reboundAllowsObject(alias, obj.groupId, obj.objectId)) {
       this.objectReceiptObservers?.discard(obj, 'subscription policy');
@@ -3638,7 +3653,7 @@ export class MoqtConnection {
     const replay = this.pendingAliasReplays.get(alias);
     if (replay) {
       return this.appendPendingAliasReplay(replay, {
-        kind: 'object', streamId, object: obj, ownerGeneration: 0n,
+        kind: 'object', streamId, object: obj, ownerGeneration: 0n, receivedAtMs: atMs,
       });
     }
     if (isDraft22(this.session.draftVersion)) {
@@ -3651,11 +3666,12 @@ export class MoqtConnection {
           if (window && !windowContains(window, obj.groupId, obj.objectId)) continue;
           if (member.isPublishInitiated) {
             const pub = this.publishAliasMaps.get(alias)?.find(pub => pub.requestId === member.requestId);
-            if (pub) this.deliverPublishEvent(pub, { kind: 'object', streamId, object: obj, ownerGeneration: 0n });
+            if (pub) this.deliverPublishEvent(pub, { kind: 'object', streamId, object: obj, ownerGeneration: 0n, receivedAtMs: atMs }, owners);
             continue;
           }
           if (this.hasDeliveredObject(member, obj)) continue;
           const raw = this.rawSubscriptions.get(member.requestId);
+          this.countDeliveredObject(obj, atMs, owners, member.requestId);
           if (raw) raw.sub.onObject?.(obj);
           else generic.push(member);
         }
@@ -3666,19 +3682,19 @@ export class MoqtConnection {
     }
     const shared = this.sharedAliasSubs.get(alias);
     if (shared) {
-      this.deliverToSharedAlias(shared, obj);
+      this.deliverToSharedAlias(shared, obj, atMs, owners);
       return true;
     }
     const rawSub = this.rawAliasMaps.get(alias);
     if (rawSub) {
-      if (isDraft22(this.session.draftVersion)) this.deliverToSharedAlias([rawSub], obj);
-      else rawSub.sub.onObject?.(obj);
+      if (isDraft22(this.session.draftVersion)) this.deliverToSharedAlias([rawSub], obj, atMs, owners);
+      else { this.countDeliveredObject(obj, atMs, owners, rawSub.requestId); rawSub.sub.onObject?.(obj); }
       return true;
     }
     // draft-18 §10.10: objects for an accepted inbound PUBLISH route by alias.
     const pub = this.publishAliasMaps.get(alias)?.[0];
     if (pub) {
-      this.deliverPublishEvent(pub, { kind: 'object', streamId, object: obj, ownerGeneration: 0n });
+      this.deliverPublishEvent(pub, { kind: 'object', streamId, object: obj, ownerGeneration: 0n, receivedAtMs: atMs }, owners);
       return true;
     }
     // §11.1: the alias is tombstoned — its route was torn down synchronously,
@@ -3694,7 +3710,7 @@ export class MoqtConnection {
     }
     // An established generic subscribe() intentionally uses the connection-wide
     // onObject callback. A pending raw subscription elsewhere must not steal it.
-    if (this.session.getTrackByAlias(alias) !== undefined) return false;
+    if (this.session.getTrackByAlias(alias) !== undefined) { this.countDeliveredObject(obj, atMs, owners); return false; }
     // The publisher may deliver objects before its SUBSCRIBE_OK is processed
     // (control and data streams are not ordered relative to each other, §10.4);
     // dropping them would permanently starve the subscription of anything it
@@ -3703,8 +3719,8 @@ export class MoqtConnection {
     // while any is pending and replay once the alias binds — see
     // {@link bufferPendingAlias} for why this refuses aliases already claimed
     // by a torn-down subscription (§11.1) and fails closed on any limit.
-    if (this.bufferPendingAlias(alias, obj, undefined, streamId)) return true;
-    this.retainPublishEvent(alias, { kind: 'object', streamId, object: obj, ownerGeneration: 0n });
+    if (this.bufferPendingAlias(alias, obj, undefined, streamId, atMs)) return true;
+    this.retainPublishEvent(alias, { kind: 'object', streamId, object: obj, ownerGeneration: 0n, receivedAtMs: atMs });
     return false;
   }
 
@@ -3815,11 +3831,12 @@ export class MoqtConnection {
     obj: MoqtObject | undefined,
     closeHeader: SubgroupHeader | undefined,
     streamId: bigint = 0n,
+    atMs?: number,
   ): boolean {
     const replay = this.pendingAliasReplays.get(alias);
     if (replay) {
       const event: PendingAliasEvent = obj !== undefined
-        ? { kind: 'object', streamId, object: obj, ownerGeneration: 0n }
+        ? { kind: 'object', streamId, object: obj, ownerGeneration: 0n, receivedAtMs: atMs }
         : { kind: 'close', header: closeHeader!, ownerGeneration: 0n };
       return this.appendPendingAliasReplay(replay, event);
     }
@@ -3848,7 +3865,7 @@ export class MoqtConnection {
     }
     const pending = this.pendingAliasEvents.get(alias) ?? [];
     pending.push(obj !== undefined
-      ? { kind: 'object', streamId, object: obj, ownerGeneration }
+      ? { kind: 'object', streamId, object: obj, ownerGeneration, receivedAtMs: atMs }
       : { kind: 'close', header: closeHeader!, ownerGeneration });
     this.pendingAliasEvents.set(alias, pending);
     this.pendingAliasBytes.set(alias, currentAliasBytes + objectBytes);
@@ -3982,6 +3999,7 @@ export class MoqtConnection {
             this.objectReceiptObservers?.discard(event.object, 'subscription policy');
             continue;
           }
+          this.countDeliveredObject(event.object, event.receivedAtMs, this.session.getSubscriberRequestsForAlias(alias), replay.requestId);
           if (replay.raw) replay.raw.sub.onObject?.(event.object);
           else this.onObject?.(event.streamId, event.object);
         } else if (replay.raw) {
@@ -7764,7 +7782,9 @@ export class MoqtConnection {
           }
           const { datagram } = this.dataCodec!.decodeObjectDatagram(bytes, 0);
           const owners = this.session.getSubscriberRequestsForAlias(datagram.trackAlias);
-          this.session.recordObjectReceived(owners, datagram.payload.byteLength, datagramRead?.at ?? performance.now());
+          const receivedAtMs = datagramRead?.at ?? performance.now();
+          const receiveGeneration = this.session.receiveOwnerGeneration;
+          this.session.recordObjectReceived(datagram.payload.byteLength, receivedAtMs);
           for (const owner of owners) {
             owner.updateLargestLocation(datagram.groupId, datagram.objectId);
           }
@@ -7811,6 +7831,9 @@ export class MoqtConnection {
             await this.cancelMalformedObjectOwners(propertyFault, datagram.trackAlias);
             continue;
           }
+          const deliveredOwners = receiveGeneration === this.session.receiveOwnerGeneration ? owners
+            : this.session.getSubscriberRequestsForAlias(datagram.trackAlias);
+          for (const owner of deliveredOwners) owner.recordObjectReceived(datagram.payload.byteLength, receivedAtMs);
           this.onDatagram?.(datagram);
         } catch (err) {
           // §10.3.1, §10: Protocol violations (invalid flags, zero-length
@@ -9168,8 +9191,21 @@ export class MoqtConnection {
     // d16/d18 §5.1.2: receipt starts at the first Object byte. A carrier
     // that predates its binding never acquires head authority retroactively.
     const streamBinding = this.session.getTrackByAlias(header.trackAlias);
-    let objectOwners: SubscriptionStateMachine[] | undefined;
+    let objectOwners: readonly SubscriptionStateMachine[] | undefined;
     let headObserved = false;
+    let receiveGeneration = -1, receiveToken: number | undefined;
+    let receiveOwners: readonly SubscriptionStateMachine[] = [];
+    let headBindingCurrent = false;
+    const refreshOwners = () => {
+      if (receiveGeneration === this.session.receiveOwnerGeneration) return;
+      receiveGeneration = this.session.receiveOwnerGeneration;
+      const token = this.session.receiveOwnerToken(header.trackAlias);
+      if (token !== receiveToken) {
+        receiveToken = token;
+        receiveOwners = this.session.getSubscriberRequestsForAlias(header.trackAlias);
+      }
+      headBindingCurrent = !!streamBinding && this.session.getTrackByAlias(header.trackAlias) === streamBinding;
+    };
     this.objectReception?.objectsBegin(reader, buf.length, () => this.subgroupReceptionCarrier(streamId, header, true));
 
     while (true) {
@@ -9177,8 +9213,8 @@ export class MoqtConnection {
       if (this.locallyDiscardedReaders.has(reader)) return 'local-discard';
       // Try to decode an object from the buffer
       if (buf.length > 0) {
-        objectOwners ??= streamBinding && this.session.getTrackByAlias(header.trackAlias) === streamBinding
-          ? this.session.getSubscriberRequestsForAlias(header.trackAlias) : [];
+        refreshOwners();
+        objectOwners ??= headBindingCurrent ? receiveOwners : [];
         if (!headObserved) {
           try {
             const head = this.dataCodec!.decodeSubgroupObjectHeader(buf, 0, header.hasExtensions, previousObjectId, isFirstObject);
@@ -9194,7 +9230,8 @@ export class MoqtConnection {
             previousObjectId,
             isFirstObject,
           );
-          this.session.recordObjectReceived(objectOwners ?? [], object.payload.byteLength, performance.now());
+          const receivedAtMs = performance.now();
+          this.session.recordObjectReceived(object.payload.byteLength, receivedAtMs);
           const objectStart = buf;
           buf = buf.subarray(bytesRead);
           objectOwners = undefined;
@@ -9275,7 +9312,8 @@ export class MoqtConnection {
             receipts?.discard(delivered, 'late');
             return 'local-discard';
           }
-          if (!this.routeToTrackSubscription(streamId, delivered)) {
+          refreshOwners();
+          if (!this.routeToTrackSubscription(streamId, delivered, receivedAtMs, receiveOwners)) {
             this.onObject?.(streamId, delivered);
           }
           previousObjectId = object.objectId;

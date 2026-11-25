@@ -698,13 +698,13 @@ export class Session {
     }
   }
 
-  /** @internal One decoded receipt per session, once for each current subscription owner. */
-  recordObjectReceived(owners: readonly SubscriptionStateMachine[], bytes: number, atMs: number): void {
-    if (this._state === SessionState.CLOSED) return;
-    this.received.object(bytes, atMs);
-    for (const owner of owners) {
-      if (this.ownsReceiveCounters(owner)) owner.recordObjectReceived(bytes, atMs);
-    }
+  /** @internal Binding cache invalidation; tokens change only for the affected alias. */
+  get receiveOwnerGeneration(): number { return this.trackAliases.generation; }
+  /** @internal Opaque token; no mutable ownership state is exposed. */
+  receiveOwnerToken(alias: bigint): number | undefined { return this.trackAliases.ownerToken(alias); }
+  /** @internal Count every decoded object once, including standalone/joining FETCH and fill objects. */
+  recordObjectReceived(bytes: number, atMs: number): void {
+    if (this._state !== SessionState.CLOSED) this.received.object(bytes, atMs);
   }
   /** @internal FETCH and fill objects contribute only to session totals. */
   recordFetchedObjectReceived(bytes: number, atMs: number): void {
@@ -4224,7 +4224,9 @@ export class Session {
   /** Live subscriber-side requests sharing one peer-assigned Track Alias. */
   getSubscriberRequestsForAlias(alias: bigint): SubscriptionStateMachine[] {
     const result: SubscriptionStateMachine[] = [];
-    for (const id of this.trackAliases.owners(alias)) {
+    const owners = this.trackAliases.ownerView(alias);
+    if (!owners) return result;
+    for (const id of owners) {
       const sub = this.subscriptions.get(id) ?? this.incomingSubscriptions.get(id);
       if (sub && !sub.isTerminated) result.push(sub);
     }

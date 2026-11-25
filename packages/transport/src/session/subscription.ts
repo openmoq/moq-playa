@@ -38,7 +38,8 @@ export interface Location {
 
 /** Experimental receive counts; snapshots contain no owner references. */
 export interface ReceiveStats {
-  /** Decoded objects, including status objects; session totals also include FETCH/fill. Initially zero. */
+  /** Objects delivered to this subscription; duplicates count once. Session totals count every
+   * decoded Object (including duplicates, FETCH and fill), excluding end markers. Initially zero. */
   readonly objectsReceived: number;
   /** Object payload bytes only, excluding headers and properties; initially zero. */
   readonly payloadBytesReceived: number;
@@ -111,7 +112,7 @@ export class ReceiveCounters {
 export class SubscriptionStateMachine {
   private readonly received = new ReceiveCounters();
   private receiveEnded = false;
-  /** @experimental Counts subgroup objects and datagrams received for this owner; FETCH and fill objects count only in session totals. */
+  /** @experimental Counts delivered subgroup objects and datagrams only; FETCH and fill objects belong to session totals. */
   get receiveStats(): ReceiveStats { return this.received.snapshot(); }
   /** @internal Receipt accounting by the session's binding; no protocol transition. */
   recordObjectReceived(bytes: number, atMs: number): void { if (!this.receiveEnded && !this.isTerminated) this.received.object(bytes, atMs); }
