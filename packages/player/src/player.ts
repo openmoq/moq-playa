@@ -983,8 +983,21 @@ export class MoqtPlayer {
    * Sans-I/O playback pipelines — one per media track.
    * @see draft-ietf-moq-loc-01 §4.2 (decode order)
    */
-  private videoPipeline: PlaybackPipeline | null = null;
-  private audioPipeline: PlaybackPipeline | null = null;
+  private readonly sampledGapCounts = new WeakMap<PlaybackPipeline, number>();
+  private pipelineGapCount = 0;
+  private _videoPipeline: PlaybackPipeline | null = null;
+  private _audioPipeline: PlaybackPipeline | null = null;
+  private get videoPipeline(): PlaybackPipeline | null { return this._videoPipeline; }
+  private set videoPipeline(value: PlaybackPipeline | null) { if (value !== this._videoPipeline) this.samplePipelineGapCount(this._videoPipeline); this._videoPipeline = value; }
+  private get audioPipeline(): PlaybackPipeline | null { return this._audioPipeline; }
+  private set audioPipeline(value: PlaybackPipeline | null) { if (value !== this._audioPipeline) this.samplePipelineGapCount(this._audioPipeline); this._audioPipeline = value; }
+
+  private samplePipelineGapCount(pipeline: PlaybackPipeline | null): void {
+    if (!pipeline) return;
+    const count = pipeline.gapCount ?? 0;
+    this.pipelineGapCount += Math.max(0, count - (this.sampledGapCounts.get(pipeline) ?? 0));
+    this.sampledGapCounts.set(pipeline, count);
+  }
 
   /** Shared A/V sync controller — audio-master model. @see draft-ietf-moq-loc-01 §2.3.1.1 */
   private syncController: SyncController | null = null;
@@ -2778,6 +2791,7 @@ export class MoqtPlayer {
    * @see draft-jennings-moq-metrics-02 (informational)
    */
   get stats(): Readonly<PlayerStats> {
+    this.samplePipelineGapCount(this.videoPipeline); this.samplePipelineGapCount(this.audioPipeline);
     // LOC timing gauges sampled at snapshot time (null on the CMAF path):
     // the live adaptive gap fuse and the render cushion actually applied
     // (same formula as recomputeVideoRenderTime — observability only).
@@ -2796,8 +2810,11 @@ export class MoqtPlayer {
         displayedVideoFrames: quality.displayedVideoFrames, creationTimeMs: quality.creationTimeMs,
       });
     } catch { /* Optional adapter measurements cannot break the stats getter. */ }
+    const snapshot = this._stats.snapshot(locGauges);
     return Object.freeze({
-      ...this._stats.snapshot(locGauges),
+      ...snapshot,
+      gapCount: snapshot.gapCount + this.pipelineGapCount,
+      loc: { ...snapshot.loc, gapDetectedCount: snapshot.loc.gapDetectedCount + this.pipelineGapCount },
       ...this.readBufferDepths(),
       currentLatencyMs: captureTimestampAgeMs ?? 0,
       captureTimestampAgeMs,

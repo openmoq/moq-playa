@@ -427,6 +427,11 @@ export class PlaybackPipeline {
         return this.minAcceptGroupId;
     }
 
+    private readonly countEndedGroups = new Set<bigint>();
+    private _gapCount = 0;
+    /** Instance lifetime missing-group skip decisions, including decisions interrupted by callbacks; survives reset. */
+    get gapCount(): number { return this._gapCount; }
+
     /** Distinct Groups with queued Objects or an unfinished sample cursor. */
     get bufferedGroupCount(): number {
         return this.bufferedGroupCounts.size;
@@ -670,6 +675,7 @@ export class PlaybackPipeline {
     endGroup(groupId: bigint): void {
         this.gapDetector.observeEndOfGroup(groupId);
         this.endedGroups.add(groupId);
+        this.countEndedGroups.add(groupId);
         if (groupId === this.lastConsumedGroupId) this.activeGroupWaitStartUs = null;
     }
 
@@ -739,6 +745,7 @@ export class PlaybackPipeline {
         this.objectWait = undefined;
         this.locallyDroppedObjects.clear();
         this.gapDetector.reset();
+        this.countEndedGroups.clear();
         // Force decoder back to NEEDS_KEYFRAME so partial-group deltas
         // from a mid-stream subscription are skipped, not decoded.
         const decision = this.decoderState.notifyTrackSwitch();
@@ -770,6 +777,7 @@ export class PlaybackPipeline {
         this.objectWait = undefined;
         this.locallyDroppedObjects.clear();
         this.gapDetector.reset();
+        this.countEndedGroups.clear();
         this.adaptiveTolerance?.reset();
         const decision = this.decoderState.notifyGap();
         try { this.emitFsmDecision(decision); }
@@ -858,6 +866,9 @@ export class PlaybackPipeline {
 
         if (gapDecision.action === GapAction.SKIP_FORWARD && gapDecision.targetGroupId !== undefined) {
             const target = gapDecision.targetGroupId;
+            let missing = this.lastConsumedGroupId + 1n;
+            while (missing < target && this.countEndedGroups.has(missing)) missing++;
+            if (missing < target) this._gapCount++;
 
             // Emit partial_group_abandoned if the current video group wasn't
             // ended normally. This makes the transition observable for diagnostics.
@@ -912,6 +923,7 @@ export class PlaybackPipeline {
 
             // Advance consumed position so we start from the target group
             this.lastConsumedGroupId = target - 1n;
+            for (const group of this.countEndedGroups) if (group < target) this.countEndedGroups.delete(group);
             this.endedGroups.add(this.lastConsumedGroupId);
             this.nextExpectedObjectId = 0n;
             this.activeGroupWaitStartUs = null;
@@ -1021,6 +1033,7 @@ export class PlaybackPipeline {
             if (top.groupId > this.lastConsumedGroupId) {
                 this.activeGroupWaitStartUs = null;
                 this.endedGroups.delete(this.lastConsumedGroupId);
+                this.countEndedGroups.delete(this.lastConsumedGroupId);
                 this.nextExpectedObjectId = expectedObjectId;
             }
 

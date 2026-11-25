@@ -288,6 +288,118 @@ describe('PlaybackPipeline', () => {
         expect(resets.length).toBeGreaterThanOrEqual(1);
     });
 
+    it.each([['video', 2], ['audio', 2], ['video', 4], ['audio', 4]] as const)('counts %s gap decisions to group %s once and preserves the count on reset', (mediaType, target) => {
+        const clock = new MockClock();
+        clock.set(5_000_000);
+        const { pipeline, commands, events, sync } = createPipeline({ mediaType, clock });
+        sync.setAudioReference(1_000_000_000n);
+        if (mediaType === 'audio') pipeline.configure(new Uint8Array([1]));
+        pipeline.pushObject(makeData(0, 0), videoHeaders(1_000_000_000n, true, new Uint8Array([1])));
+        pipeline.tick();
+        commands.length = 0; events.length = 0;
+        pipeline.pushObject(makeData(target, 0), videoHeaders(1_000_000_000n + BigInt(target) * 100_000n, true, new Uint8Array([1])));
+        pipeline.tick(); clock.advance(250_000); pipeline.tick();
+        // Multiple missing groups still make one decision, without a new notification.
+        expect(events.map(event => event.type)).toEqual(mediaType === 'video'
+            ? ['partial_group_abandoned', 'skip_forward'] : ['skip_forward']);
+        expect(commands.filter(command => command.type === 'reset')).toHaveLength(1);
+        expect(pipeline.gapCount).toBe(1);
+        pipeline.reset();
+        expect(pipeline.gapCount).toBe(1);
+    });
+
+    it.each(['video', 'audio'] as const)('bounds counting end markers during contiguous %s playback without changing a later gap', mediaType => {
+        const clock = new MockClock();
+        clock.set(5_000_000);
+        const { pipeline, commands, events, sync } = createPipeline({ mediaType, clock });
+        sync.setAudioReference(1_000_000_000n);
+        if (mediaType === 'audio') pipeline.configure(new Uint8Array([1]));
+        // Inspect retained marker storage without adding a public diagnostic API.
+        const markers = (pipeline as unknown as { countEndedGroups: ReadonlySet<bigint> }).countEndedGroups;
+        for (let group = 0; group < 1000; group++) {
+            pipeline.pushObject(makeData(group, 0), videoHeaders(1_000_000_000n + BigInt(group) * 100_000n, true, new Uint8Array([1])));
+            pipeline.pushObject(makeGap(group, 1, ObjectStatus.END_OF_GROUP));
+            pipeline.tick(); clock.advance(100_000);
+        }
+        expect(commands.filter(command => command.type === (mediaType === 'video' ? 'decode_video' : 'decode_audio'))).toHaveLength(1000);
+        expect(pipeline.gapCount).toBe(0);
+        expect(events.some(event => event.type === 'skip_forward')).toBe(false);
+        const retained = markers.size;
+        commands.length = 0; events.length = 0;
+        pipeline.pushObject(makeData(1001, 0), videoHeaders(1_100_100_000n, true, new Uint8Array([1])));
+        pipeline.tick(); clock.advance(250_000); pipeline.tick();
+        expect(pipeline.gapCount).toBe(1);
+        expect(events).toEqual([{ type: 'skip_forward', fromGroupId: 999n, toGroupId: 1001n }]);
+        expect(commands.filter(command => command.type === 'reset')).toHaveLength(1);
+        expect(retained).toBeLessThanOrEqual(1);
+    });
+
+    it('clears counting end markers on reset', () => {
+        const { pipeline } = createPipeline({ mediaType: 'video', clock: new MockClock() });
+        // Inspect only the count's storage; playback end markers have independent semantics.
+        const markers = (pipeline as unknown as { countEndedGroups: ReadonlySet<bigint> }).countEndedGroups;
+        pipeline.endGroup(1n); pipeline.endGroup(2n);
+        expect(markers.size).toBe(2);
+        pipeline.reset();
+        expect(markers.size).toBe(0);
+    });
+
+    it('prunes counting end markers after a skip', () => {
+        const clock = new MockClock();
+        clock.set(5_000_000);
+        const { pipeline, commands, events, sync } = createPipeline({ mediaType: 'video', clock });
+        sync.setAudioReference(1_000_000_000n);
+        // Group 1 ended; group 2 is missing. Normal progress cannot prune both old markers.
+        const markers = (pipeline as unknown as { countEndedGroups: ReadonlySet<bigint> }).countEndedGroups;
+        pipeline.pushObject(makeData(0, 0), videoHeaders(1_000_000_000n, true, new Uint8Array([1])));
+        pipeline.pushObject(makeGap(0, 1, ObjectStatus.END_OF_GROUP)); pipeline.tick();
+        pipeline.pushObject(makeGap(1, 0, ObjectStatus.END_OF_GROUP));
+        expect(markers.size).toBe(2);
+        commands.length = 0; events.length = 0;
+        pipeline.pushObject(makeData(3, 0), videoHeaders(1_000_300_000n, true, new Uint8Array([1])));
+        pipeline.tick(); clock.advance(250_000); pipeline.tick();
+        expect(pipeline.gapCount).toBe(1);
+        expect(events).toEqual([{ type: 'skip_forward', fromGroupId: 0n, toGroupId: 3n }]);
+        expect(commands.filter(command => command.type === 'reset')).toHaveLength(1);
+        expect(markers.size).toBe(0);
+    });
+
+    it('counts a missing group after switching away from a track that ended that group', () => {
+        const run = (oldEnd: boolean) => {
+            const clock = new MockClock();
+            clock.set(5_000_000);
+            const { pipeline, commands, events, sync } = createPipeline({ mediaType: 'video', clock });
+            sync.setAudioReference(1_000_000_000n);
+            if (oldEnd) pipeline.endGroup(1n);
+            pipeline.resetForTrackSwitch(0n);
+            pipeline.pushObject(makeData(0, 0), videoHeaders(1_000_000_000n, true, new Uint8Array([1])));
+            pipeline.tick(); commands.length = 0; events.length = 0;
+            pipeline.pushObject(makeData(2, 0), videoHeaders(1_000_200_000n, true, new Uint8Array([1])));
+            pipeline.tick();
+            expect(pipeline.gapCount).toBe(0);
+            clock.advance(250_000); pipeline.tick();
+            return { count: pipeline.gapCount, commands, events };
+        };
+        const control = run(false), switched = run(true);
+        expect(control.count).toBe(1);
+        expect(switched.commands).toEqual(control.commands);
+        expect(switched.events).toEqual(control.events);
+        expect(switched.count).toBe(control.count);
+    });
+
+    it('does not count explicitly ended groups as gap decisions', () => {
+        const clock = new MockClock();
+        clock.set(5_000_000);
+        const { pipeline, sync } = createPipeline({ mediaType: 'video', clock });
+        sync.setAudioReference(1_000_000_000n);
+        pipeline.pushObject(makeData(0, 0), videoHeaders(1_000_000_000n, true, new Uint8Array([1])));
+        pipeline.pushObject(makeGap(0, 1, ObjectStatus.END_OF_GROUP)); pipeline.tick();
+        pipeline.pushObject(makeGap(1, 0, ObjectStatus.END_OF_GROUP));
+        pipeline.pushObject(makeData(2, 0), videoHeaders(1_000_200_000n, true, new Uint8Array([1])));
+        pipeline.tick(); clock.advance(250_000); pipeline.tick();
+        expect(pipeline.gapCount).toBe(0);
+    });
+
     it('keyframe recovery after gap → decode resumes (§2.3.2.2)', () => {
         const clock = new MockClock();
         clock.set(5_000_000);

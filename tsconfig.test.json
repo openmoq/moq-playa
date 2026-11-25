@@ -385,6 +385,7 @@
     "packages/player/src/player-timeline-lifecycle.loopback.test.ts",
     "packages/player/src/player.test.ts",
     "packages/player/src/player-buffer-depth.loopback.test.ts",
+    "packages/player/src/player-gap-count.test.ts",
     "scripts/player-acceptance/group-tail.test.ts",
     "scripts/render-feedback-types.test.ts",
     "packages/player/src/player-switch-automatic-authority.loopback.test.ts",

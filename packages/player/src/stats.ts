@@ -171,7 +171,7 @@ export interface PlayerStats {
   readonly gapsReceived: number;
 
   // ── Errors ──────────────────────────────────────────────────
-  /** Number of gap events detected by the pipeline. */
+  /** Player lifetime (survives migration) missing-group skip decisions across owned pipelines, including interrupted skips. */
   readonly gapCount: number;
   /** Number of playback stalls. */
   readonly stallCount: number;
@@ -234,7 +234,7 @@ export type LocDiagnosticKind =
 
 /** LOC pipeline diagnostics block of {@link PlayerStats}. */
 export interface LocDiagnostics {
-  /** Group gaps detected by the pipeline. */
+  /** Player lifetime (survives migration) missing-group skip decisions across owned pipelines, including interrupted skips. */
   readonly gapDetectedCount: number;
   /** Skip-forwards past a (possibly merely-late) group. */
   readonly skipForwardCount: number;
