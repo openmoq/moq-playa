@@ -352,3 +352,6 @@ export {
   windowContains,
 } from './control/subscription-filter.js';
 export type { SubscriptionFilter, SubscriptionWindow } from './control/subscription-filter.js';
+
+/** @experimental Receive statistics and detached connection snapshots. */
+export type { ReceiveStats, SubscriptionReceiveStats, SessionReceiveStats, SubscriptionEndedBy } from './session/subscription.js';

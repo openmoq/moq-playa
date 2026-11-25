@@ -86,6 +86,7 @@ import type {
   TrackProperties,
   TrackPropertyValue,
   SubscriptionStateMachine,
+  SessionReceiveStats,
 } from '@openmoq/transport';
 import type { SetupOptions, AuthorizationOptions, SubscribeOptions, RequestUpdateOptions, FetchOptions, JoiningFetchOptions, FetchAcceptOptions, TrackStatusAcceptOptions } from '@openmoq/transport';
 import { AuthorizationSession, AuthorizationError, type ConnectionAuthorization, type AuthorizationContext } from './authorization.js';
@@ -475,6 +476,18 @@ export class MoqtConnection {
   get transportInfo(): { readonly kind: 'webtransport' | 'quic'; readonly protocol: string | null } | null {
     return this.transport ? { kind: this.transportKind, protocol: this.transport.protocol || null } : null;
   }
+
+  /**
+   * @experimental Detached receive snapshot, built only on call; omission means unavailable.
+   * Totals count every decoded object (subgroup, datagram, standalone/joining FETCH and fill),
+   * including receipts without a live owner, and peer-reset subgroup streams once.
+   * Subscriptions count the subgroup objects and datagrams received for them; FETCH/fill stay in totals.
+   * Ended summaries retain the latest 32 removals; totals never lose their contributions.
+   * Close is null until the final report, or local close; reads never change state.
+   */
+  readonly getStats?: () => SessionReceiveStats = () => ({ ...this.session.getReceiveStats(),
+    close: this._closeEmitted && this._terminalReport
+      ? { code: this._terminalReport.code, reason: this._terminalReport.reason } : null });
 
   /** Wire format codec for the active negotiated draft version. Set by {@link configureForVersion}. */
   private codec!: ControlCodec;
@@ -4705,6 +4718,7 @@ export class MoqtConnection {
     // (a quiet local close fires no onClose, and cannot be upgraded into one).
     this._terminated = true;
     this._closeEmitted = true;
+    this._terminalReport = { code: Number(error ?? 0n), reason: reason ?? '', authoritative: true };
     this.localCloseIsGraceful = error === undefined || BigInt(error) === 0n;
     const actions = this.session.close(error, reason);
     this.failPendingRawSubscriptions(reason ?? 'Session closed');

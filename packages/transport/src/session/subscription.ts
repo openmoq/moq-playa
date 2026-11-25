@@ -50,6 +50,30 @@ export interface ReceiveStats {
   readonly subgroupStreamResetsOverflow: number;
 }
 
+/** @experimental Stable local causes, independent of the draft's control-stream topology. */
+export type SubscriptionEndedBy = 'unsubscribed' | 'publish-done' | 'request-error' | 'request-closed' | 'rollback' | 'session-closed';
+
+/** @experimental On-demand receive snapshot; totals include subgroup, datagram, FETCH and fill objects. */
+export interface SessionReceiveStats {
+  readonly close: { readonly code: number; readonly reason: string } | null;
+  readonly totals: ReceiveStats;
+  readonly subscriptions: readonly SubscriptionReceiveStats[];
+  readonly endedSubscriptions: readonly SubscriptionReceiveStats[];
+}
+
+/** Experimental detached subscription identity, receive counts, and known end cause. */
+export interface SubscriptionReceiveStats extends ReceiveStats {
+  readonly requestId: bigint;
+  readonly trackAlias: bigint | undefined;
+  readonly trackNamespace: readonly (readonly number[])[] | undefined;
+  readonly trackName: readonly number[] | undefined;
+  /** Null while live; otherwise the protocol cause or the local removal cause. */
+  readonly endedBy: SubscriptionEndedBy | null;
+  readonly errorCode: bigint | undefined;
+  readonly terminationCode: bigint | undefined;
+  readonly errorReason: string | undefined;
+}
+
 /** @internal Mutable storage shared by subscription and session owners. */
 export class ReceiveCounters {
   objectsReceived = 0;
@@ -86,12 +110,16 @@ export class ReceiveCounters {
  */
 export class SubscriptionStateMachine {
   private readonly received = new ReceiveCounters();
-  /** @experimental Counts each object received for this owner, including shared-alias receipts. */
+  private receiveEnded = false;
+  /** @experimental Counts subgroup objects and datagrams received for this owner; FETCH and fill objects count only in session totals. */
   get receiveStats(): ReceiveStats { return this.received.snapshot(); }
   /** @internal Receipt accounting by the session's binding; no protocol transition. */
-  recordObjectReceived(bytes: number, atMs: number): void { this.received.object(bytes, atMs); }
+  recordObjectReceived(bytes: number, atMs: number): void { if (!this.receiveEnded && !this.isTerminated) this.received.object(bytes, atMs); }
   /** @internal Peer reset accounting by the session's binding. */
   recordSubgroupReset(code: number): void { this.received.reset(code); }
+
+  /** @internal Freeze counters when the receiver leaves the session, even without a protocol transition. */
+  endReceiveStats(): void { this.receiveEnded = true; }
 
   requestedGroupOrder: GroupOrder | undefined;
   publisherGroupOrder: GroupOrder = 'ascending';
