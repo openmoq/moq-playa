@@ -429,6 +429,12 @@ export interface MediaSeekResource {
  * @see draft-ietf-moq-cmsf-00 §3.5.1 (packaging: "cmaf" in catalog)
  */
 export interface MediaSourceLike {
+  /** Instance lifetime native dropped video frames across owned element loads.
+   * Absent until a quality read succeeds; unavailable values do not add to player totals. */
+  readonly cumulativeDroppedVideoFrames?: number | undefined;
+  /** Instance lifetime native total video frames, including drops, across owned element loads.
+   * Absent until a quality read succeeds; unavailable values do not add to the native denominator. */
+  readonly cumulativeTotalVideoFrames?: number | undefined;
   /**
    * Replace the native MediaSource with a fresh resource, retiring old append
    * work with existing terminal observations. Keeps element/DRM ownership and

@@ -1131,6 +1131,7 @@ export class MseMediaSource implements MediaSourceLike {
     this.video.srcObject = null;
     checkAttachment('', null);
     this.video.load();
+    this.lastFrameQuality = null;
     checkAttachment('', null);
     this.ms = source;
     this.playTriggered = false;
@@ -1320,6 +1321,7 @@ export class MseMediaSource implements MediaSourceLike {
     this.video.srcObject = null;
     if (this.resourceRevision !== revision) return;
     this.video.load();
+    this.lastFrameQuality = null;
     if (this.resourceRevision !== revision) return;
     this.revokeOwnedUrl(state.url);
   }
@@ -2087,6 +2089,26 @@ export class MseMediaSource implements MediaSourceLike {
     this.finishEndOfStream();
   }
 
+  private droppedVideoFrames: number | undefined;
+  private totalVideoFrames: number | undefined;
+  private lastFrameQuality: Readonly<VideoPlaybackQualityStats> | null = null;
+  /** Instance lifetime native dropped frames, accumulated across owned element loads.
+   * Absent until a quality read succeeds; retained when later reads are unavailable. */
+  get cumulativeDroppedVideoFrames(): number | undefined { this.sampleFrameQuality(); return this.droppedVideoFrames; }
+  /** Instance lifetime native total frames (including drops), accumulated across owned element loads.
+   * Absent until a quality read succeeds; retained when later reads are unavailable. */
+  get cumulativeTotalVideoFrames(): number | undefined { this.sampleFrameQuality(); return this.totalVideoFrames; }
+
+  private sampleFrameQuality(): void {
+    const quality = this.getVideoPlaybackQuality();
+    if (!quality) return;
+    const last = this.lastFrameQuality;
+    const sameLoad = last && quality.totalVideoFrames >= last.totalVideoFrames && quality.droppedVideoFrames >= last.droppedVideoFrames;
+    this.droppedVideoFrames = (this.droppedVideoFrames ?? 0) + quality.droppedVideoFrames - (sameLoad ? last.droppedVideoFrames : 0);
+    this.totalVideoFrames = (this.totalVideoFrames ?? 0) + quality.totalVideoFrames - (sameLoad ? last.totalVideoFrames : 0);
+    this.lastFrameQuality = quality;
+  }
+
   getVideoPlaybackQuality(): Readonly<VideoPlaybackQualityStats> | null {
     if (this.destroyed || !this._attached || !this.videoBuffer) return null;
     try {
@@ -2226,6 +2248,7 @@ export class MseMediaSource implements MediaSourceLike {
   }
 
   private resetBuffers(): void {
+    this.sampleFrameQuality();
     // Cancel any in-flight startup FIRST: a late seeked/play from the
     // superseded generation must not resurrect playback against new buffers.
     this.cancelStartup();
@@ -2305,6 +2328,7 @@ export class MseMediaSource implements MediaSourceLike {
     if (this.destroyed) return;
     this.cancelStallEpisode();
     this.diag('destroy');
+    this.sampleFrameQuality();
     this.destroyed = true;
     this.revokeSwitchRecovery();
     this.cancelStartup();
@@ -2334,6 +2358,7 @@ export class MseMediaSource implements MediaSourceLike {
     this.video.removeAttribute('src');
     (this.video as any).srcObject = null;
     this.video.load();
+    this.lastFrameQuality = null;
     this.video.autoplay = this.originalAutoplay;
     this.onFirstFrame = null;
     this.onAttached = null;
