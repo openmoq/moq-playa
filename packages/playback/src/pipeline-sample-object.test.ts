@@ -412,3 +412,81 @@ describe('sample Objects in the playback pipeline', () => {
     expect((f.pipeline as unknown as { sampleBatches?: unknown }).sampleBatches).toBeUndefined(); f.pipeline.reset();
   });
 });
+
+it('counts a sample-count refusal before snapshotting its samples', () => {
+  const f = fixture({ maxPendingSamples: 1 }); f.pipeline.pushSampleObject(wire(), [sample(0), sample(1)]);
+  expect(f.pipeline.objectsDiscardedBeforeDecodeByReason['buffer full']).toBe(1);
+});
+it('counts aggregate sample-count refusal once per Object', () => {
+  const f = fixture({ maxPendingSamples: 2 }); f.pipeline.pushSampleObject(wire(), [sample(0)]);
+  f.pipeline.pushSampleObject(wire(7, 1), [sample(0), sample(1)]);
+  expect(f.pipeline.objectsDiscardedBeforeDecodeByReason['buffer full']).toBe(1);
+});
+it.each(['older group', 'earlier object'] as const)('counts an %s refused behind a throttled initial sample cursor', mode => {
+  const f = fixture(); f.pipeline.pushSampleObject(wire(7, 5), [sample(0)]);
+  f.pipeline.handleFeedback({ type: 'queue_pressure', mediaType: 'video', depth: 3, maxRecommended: 3 });
+  f.pipeline.tick(); expect(f.decoded()).toHaveLength(0);
+  f.pipeline.pushSampleObject(mode === 'older group' ? wire(6) : wire(7, 4), [sample(0)]);
+  expect(f.pipeline.objectsDiscardedBeforeDecodeByReason[mode === 'older group' ? 'stale group' : 'treated as a replay']).toBe(1);
+});
+it('counts stale Objects behind an extracted unfinished batch', () => {
+  const f = fixture(); f.pipeline.pushSampleObject(wire(), [sample(0), sample(1), sample(2)]); f.pipeline.tick();
+  expect(f.pipeline.pendingSampleCount).toBe(1);
+  f.pipeline.pushSampleObject(wire(6), [sample(0)]);
+  expect(f.pipeline.objectsDiscardedBeforeDecodeByReason['stale group']).toBe(1);
+});
+it('counts a replay of an already consumed Object', () => {
+  const f = fixture(); f.pipeline.pushSampleObject(wire(), [sample(0)]); f.pipeline.tick();
+  f.pipeline.pushSampleObject(wire(), [sample(0)]);
+  expect(f.pipeline.objectsDiscardedBeforeDecodeByReason['treated as a replay']).toBe(1);
+});
+it('counts stale Objects behind the consumed Group frontier', () => {
+  const f = fixture(); f.pipeline.pushSampleObject(wire(), [sample(0)]); f.pipeline.tick();
+  f.pipeline.pushSampleObject(wire(6), [sample(0)]);
+  expect(f.pipeline.objectsDiscardedBeforeDecodeByReason['stale group']).toBe(1);
+});
+
+it.each(['reset', 'switch'] as const)('counts queued Objects and a pending suffix once on %s', action => {
+  const f = fixture(); f.pipeline.pushSampleObject(wire(), [sample(0), sample(1), sample(2)]);
+  f.pipeline.pushSampleObject(wire(7, 1), [sample(0)]); f.pipeline.tick();
+  expect(f.pipeline.pendingSampleCount).toBe(2);
+  if (action === 'reset') f.pipeline.reset(); else f.pipeline.resetForTrackSwitch(8n);
+  expect(f.pipeline.objectsDiscardedBeforeDecodeByReason[action === 'reset' ? 'decoder reset' : 'track superseded']).toBe(2);
+});
+it('counts an Object awaiting a keyframe once even when several samples are rejected', () => {
+  const f = fixture(); f.pipeline.pushSampleObject(wire(), [sample(0, false), sample(1, false)]); f.pipeline.tick();
+  expect(f.decoded()).toHaveLength(0); expect(f.pipeline.objectsDiscardedBeforeDecodeByReason['awaiting keyframe']).toBe(1);
+});
+it('counts a mapped scheduling refusal as decoder policy', () => {
+  const f = fixture(); f.pipeline.setVideoTimingSource({ computeVideoRenderTime: () => null });
+  f.pipeline.pushSampleObject(wire(), [sample(0)]); f.pipeline.tick();
+  expect(f.pipeline.objectsDiscardedBeforeDecodeByReason['decoder policy']).toBe(1);
+});
+it('counts a discardable late Object before decode', () => {
+  const f = fixture(); f.pipeline.setVideoTimingSource({ computeVideoRenderTime: () => ({ renderTimeUs: 0, offsetUs: -600_000, shouldDrop: true }) });
+  const value = sample(0, false); f.pipeline.pushSampleObject(wire(), [{ ...value,
+    headers: { ...value.headers, videoFrameMarking: { ...value.headers.videoFrameMarking!, discardable: true } } }]);
+  f.pipeline.tick(); expect(f.decoded()).toHaveLength(0);
+  expect(f.pipeline.objectsDiscardedBeforeDecodeByReason['late frame']).toBe(1);
+});
+it('counts buffered Objects removed before independent sample recovery', () => {
+  const f = fixture(); f.pipeline.pushSampleObject(wire(), [sample(0)]); f.pipeline.tick();
+  f.pipeline.pushSampleObject(wire(7, 2), [sample(0, false)]);
+  f.pipeline.pushSampleObject(wire(7, 3), [sample(0)], undefined, { allowIndependentGap: true });
+  f.pipeline.tick(); expect(f.pipeline.objectsDiscardedBeforeDecodeByReason['awaiting keyframe']).toBe(1);
+});
+
+it.each(['video', 'audio'] as const)('counts only unfinished %s Objects when the decoder resets reentrantly', mediaType => {
+  for (const length of [1, 2]) {
+    let decoded = 0;
+    const f = fixture({ mediaType, onCommand: command => {
+      if (command.type === 'decode_video' || command.type === 'decode_audio') {
+        decoded++; f.pipeline.reset();
+      }
+    } });
+    f.pipeline.pushSampleObject(wire(), Array.from({ length }, (_, i) => sample(i, mediaType === 'audio' || i === 0)));
+    f.pipeline.tick();
+    expect(decoded).toBe(1);
+    expect(f.pipeline.objectsDiscardedBeforeDecodeByReason['decoder reset']).toBe(length === 1 ? 0 : 1);
+  }
+});

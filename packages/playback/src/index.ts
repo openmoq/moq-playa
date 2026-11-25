@@ -15,6 +15,7 @@ export type {
     PlaybackSample,
     PlaybackInputObserver,
     PlaybackInputDiscardReason,
+    PlaybackObjectDiscardCounts,
     ClockSource,
     DecoderCommand,
     ConfigureCommand,

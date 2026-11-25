@@ -144,3 +144,62 @@ it('bounds input associations without evicting ownership or changing media admis
   expect(decoded[1024]).not.toHaveProperty('inputToken');
   f.pipeline.reset(); expect(observer).not.toHaveBeenCalled();
 });
+
+const noDiscards = { 'stale group': 0, 'treated as a replay': 0, 'buffer full': 0, 'buffer eviction': 0, 'backlog shed': 0, 'skipped': 0, 'awaiting keyframe': 0, 'late frame': 0, 'track superseded': 0, 'decoder reset': 0, 'decoder policy': 0 };
+it.each(['stale group', 'treated as a replay', 'buffer full', 'buffer eviction', 'backlog shed'] as const)(
+  'counts %s in objects without diagnostic observers and preserves counts on reset', reason => {
+    const f = fixture('video', reason === 'buffer full' || reason === 'buffer eviction' ? 1 : 100);
+    f.pipeline.inputObserver = undefined;
+    if (reason === 'stale group') { f.pipeline.reset(2n); f.pipeline.pushObject(f.obj(0, 1)); }
+    if (reason === 'treated as a replay') { f.pipeline.pushObject(f.obj(0)); f.pipeline.pushObject(f.obj(0)); }
+    if (reason === 'buffer full' || reason === 'buffer eviction') {
+      f.pipeline.pushObject(f.obj(0, 0, 100));
+      f.pipeline.pushObject(f.obj(0, 1, reason === 'buffer full' ? 200 : 50));
+    }
+    if (reason === 'backlog shed') {
+      for (let group = 0; group < 4; group++) {
+        f.pipeline.pushObject(f.obj(0, group)); f.pipeline.pushObject(f.obj(1, group));
+      }
+      f.pipeline.tick();
+    }
+    const expected = { ...noDiscards, [reason]: reason === 'backlog shed' ? 2 : 1 };
+    const snapshot = f.pipeline.objectsDiscardedBeforeDecodeByReason;
+    expect(snapshot).toEqual(expected);
+    expect(Object.isFrozen(snapshot)).toBe(true);
+    f.pipeline.reset(); f.pipeline.resetForTrackSwitch(10n);
+    expect(f.pipeline.objectsDiscardedBeforeDecodeByReason[reason]).toBe(expected[reason]);
+    expect(snapshot).toEqual(expected);
+  });
+it('does not count accepted objects as discarded before decode', () => {
+  const f = fixture(); f.pipeline.inputObserver = undefined;
+  f.pipeline.pushObject(f.obj(0), { captureTimestamp: 1_000_000n }); f.pipeline.tick();
+  expect(f.commands.filter(command => command.type === 'decode_audio')).toHaveLength(1);
+  expect(f.pipeline.objectsDiscardedBeforeDecodeByReason).toEqual(noDiscards);
+});
+
+it('counts Objects abandoned with a missing video dependency', () => {
+  const f = fixture('video'); f.pipeline.pushObject(f.obj(1)); f.pipeline.pushObject(f.obj(2));
+  f.pipeline.tick(); f.advance(); f.pipeline.tick();
+  expect(f.pipeline.objectsDiscardedBeforeDecodeByReason['skipped']).toBe(2);
+});
+it('counts a late buffered tail discarded by the forward gap skip', () => {
+  let now = 0;
+  const clock = { now: () => now }, f = fixture('video');
+  const pipeline = new PlaybackPipeline({ mediaType: 'video', clock,
+    config: { gapTimeoutUs: 200_000, driftThresholdUs: 500_000, maxBufferDepth: 100 },
+    sync: new SyncController({ clock, driftThresholdUs: 500_000 }), onCommand() {},
+    onEvent(event) { if (event.type === 'skip_forward') pipeline.pushObject(f.obj(1)); } });
+  pipeline.configure(Uint8Array.of(1)); pipeline.pushObject(f.obj(0)); pipeline.tick(); pipeline.endGroup(0n);
+  pipeline.pushObject(f.obj(0, 2)); pipeline.tick(); now = 300_000; pipeline.tick();
+  expect(pipeline.objectsDiscardedBeforeDecodeByReason['skipped']).toBe(1);
+});
+it('counts startup audio Objects removed while awaiting the first Object', () => {
+  const f = fixture('audio'); f.pipeline.pushObject(f.obj(1)); f.pipeline.tick();
+  expect(f.pipeline.objectsDiscardedBeforeDecodeByReason['awaiting keyframe']).toBe(1);
+});
+
+it('counts an ordinary Object rejected by the keyframe gate', () => {
+  const f = fixture('video'); f.pipeline.pushObject(f.obj(0), { videoFrameMarking: { independent: false,
+    startOfFrame: true, endOfFrame: true, discardable: false, baseLayerSync: false, temporalId: 0 } });
+  f.pipeline.tick(); expect(f.pipeline.objectsDiscardedBeforeDecodeByReason['awaiting keyframe']).toBe(1);
+});
