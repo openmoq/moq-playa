@@ -1,3 +1,4 @@
+import { createStatsSource } from './media-diagnostics.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SyncController } from '@openmoq/playback';
 import { MoqtPlayer } from './player.js';
@@ -9,8 +10,8 @@ import type { MoqtPlayerConfig } from './config.js';
 
 const players: MoqtPlayer[] = [];
 afterEach(async () => { for (const player of players.splice(0)) await player.destroy(); });
-function makePlayer() {
-  const player = new MoqtPlayer({ url: 'https://relay.example.com/moq', namespace: 'stats', createTransport: vi.fn() });
+function makePlayer(config: Partial<MoqtPlayerConfig> = {}) {
+  const player = new MoqtPlayer({ url: 'https://relay.example.com/moq', namespace: 'stats', createTransport: vi.fn(), ...config });
   players.push(player);
   const state = player as unknown as { syncController: SyncController | null; mediaSource: MediaSourceLike | null; _stats: StatsAccumulator;
     // Narrow reach into the selection and the live LOC graph the stats getter reads.
@@ -90,6 +91,23 @@ it('copies named playback-quality properties from a valid accessor adapter', () 
 });
 
 
+it.each(['absent', 'null', 'negative', 'infinite', 'nan', 'throws', 'zero', 'positive'] as const)(
+  'reports media element buffer depth only when measured: %s', async (measurement) => {
+    const { player, state } = makePlayer({ knownTracks: { video: { name: 'v', codec: 'avc1.64001e' } } });
+    state._selection = { ...state._selection, video: { name: 'v' } };
+    const values = { null: null, negative: -1, infinite: Infinity, nan: NaN, zero: 0, positive: 1_500_000 };
+    state.mediaSource = measurement === 'absent' ? source() : { ...source(), getBufferAheadUs: () => {
+      if (measurement === 'throws') throw new Error('detached');
+      return values[measurement];
+    } };
+    const measured = measurement === 'zero' || measurement === 'positive';
+    expect(player.stats.videoBufferDepth).toBe(measurement === 'positive' ? 1.5 : 0);
+    const playback = (await createStatsSource(player).getStats()).get('playback');
+    if (measured) expect(playback).toHaveProperty('videoBufferDepth', measurement === 'positive' ? 1.5 : 0);
+    else expect(playback).not.toHaveProperty('videoBufferDepth');
+  },
+);
+
 describe('player stats buffer depths', () => {
   it('reports the media element buffer ahead for media it owns', () => {
     const { player, state } = makePlayer();
@@ -156,4 +174,42 @@ it('counts decoded frames once when the renderer discards late output', () => {
   counts.statsRenderer = { lateFramesDiscarded: 10 };
   for (let i = 0; i < 100; i++) state._stats.recordFrameDecoded();
   expect(player.stats).toMatchObject({ framesDropped: 10, dropRatio: 0.1 });
+});
+
+it('keeps report drop counters across a modeled media reload that overtakes the previous total', async () => {
+  const { player, state } = makePlayer({ knownTracks: { video: { name: 'v', codec: 'avc1.64001e' } } });
+  let drops = 50, total = 100;
+  const quality = { totalVideoFrames: 100, droppedVideoFrames: 50, displayedVideoFrames: 50, creationTimeMs: 1 };
+  state.mediaSource = { ...source(), get cumulativeDroppedVideoFrames() { return drops; },
+    get cumulativeTotalVideoFrames() { return total; }, getVideoPlaybackQuality: () => quality };
+  const reports = createStatsSource(player), before = (await reports.getStats()).get('video-playout');
+  // The native owner accumulates the new load; its raw quality counters restart.
+  quality.totalVideoFrames = 200; quality.droppedVideoFrames = 1; quality.displayedVideoFrames = 199;
+  drops = 51; total = 300;
+  const after = (await reports.getStats()).get('video-playout');
+  expect(before).toMatchObject({ framesDropped: 50 });
+  expect(after).toMatchObject({ id: before!.id, framesDropped: 51 });
+  expect(player.stats.videoPlaybackQuality?.droppedVideoFrames).toBe(1);
+});
+
+it('omits unmeasured native drops from reports and retains a measured zero after retirement', async () => {
+  const { player, state } = makePlayer({ knownTracks: { video: { name: 'v', codec: 'avc1.64001e' } } });
+  let drops: number | undefined, total: number | undefined;
+  const measured = { ...source(), get cumulativeDroppedVideoFrames() { return drops; },
+    get cumulativeTotalVideoFrames() { return total; } };
+  state.mediaSource = measured;
+  const reports = createStatsSource(player);
+  expect((await reports.getStats()).has('video-playout')).toBe(false);
+  expect(player.stats.framesDropped).toBe(0);
+  drops = 0; total = 10;
+  expect((await reports.getStats()).get('video-playout')).toMatchObject({ framesDropped: 0 });
+  state.mediaSource = source();
+  expect((await reports.getStats()).get('video-playout')).toMatchObject({ framesDropped: 0 });
+  state.mediaSource = measured;
+  drops = 2; total = 20;
+  expect((await reports.getStats()).get('video-playout')).toMatchObject({ framesDropped: 2 });
+  expect(player.stats.dropRatio).toBe(0.1);
+  state.mediaSource = source();
+  expect((await reports.getStats()).get('video-playout')).toMatchObject({ framesDropped: 2 });
+  expect(player.stats.dropRatio).toBe(0.1);
 });

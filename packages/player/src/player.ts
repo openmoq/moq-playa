@@ -64,6 +64,7 @@ import { WatchdogController } from './watchdog.js';
 import { MediaLivenessMonitor, type LivenessTrack } from './media-liveness.js';
 import { PlayerStateMachine, PlayerState, type PlayerStateValue } from './state.js';
 import type { PlayerEventMap } from './events.js';
+import { diagnosticTeardown } from './diagnostics.js';
 import type { PlayerConnectionObservation, PlayerDiagnosticConnection, PlayerDiagnosticSnapshot } from './diagnostics.js';
 import {
   DEFAULT_PLAYER_CONFIG,
@@ -985,12 +986,23 @@ export class MoqtPlayer {
    */
   private readonly sampledGapCounts = new WeakMap<PlaybackPipeline, number>();
   private pipelineGapCount = 0;
+  private usedFramePlayback = false;
+  private usedVideoFramePlayback = false;
+  private usedMediaElementPlayback = false;
   private _videoPipeline: PlaybackPipeline | null = null;
   private _audioPipeline: PlaybackPipeline | null = null;
   private get videoPipeline(): PlaybackPipeline | null { return this._videoPipeline; }
-  private set videoPipeline(value: PlaybackPipeline | null) { if (value !== this._videoPipeline) { this.samplePipelineGapCount(this._videoPipeline); this.sampleFrameCounts(this._videoPipeline); } this._videoPipeline = value; }
+  private set videoPipeline(value: PlaybackPipeline | null) {
+    if (value) { this.usedFramePlayback = true; this.usedVideoFramePlayback = true; }
+    if (value !== this._videoPipeline) { this.samplePipelineGapCount(this._videoPipeline); this.sampleFrameCounts(this._videoPipeline); }
+    this._videoPipeline = value;
+  }
   private get audioPipeline(): PlaybackPipeline | null { return this._audioPipeline; }
-  private set audioPipeline(value: PlaybackPipeline | null) { if (value !== this._audioPipeline) this.samplePipelineGapCount(this._audioPipeline); this._audioPipeline = value; }
+  private set audioPipeline(value: PlaybackPipeline | null) {
+    if (value) this.usedFramePlayback = true;
+    if (value !== this._audioPipeline) this.samplePipelineGapCount(this._audioPipeline);
+    this._audioPipeline = value;
+  }
 
   private samplePipelineGapCount(pipeline: PlaybackPipeline | null): void {
     if (!pipeline) return;
@@ -1024,6 +1036,7 @@ export class MoqtPlayer {
   private _mediaSource: MediaSourceLike | null = null;
   private get mediaSource(): MediaSourceLike | null { return this._mediaSource; }
   private set mediaSource(value: MediaSourceLike | null) {
+    if (value) this.usedMediaElementPlayback = true;
     if (value !== this._mediaSource) this.sampleFrameCounts(this._mediaSource);
     this._mediaSource = value;
   }
@@ -1035,6 +1048,7 @@ export class MoqtPlayer {
   }
   private readonly sampledFrameCounts = new WeakMap<object, readonly [number, number]>();
   private framesDropped = 0;
+  private hasMeasuredNativeVideoDrops = false;
   private frameDenominator = 0;
   // Weak keys prevent restored owners being counted twice without retaining retired outputs.
   private sampleFrameCounts(part: (Pick<VideoRendererLike, 'lateFramesDiscarded'>
@@ -1043,6 +1057,7 @@ export class MoqtPlayer {
     if (!part) return;
     try {
       const nativeDrops = part.cumulativeDroppedVideoFrames, nativeTotal = part.cumulativeTotalVideoFrames;
+      if (nativeDrops !== undefined) this.hasMeasuredNativeVideoDrops = true;
       const lateDrops = part.lateFramesDiscarded ?? 0;
       const drops = (nativeDrops ?? 0) + lateDrops + (part.staleObjectsDiscardedFromSkippedGroups ?? 0)
         + Object.entries(part.objectsDiscardedBeforeDecodeByReason ?? {}).reduce((sum, [reason, count]) =>
@@ -4740,6 +4755,7 @@ export class MoqtPlayer {
 
   /** On-demand copied metadata for optional tooling; never retains media or credentials. */
   diagnosticSnapshot(): PlayerDiagnosticSnapshot {
+    this.sampleFrameCounts(this.mediaSource);
     const connections: PlayerDiagnosticConnection[] = [];
     const add = (connection: MoqtConnection | null | undefined, endpoint: string | undefined) => {
       if (!connection || connections.some(c => c.connection === connection)) return;
@@ -4757,6 +4773,9 @@ export class MoqtPlayer {
       namespace: [...trackNamespaceFields(track, this.config.namespace)], name: track.name,
       mediaType: track.role ?? null, codec: track.codec ?? null, packaging: track.packaging ?? null,
     }));
+    let elementBufferUs: number | null = null;
+    try { elementBufferUs = this.mediaSource?.getBufferAheadUs?.() ?? null; }
+    catch { /* Optional adapter measurements cannot break a snapshot. */ }
     const subscriptions: PlayerDiagnosticSnapshot['subscriptions'][number][] = [];
     for (const [requestId, sub] of this.activeSubscriptions) {
       const connection = sub.trackAlias !== null && this.supersededRouting?.aliases.has(sub.trackAlias)
@@ -4780,7 +4799,14 @@ export class MoqtPlayer {
         + (this.locDiagnosticBindings?.pipelines.reduce((sum, pipeline) => sum + pipeline.inputEvidenceLossCount, 0) ?? 0),
     }; }
     catch { /* A faulty custom diagnostics getter cannot break a player snapshot. */ }
-    return { destroyed: this._destroyed, state: this.state, connections, tracks, subscriptions, ...(mediaStages ? { mediaStages } : {}) };
+    return {
+      playbackPaths: { video: this.usedVideoFramePlayback || (!this.config.disableVideo && this.mseSelection('video') !== null),
+        videoBuffer: this.videoPipeline !== null ? this.videoBufferDurationUs() !== null
+          : elementBufferUs !== null && Number.isFinite(elementBufferUs) && elementBufferUs >= 0
+            && !this.config.disableVideo && this.mseSelection('video') !== null,
+        frame: this.usedFramePlayback, videoFrame: this.usedVideoFramePlayback,
+        mediaElement: this.usedMediaElementPlayback, videoDrops: this.usedVideoFramePlayback || this.hasMeasuredNativeVideoDrops },
+      destroyed: this._destroyed, state: this.state, connections, tracks, subscriptions, ...(mediaStages ? { mediaStages } : {}) };
   }
 
   /**
@@ -11106,6 +11132,8 @@ export class MoqtPlayer {
   async destroy(): Promise<void> {
     if (this._destroyed) return;
     this._destroyed = true;
+    const capture = diagnosticTeardown.get(this); diagnosticTeardown.delete(this);
+    try { capture?.(); } catch { /* Optional report failures cannot interrupt teardown. */ }
     this.catalogReselection?.cancel(); this.catalogReselection = null;
     this.stopLiveCatchUp();
     const retirementFailures: unknown[] = [];

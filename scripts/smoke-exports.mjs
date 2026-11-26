@@ -226,6 +226,35 @@ testImport('H264Strategy not in root', `import { H264Strategy } from '@openmoq/b
 testImport('isAnnexB not in root',     `import { isAnnexB } from '@openmoq/browser'; if (!isAnnexB) throw 1;`, false);
 testImport('readU32 not in root',      `import { readU32 } from '@openmoq/browser'; if (!readU32) throw 1;`, false);
 
+// Compile against the published declarations, without workspace source aliases.
+const statsConsumer = join(consumerDir, 'stats.mts');
+writeFileSync(statsConsumer, `
+import { MoqtPlayer } from '@openmoq/player';
+import * as root from '@openmoq/player';
+import { Player } from '@openmoq/playa';
+import { createStatsSource, type PlayerStatsReport } from '@openmoq/player/diagnostics';
+declare const engine: MoqtPlayer;
+declare const facade: Player;
+const report: Promise<PlayerStatsReport> = createStatsSource(engine).getStats();
+createStatsSource(facade.diagnosticSource).getStats();
+// @ts-expect-error Ordinary engines have no report method.
+engine.getStats();
+// @ts-expect-error Ordinary facades have no report method.
+facade.getStats();
+// @ts-expect-error The root does not import the optional implementation.
+root.createStatsSource(engine);
+// @ts-expect-error The root has no report method.
+root.getStats();
+void report;
+`);
+try {
+  execFileSync(process.execPath, [join(ROOT, 'node_modules/typescript/bin/tsc'), '--noEmit', '--strict',
+    '--skipLibCheck', '--target', 'ES2022', '--module', 'NodeNext', statsConsumer], { stdio: 'pipe' });
+  passed++; console.log('  PASS optional stats declarations');
+} catch (error) {
+  failed++; console.error('  FAIL optional stats declarations', error.stdout?.toString() ?? error);
+}
+
 // ── Summary ──────────────────────────────────────────────────────────
 
 console.log(`\n${passed} passed, ${failed} failed`);

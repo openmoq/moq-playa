@@ -1,3 +1,4 @@
+import { createStatsSource } from './media-diagnostics.js';
 import { describe, expect, it, vi } from 'vitest';
 import { MoqtConnection, type WebTransportLike } from '@openmoq/webtransport';
 import { createLoopback, flush } from '../../webtransport/src/testkit/loopback.js';
@@ -623,11 +624,30 @@ it('retains committed switch and seek totals through a relay-requested migration
   const connected = server.connect(pair.b); void connected.catch(() => {});
   const f = await fixture(18, 1, undefined, false, { connection: next, transport: pair.a });
   const migrated = vi.fn(); f.player.on('session_migrated', migrated);
+  const reports = createStatsSource(f.player);
+  let previous = await reports.getStats();
+  const checkCounters = async () => {
+    const current = await reports.getStats();
+    for (const id of ['playback', 'video-playout']) {
+      const before = previous.get(id), after = current.get(id);
+      if (id === 'video-playout' && before === undefined) continue;
+      expect(before).toBeDefined();
+      expect(after).toBeDefined();
+      for (const key of ['qualitySwitchCount', 'seeksStarted', 'seeksLanded', 'seeksFailed', 'reconnectCount', 'framesDecoded', 'framesDropped', 'framesRendered'] as const) {
+        if (key in before! && key in after!) {
+          const oldValue = Reflect.get(before!, key), value = Reflect.get(after!, key);
+          expect(value).toBeGreaterThanOrEqual(oldValue);
+          expect(value).toBe(f.player.stats[key]);
+        }
+      }
+    }
+    previous = current;
+  };
   try {
     await f.player.selectVideoTrack('low'); await flush(256);
     await f.server.acceptSubscribe(f.subs.find(sub => sub.name === 'low')!.id, 201n);
     await f.send(201n, buildChunk({ trackId: 1, bmdt: 0n, samples: [{ duration: 2000, size: 4, flags: SYNC_FLAGS }], mdat: Uint8Array.of(1, 2, 3, 4) }));
-    expect(f.player.stats.qualitySwitchCount).toBe(1);
+    expect(f.player.stats.qualitySwitchCount).toBe(1); await checkCounters();
     await f.player.seek(5000); await flush(256);
     await f.server.rejectFetch(f.fetches[0]!.id, 3n, 'history unavailable'); await flush(256);
     await f.player.seek(5000); await flush(256);
@@ -635,7 +655,7 @@ it('retains committed switch and seek totals through a relay-requested migration
     await f.server.acceptFetch(id, { endOfTrack: 1, endLocation: { group: 3n, object: 1n } });
     await f.deliver(await f.server.openFetchStream(id)); f.append(); await flush(256); f.land(); await flush(256);
     expect(f.seeked).toHaveBeenCalledOnce(); expect(f.errors).toHaveLength(1);
-    const before = f.player.stats;
+    const before = f.player.stats; await checkCounters();
     const init = buildInit({ trackId: 1, timescale: 1000, handler: 'vide' });
     const catalog = enc.encode(JSON.stringify({ version: '1', tracks: f.player.availableVideoTracks.map(track =>
       ({ ...track, packaging: 'cmaf', role: 'video', altGroup: 1, isLive: false, initData: Buffer.from(init).toString('base64') })) }));
@@ -647,10 +667,16 @@ it('retains committed switch and seek totals through a relay-requested migration
         await server.sendObject(stream, 0n, catalog); await server.closeSubgroup(stream);
       }
     };
+    const beforeHandover = await reports.getStats();
     await f.server.sendGoaway({ newSessionUri: 'https://next.example/moq', requestId: 1000n, timeout: 0n });
     await flush(2048);
     expect(migrated, JSON.stringify(f.errors)).toHaveBeenCalledOnce(); await connected;
-    expect(f.player.stats.reconnectCount).toBe(1);
+    expect(f.player.stats.reconnectCount).toBe(1); await checkCounters();
+    const afterHandover = await reports.getStats();
+    for (const [id, object] of beforeHandover) if (object.type === 'moq-session' || object.type === 'moq-subscription') {
+      expect(afterHandover.has(id)).toBe(true);
+      expect(afterHandover.get(id)).toMatchObject({ objectsReceived: object.objectsReceived, payloadBytesReceived: object.payloadBytesReceived });
+    }
     expect(f.player.stats).toMatchObject({ qualitySwitchCount: 1,
       qualitySwitchCountByDirection: { up: 0, down: 1, equal: 0, unknown: 0 },
       qualitySwitchCountByReason: { manual: 1 }, seeksStarted: 2, seeksLanded: 1, seeksFailed: 1 });

@@ -1,3 +1,4 @@
+import { createStatsSource } from '@openmoq/player/diagnostics';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MoqtPlayer } from '@openmoq/player';
 import { DiagnosticRegistry } from './registry.js';
@@ -485,4 +486,47 @@ it('does not invent an alias binding for an observed FETCH receipt', async () =>
       expect.objectContaining({ trackAlias: '77' }),
     ]);
   } finally { attached.owner.close(); installed.dispose(); registry.dispose(); await h.close(); }
+});
+
+it('deduplicates the stats source and its engine', async () => {
+  const engine = player(), registry = new DiagnosticRegistry();
+  const installed = installPlayerDiagnostics(engine, { registry, exposure: 'development' });
+  try { expect(() => installPlayerDiagnostics(createStatsSource(engine), { registry, exposure: 'development' })).toThrow(/already/); }
+  finally { installed.dispose(); registry.dispose(); await engine.destroy(); }
+});
+
+it.each([14, 16] as const)('keeps teardown facts observable on draft %i', async draft => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const { a, b } = createLoopback(), client = new MoqtConnection(draft), server = new MoqtConnection(draft, { role: 'server' });
+  server.onSubscribe = id => { void server.acceptSubscribe(id, id + 100n); };
+  server.onFetch = () => {};
+  const serving = server.connect(b, { maxRequestId: varint(1000n) });
+  await client.connect(a); await serving;
+  const engine = new MoqtPlayer({ url: 'https://relay.example/moq', namespace: 'live', draftVersion: draft,
+    knownTracks: { video: { name: 'video', codec: 'av01.0.08M.08' } }, disableAudio: true,
+    connection: client });
+  const registry = new DiagnosticRegistry(), installed = installPlayerDiagnostics(engine, { registry, exposure: 'development' });
+  const attached = attach(registry, installed.source), observed: Fact[] = [];
+  const remove = client.observeQlogEvents(() => { queueMicrotask(() => observed.push(...facts(attached.drain()))); });
+  try {
+    const source = createStatsSource(engine);
+    await engine.load(); await flush(200);
+    const fetch = await engine.fetch('video', { startGroup: 0, startObject: 0, endGroup: 2, endObject: 0 });
+    await flush(100); expect(client.session.getFetch(fetch)).toBeDefined();
+    observed.length = 0; attached.drain();
+    // Pace the external owner's close so a polling panel observes the teardown interval.
+    const unsubscribe = client.unsubscribe.bind(client); let removals = 0;
+    vi.spyOn(client, 'unsubscribe').mockImplementation(async id => {
+      if (removals === 0) await client.fetchCancel(fetch);
+      await unsubscribe(id);
+      if (++removals === 2) {
+        await client.close(); vi.advanceTimersByTime(250); observed.push(...facts(attached.drain()));
+      }
+    });
+    await engine.destroy(); await flush(200);
+    expect(observed).toContainEqual(expect.objectContaining({ kind: 'control', messageType: 'FETCH_CANCEL' }));
+    expect(observed).toContainEqual(expect.objectContaining({ kind: 'control', messageType: 'UNSUBSCRIBE' }));
+    expect(observed).toContainEqual(expect.objectContaining({ kind: 'session', state: 'closed' }));
+    expect((await source.getStats()).get('playback')).toMatchObject({ state: 'ended' });
+  } finally { remove(); attached.owner.close(); installed.dispose(); registry.dispose(); await engine.destroy(); await server.close(); }
 });

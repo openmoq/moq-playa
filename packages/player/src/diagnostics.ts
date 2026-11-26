@@ -29,6 +29,17 @@ export interface PlayerDiagnosticSubscription {
   readonly mediaType: string;
 }
 export interface PlayerDiagnosticSnapshot {
+  /** Diagnostics-only report availability: video is selected or previously used by a frame path;
+   * videoBuffer is currently owned; frame, videoFrame and mediaElement persist once used.
+   * videoDrops requires a video frame path or a measured native drop counter, retained after retirement. */
+  readonly playbackPaths?: {
+    readonly video: boolean;
+    readonly videoBuffer: boolean;
+    readonly frame: boolean;
+    readonly videoFrame: boolean;
+    readonly mediaElement: boolean;
+    readonly videoDrops: boolean;
+  };
   readonly mediaStages?: { readonly evidenceLossCount: number; readonly unobservableAppendCount: number; readonly unattributedInputCount: number;
     readonly decodedVideoCount?: number | null; readonly decodedAudioCount?: number | null;
     readonly unobservableVideoCount?: number; readonly unobservableAudioCount?: number;
@@ -57,3 +68,6 @@ export interface PlayerDiagnosticFacade {
   /** The same engine for every access; facade and engine represent one source. */
   readonly diagnosticSource: PlayerDiagnosticSource;
 }
+
+/** @internal Single optional report capture; called before teardown, never a public observer. */
+export const diagnosticTeardown = new WeakMap<object, () => void>();

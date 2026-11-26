@@ -1,3 +1,4 @@
+import { createStatsSource } from './media-diagnostics.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { liveLocFixture } from '../test-support/live-loc.js';
 import type { LocGroupCadence } from './loc-group-cadence.js';
@@ -77,8 +78,10 @@ it('does not use another track\'s measured duration', async () => {
     expect(f.player.stats.videoBufferDepth).toBe(1.5);
     state._selection = { ...selection, video: { ...selection.video, name: 'v2' } };
     expect(f.player.stats.videoBufferDepth).toBe(0);
+    expect((await createStatsSource(f.player).getStats()).get('playback')).not.toHaveProperty('videoBufferDepth');
     state._selection = { ...selection, video: { ...selection.video, namespaceFields: ['other'] } };
     expect(f.player.stats.videoBufferDepth).toBe(0);
+    expect((await createStatsSource(f.player).getStats()).get('playback')).not.toHaveProperty('videoBufferDepth');
   } finally { state._selection = selection; await f.close(); }
 });
 
@@ -88,7 +91,9 @@ it('reports zero buffer depth until a Group duration is measured', async () => {
     f.player.play();
     await f.send('v', 0n, 0n, 0n);
     expect(f.player.stats.videoBufferDepth).toBe(0);
+    expect((await createStatsSource(f.player).getStats()).get('playback')).not.toHaveProperty('videoBufferDepth');
     await f.send('v', 1n, 0n, 500_000n);
     expect(f.player.stats.videoBufferDepth).toBe(1);
+    expect((await createStatsSource(f.player).getStats()).get('playback')).toHaveProperty('videoBufferDepth', 1);
   } finally { await f.close(); }
 });
