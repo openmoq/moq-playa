@@ -40,6 +40,8 @@ export interface PlayerDiagnosticSnapshot {
     readonly mediaElement: boolean;
     readonly videoDrops: boolean;
   };
+  /** Consuming live frame subscription and Group; absent without a known position and owner. */
+  readonly currentVideoGroup?: { readonly connection: MoqtConnection; readonly requestId: bigint; readonly groupId: bigint };
   readonly mediaStages?: { readonly evidenceLossCount: number; readonly unobservableAppendCount: number; readonly unattributedInputCount: number;
     readonly decodedVideoCount?: number | null; readonly decodedAudioCount?: number | null;
     readonly unobservableVideoCount?: number; readonly unobservableAudioCount?: number;

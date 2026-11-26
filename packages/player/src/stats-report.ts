@@ -42,7 +42,9 @@ export interface MoqSubscriptionStats extends PlayerStatsBase, Partial<Omit<Subs
   readonly mediaType?: string;
   readonly state?: string;
   readonly largestLocation?: { readonly groupId: bigint; readonly objectId: bigint };
-
+  /** Largest Object Group minus consumed Group, not publisher live edge or network lag.
+   * A gauge on the video frame path only that can restart on seek; absent without both positions or when negative. */
+  readonly groupsBehind?: bigint;
 }
 /** @experimental Catalog metadata for a subscribed track. */
 export interface MoqCodecStats extends PlayerStatsBase {
@@ -170,11 +172,13 @@ export function createStatsSource(player: PlayerDiagnosticSource): PlayerStatsSo
         if (codecId && codec) put({ id: codecId, type: 'moq-codec', timestamp, codec,
           ...present({ mediaType: meta?.mediaType, packaging: track?.packaging }) });
         const sub = (connection.session.getSubscription(requestId) ?? connection.session.getIncomingSubscription(requestId)), largestLocation = sub?.largestLocation;
+        const group = snapshot.currentVideoGroup;
         put({ id: `${prefix}-subscription-${requestId}`, type: 'moq-subscription', timestamp, sessionId, requestId,
           ...receive(received), ...present({ trackAlias: received?.trackAlias, endedBy: received?.endedBy,
             errorCode: received?.errorCode, terminationCode: received?.terminationCode, errorReason: received?.errorReason }), ...present({ codecId, state: sub?.state, largestLocation }),
           ...(meta ? { namespace: meta.namespace, name: meta.name, mediaType: meta.mediaType } : {}),
-          ...(meta?.mediaType === 'video' && report.has('video-playout') ? { playoutId: 'video-playout' } : {}) });
+          ...(meta?.mediaType === 'video' ? { ...(report.has('video-playout') ? { playoutId: 'video-playout' } : {}),
+            ...(group?.connection === connection && group.requestId === requestId && largestLocation && largestLocation.groupId >= group.groupId ? { groupsBehind: largestLocation.groupId - group.groupId } : {}) } : {}) });
       }
     }
     return report;

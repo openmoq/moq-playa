@@ -1715,14 +1715,16 @@ export class MoqtPlayer {
   /** Only playback-admitted Objects advance the handover watermark. */
   private readonly deliveredLocations = new WeakMap<object, { group: bigint; object: bigint }>();
   private readonly deliverySubscriptions = new Map<bigint, object>();
+  private readonly videoPipelineSubscriptions = new WeakMap<PlaybackPipeline, object>();
 
   /** One initial retrieval and its completed/abandoned fence per issued owner. */
   private readonly warmMediaOwners = new Map<object, WarmMediaOwner>();
 
-  private recordDeliveredObject(obj: { kind: MoqtObject['kind']; trackAlias: bigint; groupId: bigint; objectId: bigint }): void {
+  private recordDeliveredObject(obj: { kind: MoqtObject['kind']; trackAlias: bigint; groupId: bigint; objectId: bigint }, pipeline?: PlaybackPipeline): void {
     if (obj.kind !== 'data') return;
     const sub = this.deliverySubscriptions.get(BigInt(obj.trackAlias));
     if (!sub) return;
+    if (pipeline && pipeline === this.videoPipeline) this.videoPipelineSubscriptions.set(pipeline, sub);
     const previous = this.deliveredLocations.get(sub);
     const location = { group: BigInt(obj.groupId), object: BigInt(obj.objectId) };
     if (!previous || location.group > previous.group || location.group === previous.group && location.object > previous.object) {
@@ -3464,7 +3466,7 @@ export class MoqtPlayer {
       this.discardMediaInput(input, 'track superseded'); return;
     }
     const pipeline = mediaType === 'video' ? this.videoPipeline : this.audioPipeline;
-    if (pipeline) this.recordDeliveredObject(frame);
+    if (pipeline) this.recordDeliveredObject(frame, pipeline);
     if (!pipeline) this.discardMediaInput(input, 'not attached');
     else if (samples && frame.kind === 'data') pipeline.pushSampleObject(frame, samples, input, {
       ...(delivery?.backfill ? { backfill: true } : {}), allowIndependentGap: samples[0]?.chunk.type === 'key',
@@ -4298,7 +4300,7 @@ export class MoqtPlayer {
     const toFlush = keyframeIdx >= 0 ? staged.slice(keyframeIdx) : staged;
     for (const entry of keyframeIdx > 0 ? staged.slice(0, keyframeIdx) : []) this.discardMediaInput(entry.input, 'awaiting keyframe');
     for (const { obj: stagedObj, headers: stagedHeaders, samples, input } of toFlush) {
-      if (this.videoPipeline) this.recordDeliveredObject(stagedObj);
+      if (this.videoPipeline) this.recordDeliveredObject(stagedObj, this.videoPipeline);
       if (!this.videoPipeline) this.discardMediaInput(input, 'not attached');
       else if (samples && stagedObj.kind === 'data') this.videoPipeline.pushSampleObject(stagedObj, samples, input, { allowIndependentGap: samples[0]?.chunk.type === 'key' });
       else if (input) this.videoPipeline.pushObject(stagedObj, stagedHeaders, input);
@@ -4799,7 +4801,12 @@ export class MoqtPlayer {
         + (this.locDiagnosticBindings?.pipelines.reduce((sum, pipeline) => sum + pipeline.inputEvidenceLossCount, 0) ?? 0),
     }; }
     catch { /* A faulty custom diagnostics getter cannot break a player snapshot. */ }
-    return {
+    const groupId = this.videoPipeline?.currentGroupId, selected = this.mseSelection('video');
+    const consumer = !this.activeLocSeek && subscriptions.find(sub => sub.mediaType === 'video' && sub.trackAlias !== null
+      && sub.connection === this.connection && identityKey(sub.namespace, sub.name) === selected?.key
+      && this.activeSubscriptions.get(sub.requestId) === (this.videoPipeline && this.videoPipelineSubscriptions.get(this.videoPipeline)));
+    return { ...(groupId !== undefined && groupId >= 0n && consumer
+      ? { currentVideoGroup: { connection: consumer.connection, requestId: consumer.requestId, groupId } } : {}),
       playbackPaths: { video: this.usedVideoFramePlayback || (!this.config.disableVideo && this.mseSelection('video') !== null),
         videoBuffer: this.videoPipeline !== null ? this.videoBufferDurationUs() !== null
           : elementBufferUs !== null && Number.isFinite(elementBufferUs) && elementBufferUs >= 0
@@ -5057,7 +5064,7 @@ export class MoqtPlayer {
           this.discardMediaInput(input, deliveryState === PlayerState.PAUSED ? 'paused' : 'route retired'); return;
         }
       }
-      if (pipeline) this.recordDeliveredObject(obj);
+      if (pipeline) this.recordDeliveredObject(obj, pipeline);
       if (pipeline && (mediaType === 'video' || mediaType === 'audio') && obj.kind === 'data'
           && !delivery?.backfill && !delivery?.fetched && headers.captureTimestamp !== undefined) {
         const record = this.livePlaybackRecord(), previous = record?.newest.get(mediaType);
