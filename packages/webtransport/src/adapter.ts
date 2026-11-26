@@ -8214,7 +8214,7 @@ export class MoqtConnection {
       const discard = !aliasDraining && doneAlias !== undefined
         ? this.applyTerminalStreamCount(doneAlias, BigInt(streamCount), originalId)
         : Promise.resolve();
-      await this.executeActions(this.session.handleInboundPublishDone(originalId));
+      await this.executeActions(this.session.handleInboundPublishDone(originalId, message.statusCode));
       this.onMessage?.(stamped);
       ctx.seal();
       this.inboundRequestContexts.delete(originalId);

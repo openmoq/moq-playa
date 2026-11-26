@@ -6,7 +6,6 @@ import { flush } from './testkit/loopback.js';
 // Real endpoints over deterministic in-memory streams; no external relay.
 for (const draft of [14, 16, 18, 22, 23] as const) {
   for (const kind of ['subscribe', 'publish'] as const) {
-    if (kind === 'publish' && draft >= 18) continue;
     it(`exposes request and terminal status counts for ${kind} on draft ${draft}`, async () => {
       const pair = await connectedPair(draft);
       try {
