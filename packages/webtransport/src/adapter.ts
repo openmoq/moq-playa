@@ -484,6 +484,8 @@ export class MoqtConnection {
    * including receipts without a live owner, and peer-reset subgroup streams once.
    * Subscriptions count only their delivered subgroup objects and datagrams; FETCH/fill stay in totals.
    * Ended summaries retain the latest 32 removals; totals never lose their contributions.
+   * Requests count constructed sends and received requests, with at most one outcome each;
+   * refusal and PUBLISH_DONE code maps retain 16 names per direction plus overflow.
    * Close is null until the final report, or local close; reads never change state.
    */
   readonly getStats?: () => SessionReceiveStats = () => ({ ...this.session.getReceiveStats(),
@@ -4494,7 +4496,7 @@ export class MoqtConnection {
   private admitUpdate(id: bigint, admit?: (id: bigint) => void): void {
     try { admit?.(id); }
     catch (error) {
-      if (!this.session.rollbackRequestUpdate(id) && this.draftVersion <= 16) this.closeSessionInternalError('Unsent update ID cannot be reclaimed after reentrant allocation');
+      if (!this.session.rollbackRequestUpdate(id, true) && this.draftVersion <= 16) this.closeSessionInternalError('Unsent update ID cannot be reclaimed after reentrant allocation');
       throw error;
     }
   }
@@ -8222,7 +8224,10 @@ export class MoqtConnection {
     }
 
     if (message.type === 'REQUEST_UPDATE') {
-      if (this.inboundRequestContexts.get(originalId) !== ctx) return; // DONE crossed an in-flight update.
+      if (this.inboundRequestContexts.get(originalId) !== ctx) { // DONE crossed an in-flight update.
+        this.session.recordDiscardedRequestUpdate(message.requestId, originalId);
+        return;
+      }
       // §10.14: TRACK_STATUS is one-shot — no REQUEST_UPDATE may follow it.
       if (ctx.openerKind === 'track-status') {
         throw new ProtocolViolationError('REQUEST_UPDATE is not valid on a TRACK_STATUS request stream');

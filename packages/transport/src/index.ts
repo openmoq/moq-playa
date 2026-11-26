@@ -355,3 +355,5 @@ export type { SubscriptionFilter, SubscriptionWindow } from './control/subscript
 
 /** @experimental Receive statistics and detached connection snapshots. */
 export type { ReceiveStats, SubscriptionReceiveStats, SessionReceiveStats, SubscriptionEndedBy } from './session/subscription.js';
+
+export type { RequestKind, RequestCounts, RequestCodeCounts, SessionRequestStats } from './session/request-stats.js';

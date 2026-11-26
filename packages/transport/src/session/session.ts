@@ -83,6 +83,7 @@ import { SetupGate, SetupError } from './setup.js';
 import { RequestIdAllocator, RequestIdError, RequestIdTrackingLimitError } from './request-id.js';
 import { getProtocolProfile, type ProtocolProfile } from '../profile.js';
 import type { RequestEndpoint } from './request-endpoint.js';
+import { RequestCounters } from './request-stats.js';
 import { ReceiveCounters, SubscriptionStateMachine, type SubscriptionReceiveStats, type SessionReceiveStats, type SubscriptionEndedBy } from './subscription.js';
 import { FetchStateMachine } from './fetch.js';
 import { supportedPropertyFault } from '../control/property-semantics.js';
@@ -651,6 +652,7 @@ export class Session {
   private readonly requestIdAllocator: RequestIdAllocator;
   private readonly trackAliases = new TrackAliasManager();
 
+  private readonly requests = new RequestCounters();
   private readonly received = new ReceiveCounters();
   private readonly endedSubscriptions: SubscriptionReceiveStats[] = [];
   private readonly retainedSubscriptions = new WeakSet<SubscriptionStateMachine>();
@@ -658,12 +660,19 @@ export class Session {
   /** @internal Detached on-demand values for the binding's experimental snapshot. */
   getReceiveStats(): Omit<SessionReceiveStats, 'close'> {
     return {
+      requests: this.requests.snapshot(),
       totals: this.received.snapshot(),
       subscriptions: this._state === SessionState.CLOSED ? [] :
         [...this.subscriptions.values(), ...this.incomingSubscriptions.values(), ...this.outgoingPublishes.values()]
           .filter(sub => this.isReceiveSubscription(sub)).map(sub => this.subscriptionReceiveStats(sub, null)),
       endedSubscriptions: structuredClone(this.endedSubscriptions),
     };
+  }
+
+  /** @internal A peer update crossed our terminal response and is discarded by the binding. */
+  recordDiscardedRequestUpdate(requestId: bigint, existingRequestId: bigint): void {
+    this.requests.message({ type: 'REQUEST_UPDATE', requestId, existingRequestId, parameters: new Map() }, 'received', this._draftVersion);
+    this.requests.end('received', requestId);
   }
 
   private subscriptionReceiveStats(sub: SubscriptionStateMachine, endedBy: SubscriptionEndedBy | null): SubscriptionReceiveStats {
@@ -1144,8 +1153,15 @@ export class Session {
     // (Setup parameters are handled separately in handleSetupMessage)
     const paramError = this.validateControlMessageParams(msg);
     if (paramError) {
+      if (msg.type === 'SUBSCRIBE' || msg.type === 'FETCH' || msg.type === 'PUBLISH' || msg.type === 'TRACK_STATUS'
+        || msg.type === 'PUBLISH_NAMESPACE' || msg.type === 'SUBSCRIBE_NAMESPACE' || msg.type === 'SUBSCRIBE_TRACKS'
+        || msg.type === 'REQUEST_UPDATE') this.requests.message(msg, 'received', this._draftVersion);
       return this.closeWithError(paramError.error, paramError.reason);
     }
+
+    const cancelledKind = msg.type === 'REQUEST_ERROR' ? this.recentlyCancelled.get(msg.requestId)?.kind : undefined;
+    this.requests.message(msg, 'received', this._draftVersion,
+      cancelledKind === 'subscribe' ? 'SUBSCRIBE' : cancelledKind === 'fetch' ? 'FETCH' : undefined);
 
     // Dispatch based on message type.
     // §9: Invalid peer behavior (e.g., duplicate SUBSCRIBE_OK, PUBLISH_DONE
@@ -1751,6 +1767,7 @@ export class Session {
       const fetch = this.fetches.get(pending.existingRequestId);
       if (fetch && !fetch.isCompleted) {
         fetch.sendFetchCancel();
+        this.requests.end('sent', pending.existingRequestId);
         this.fetches.delete(pending.existingRequestId);
         return [{ type: 'cancel_request', requestId: pending.existingRequestId, reason: 'FETCH update refused', fetchDataError: true }];
       }
@@ -2683,6 +2700,7 @@ export class Session {
    */
   private terminateLocalSubscriberRequest(sub: SubscriptionStateMachine): void {
     const requestId = sub.requestId;
+    this.requests.end('sent', requestId);
     for (const fillId of this.expectedFillsOf(requestId)) this.cancelFillRequest(fillId);
     // Capture the phase BEFORE superseding: if it was already ESTABLISHED, no crossed
     // SUBSCRIBE_OK is legal (§5.1), so the shadow must start ESTABLISHED. (At cancel
@@ -3611,7 +3629,8 @@ export class Session {
   // ─── Request Update Operations ─────────────────────────────────────────
 
   /**
-   * Roll back a REQUEST_UPDATE whose SEND failed before the peer received it. The
+   * Roll back a REQUEST_UPDATE whose admission or write failed. Only admission
+   * failure proves it unsent; a failed write may have reached the peer. The
    * update allocated a Request ID and a {@link pendingUpdates} record (drafts
    * 16/18 defer the state change to REQUEST_OK), which must be dropped so a later
    * response cannot be mis-applied to an update that never went out — and so the
@@ -3619,7 +3638,8 @@ export class Session {
    * (draft-14 applies the change inline with no pending record; a draft-14 update
    * send failure is a control-stream error handled session-fatally.)
    */
-  rollbackRequestUpdate(requestId: bigint): boolean {
+  rollbackRequestUpdate(requestId: bigint, unsent = false): boolean {
+    this.requests.end('sent', requestId, unsent ? 'unsent' : 'ended');
     const reclaimed = this.requestIdAllocator.releaseUnsent(requestId);
     this.pendingUpdates.delete(requestId as bigint);
     this.fillRequests.delete(requestId as bigint);
@@ -4153,6 +4173,7 @@ export class Session {
     // Capture the phase BEFORE sendFetchCancel transitions the SM.
     const established = fetch.isTransferring;
     fetch.sendFetchCancel();
+    this.requests.end('sent', requestId);
 
     // Drop the fetch from tracking. Record a crossed-message shadow ONLY for a
     // Pending FETCH cancellation: a transferring FETCH has received its
@@ -4279,6 +4300,7 @@ export class Session {
     }
 
     // Draft-16 §6.1: SUBSCRIBE_NAMESPACE opens a bidi stream
+    this.requests.message(subscribeMsg, 'sent', this._draftVersion);
     const action: OpenNamespaceStreamAction = {
       type: 'open_namespace_stream',
       requestId,
@@ -4367,6 +4389,7 @@ export class Session {
 
   /** Handle FIN / reset on a SUBSCRIBE_TRACKS response stream — terminate it. */
   handleSubscribeTracksStreamClosed(requestId: bigint): SessionOutboundAction[] {
+    this.requests.end('sent', requestId);
     const ts = this.trackSubscriptions.get(requestId as bigint);
     if (!ts) return [];
     ts.state = 'terminated';
@@ -4645,6 +4668,7 @@ export class Session {
    * request.
    */
   handleNamespaceStreamClosed(requestId: bigint): SessionOutboundAction[] {
+    this.requests.end('sent', requestId);
     const nsSm = this.namespaceSubscriptions.get(requestId as bigint);
     if (!nsSm) return [];
     if (nsSm.isActive) {
@@ -4656,6 +4680,7 @@ export class Session {
 
   /** Admit a draft-16 namespace opener and reject unsupported serving (§4 / §6.1). */
   handleNamespaceStreamRequest(msg: SubscribeNamespace): SessionOutboundAction[] {
+    this.requests.message(msg, 'received', this._draftVersion);
     if (this._draftVersion !== 16
         || (this._state !== SessionState.ESTABLISHED && this._state !== SessionState.DRAINING)
         || msg.type !== 'SUBSCRIBE_NAMESPACE') {
@@ -4681,6 +4706,7 @@ export class Session {
     requestId: bigint,
     msg: ControlMessage,
   ): SessionOutboundAction[] {
+    this.requests.message({ ...msg, requestId } as ControlMessage, 'received', this._draftVersion);
     const nsSm = this.namespaceSubscriptions.get(requestId as bigint);
     if (!nsSm) {
       return this.closeWithError(
@@ -5002,6 +5028,7 @@ export class Session {
    * cancellation signal is the stream close itself, so no outbound actions.
    */
   handleInboundSubscribeNamespaceClosed(requestId: bigint): SessionOutboundAction[] {
+    this.requests.end('received', requestId);
     this.incomingNamespaceSubscriptions.delete(requestId as bigint);
     return [];
   }
@@ -5136,6 +5163,7 @@ export class Session {
    * (draft-18 §10.19). Drops publisher-side state; no-op if none exists.
    */
   handleInboundSubscribeTracksClosed(requestId: bigint): SessionOutboundAction[] {
+    this.requests.end('received', requestId);
     this.incomingTrackSubscriptions.delete(requestId as bigint);
     return [];
   }
@@ -5150,6 +5178,7 @@ export class Session {
    * adapter-level concern.
    */
   handleInboundRequestClosed(requestId: bigint): SessionOutboundAction[] {
+    this.requests.end('received', requestId);
     const sub = this.incomingSubscriptions.get(requestId as bigint);
     if (sub?.trackAlias !== undefined) this.trackAliases.unregister(sub.trackAlias, sub.requestId);
     this.removeSubscription(this.incomingSubscriptions, requestId as bigint, 'request-closed');
@@ -5201,6 +5230,7 @@ export class Session {
     options?: { retainCancellationProvenance?: boolean },
   ): void {
     const retain = options?.retainCancellationProvenance === true;
+    this.requests.end('sent', requestId);
     const sub = this.subscriptions.get(requestId as bigint);
     if (retain) {
       if (sub) this.recordCancellation(requestId, 'subscribe', !sub.isPending);
@@ -5222,6 +5252,7 @@ export class Session {
 
   /** Roll back a proven-unsent request and reclaim its latest allocation. */
   rollbackUnsentRequest(requestId: bigint): boolean {
+    this.requests.end('sent', requestId, 'unsent');
     this.rollbackRequest(requestId);
     return this.requestIdAllocator.releaseUnsent(requestId);
   }
@@ -5237,6 +5268,7 @@ export class Session {
   }
 
   handleOutboundRequestClosed(requestId: bigint): SessionOutboundAction[] {
+    this.requests.end('sent', requestId);
     const sub = this.subscriptions.get(requestId as bigint);
     if (sub) {
       if (sub.trackAlias !== undefined) this.trackAliases.unregister(sub.trackAlias, sub.requestId);
@@ -5679,7 +5711,8 @@ export class Session {
    * routing immediately and installs a bounded early-discard guard for any late
    * streams — it does NOT retain routing indefinitely.
    */
-  handleInboundPublishDone(requestId: bigint): SessionOutboundAction[] {
+  handleInboundPublishDone(requestId: bigint, statusCode?: bigint): SessionOutboundAction[] {
+    this.requests.publishDone('received', requestId, statusCode, this._draftVersion);
     const sub = this.incomingSubscriptions.get(requestId as bigint);
     if (!sub || !sub.isPublishInitiated) {
       return this.closeWithError(
@@ -5946,6 +5979,7 @@ export class Session {
    */
   close(error?: Varint, reason?: string): SessionOutboundAction[] {
     this._state = SessionState.CLOSED;
+    this.requests.close();
     this.retainClosedSubscriptions();
     this.fillRequests.clear();
 
@@ -5969,6 +6003,7 @@ export class Session {
    */
   handleTransportClosed(): void {
     this._state = SessionState.CLOSED;
+    this.requests.close();
     this.retainClosedSubscriptions();
     this.fillRequests.clear();
   }
@@ -5979,6 +6014,7 @@ export class Session {
    */
   private closeWithError(error: Varint, reason: string): SessionOutboundAction[] {
     this._state = SessionState.CLOSED;
+    this.requests.close();
     this.retainClosedSubscriptions();
     this.fillRequests.clear();
 
@@ -6090,6 +6126,7 @@ export class Session {
   }
 
   private sendControl(message: ControlMessage): SendControlAction {
+    this.requests.message(message, 'sent', this._draftVersion);
     return {
       type: 'send_control',
       message,

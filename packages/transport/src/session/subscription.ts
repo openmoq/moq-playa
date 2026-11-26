@@ -56,6 +56,8 @@ export type SubscriptionEndedBy = 'unsubscribed' | 'publish-done' | 'request-err
 
 /** @experimental On-demand receive snapshot; totals include subgroup, datagram, FETCH and fill objects. */
 export interface SessionReceiveStats {
+  /** @experimental Absent when request accounting is unavailable. */
+  readonly requests?: import('./request-stats.js').SessionRequestStats;
   readonly close: { readonly code: number; readonly reason: string } | null;
   readonly totals: ReceiveStats;
   readonly subscriptions: readonly SubscriptionReceiveStats[];
