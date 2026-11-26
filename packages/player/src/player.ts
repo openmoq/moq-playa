@@ -1510,6 +1510,7 @@ export class MoqtPlayer {
     frame?: { readonly attempt: LocSeekAttempt; readonly cancel: () => void; readonly cancelPending: () => void };
     deadlineMs?: number | undefined;
     oldTrackName: string;
+    oldBitrate: number | undefined;
     oldSourceKey?: string;
     newTrackName: string;
     newSourceKey?: string;
@@ -3865,7 +3866,7 @@ export class MoqtPlayer {
     const done = new Promise<void>(resolve => { settle = resolve; });
     const sw: NonNullable<MoqtPlayer['pendingVideoSwitch']> = {
       connection: switchConn, generation, mediaSource: this.mediaSource,
-      oldRequestId: currentVideoRequestId, oldTrackName: currentVideoTrackName ?? currentTrack.name,
+      oldRequestId: currentVideoRequestId, oldTrackName: currentVideoTrackName ?? currentTrack.name, oldBitrate: currentTrack.bitrate,
       newTrackName: trackName, newRequestId: null, newTrackPackaging: mediaTrackPackaging(targetTrack.packaging),
       targetTrack, catalog: this._catalogState, initData: undefined, cmafContext: undefined,
       ...(this.keyedCmafIdentity ? {
@@ -4487,7 +4488,7 @@ export class MoqtPlayer {
     const issued = sw.newRequestId === null ? undefined : this.activeSubscriptions.get(sw.newRequestId);
     const newTrack = adopted?.track ?? (issued === undefined ? undefined : this.catalogTrackFor(sw.newTrackName,
       issued.namespace ?? namespaceFields(this.config.namespace), 'video'));
-    this.commitVideoQuality(newTrack);
+    this.commitVideoQuality(newTrack, sw.oldBitrate, sw.reason);
     if (adopted && sw.historical) sw.historical.attempt.videoSelection = this.mseSelection('video');
     this.refreshMediaSelection({ video: adopted?.identity ?? this.acceptedSelection('video') });
     this.emitQualityEvent('quality_switched', {
@@ -16343,7 +16344,7 @@ export class MoqtPlayer {
     let settle!: () => void;
     const done = new Promise<void>(resolve => { settle = resolve; });
     const sw: NonNullable<MoqtPlayer['pendingVideoSwitch']> = {
-      connection, generation, mediaSource: this.mediaSource, oldRequestId: null, oldTrackName: old.name,
+      connection, generation, mediaSource: this.mediaSource, oldRequestId: null, oldTrackName: old.name, oldBitrate: old.bitrate,
       newTrackName: target.name, newRequestId: null, newTrackPackaging: mediaTrackPackaging(target.packaging),
       targetTrack: target, catalog: this._catalogState!, initData: undefined, cmafContext: undefined,
       phase: 'preparing', requestReleased: false, failure: undefined, stagedBytes: 0, stagedObjects: 0, stagedSamples: 0,
@@ -16477,7 +16478,7 @@ export class MoqtPlayer {
         try {
           // Match the paused-quality contract: controller/configuration follow
           // adopted output; public success still waits for the actual picture.
-          this.commitVideoQuality(actual);
+          this.commitVideoQuality(actual, old.bitrate, reason);
           if (!baseCurrent()) return;
           this.refreshMediaSelection({ video: { name: actual.name, namespaceFields: targetNs } });
         } finally {
@@ -17183,6 +17184,7 @@ export class MoqtPlayer {
     let oldDispatcher = this.commandDispatcher;
     const quality = continuation?.reason === 'quality' ? continuation.quality : undefined;
     const resume = continuation?.reason === 'resume' ? continuation.resume : undefined;
+    const fromBitrate = quality && selection.video ? this.catalogTrackFor(quality.fromTrackName, selection.video.namespaceFields, 'video')?.bitrate : undefined;
     quality?.preparation?.validate();
     if (!this.config.createFrameOutput) throw new Error('Frame-mode seek requires createFrameOutput');
     const tracks: SeekRetrievalTrack[] = [], outputs: LocSeekTrack[] = [];
@@ -17325,7 +17327,7 @@ export class MoqtPlayer {
           if (quality) {
             const target = quality.preparation!.track;
             if (quality.reason === 'manual') this.qualityController?.lockManual();
-            this.commitVideoQuality(target);
+            this.commitVideoQuality(target, fromBitrate, quality.reason);
             if (!live()) return;
             this.refreshMediaSelection({ video: { name: target.name, namespaceFields: trackNamespaceFields(target, this.config.namespace) } });
           }
@@ -17757,14 +17759,14 @@ export class MoqtPlayer {
   }
 
 
-  private commitVideoQuality(newTrack: CatalogTrack | undefined): void {
+  private commitVideoQuality(newTrack: CatalogTrack | undefined, fromBitrate: number | undefined, reason: string): void {
     if (newTrack) {
-      this._stats.recordQualitySwitch(defined({
+      this._stats.recordCommittedQualitySwitch(defined({
         codec: newTrack.codec,
         bitrate: newTrack.bitrate,
         width: newTrack.width,
         height: newTrack.height,
-      }));
+      }), fromBitrate, reason);
     }
     // Commit QualityController to the new track index.
     if (newTrack && this._catalogState && this.qualityController) {

@@ -106,6 +106,8 @@ it('playing live A/V after seek prepares a1280x720 alternate while retaining aud
     expect(vi.mocked(audio.decoder.decode).mock.calls.length).toBeGreaterThan(audioCalls);
     expect(vi.mocked(audio.decoder.decode).mock.calls.at(-1)![0].timestamp).toBe(3_500_000);
     expect(f.player.playbackPositionMs).toBeGreaterThanOrEqual(3500);expect(f.player.selection.video?.name).toBe('alternate-video');expect(switched).toHaveBeenCalledOnce();expect(f.seeked).toHaveBeenCalledOnce();
+    expect(f.player.stats.qualitySwitchCountByDirection).toEqual({ up: 1, down: 0, equal: 0, unknown: 0 });
+    expect(f.player.stats.qualitySwitchCountByReason).toEqual({ manual: 1 });
   }finally{await f.destroy();}
 });
 

@@ -131,8 +131,17 @@ export interface PlayerStats {
   readonly currentVideoCodec: string | null;
   /** Current audio codec string. null before catalog received. */
   readonly currentAudioCodec: string | null;
-  /** Number of quality (ABR) switches since session start. */
+  /** Number of quality (ABR) switches for the player's lifetime; survives migration. */
   readonly qualitySwitchCount: number;
+  /** Player lifetime (survives migration) committed switches by source/target catalog bitrate. Equal rates count as equal;
+   * absent or nonfinite rates count as unknown. Sum equals qualitySwitchCount. Survives migration. */
+  readonly qualitySwitchCountByDirection?: Readonly<Record<'up' | 'down' | 'equal' | 'unknown', number>>;
+  /** Player lifetime (survives migration) switches by the reason given at commit.
+   * Retains the first 16 reason strings, including a literal "other" as an ordinary reason.
+   * Survives migration. Omission means unavailable; reads never reset either switch breakdown. */
+  readonly qualitySwitchCountByReason?: Readonly<Record<string, number>>;
+  /** Switches beyond the retained reasons; this plus the reason map sum equals qualitySwitchCount. */
+  readonly qualitySwitchCountByReasonOverflow?: number;
 
   // ── Frames ──────────────────────────────────────────────────
   /** Emitted video decode commands after transforms, before native dispatch. Legacy name; not decoded output. */
@@ -294,6 +303,9 @@ export class StatsAccumulator {
   private _currentVideoCodec: string | null = null;
   private _currentAudioCodec: string | null = null;
   private _qualitySwitchCount = 0;
+  private _qualitySwitchCountByDirection = { up: 0, down: 0, equal: 0, unknown: 0 };
+  private _qualitySwitchCountByReason = new Map<string, number>();
+  private _qualitySwitchReasonOverflow = 0;
   private _targetLatencyMs = 0;
 
   // ── Frames ──────────────────────────────────────────────────
@@ -401,7 +413,21 @@ export class StatsAccumulator {
   recordQualitySwitch(
     newTrack: { codec?: string; bitrate?: number; width?: number; height?: number },
   ): void {
+    this.recordCommittedQualitySwitch(newTrack, undefined, 'unknown');
+  }
+
+  /** @internal Record a committed switch with its source bitrate and reason. */
+  recordCommittedQualitySwitch(
+    newTrack: Parameters<StatsAccumulator['recordQualitySwitch']>[0], fromBitrate: number | undefined, reason: string,
+  ): void {
     this._qualitySwitchCount++;
+    const toBitrate = newTrack.bitrate;
+    const direction = fromBitrate === undefined || toBitrate === undefined || !Number.isFinite(fromBitrate) || !Number.isFinite(toBitrate)
+      ? 'unknown' : toBitrate > fromBitrate ? 'up' : toBitrate < fromBitrate ? 'down' : 'equal';
+    this._qualitySwitchCountByDirection[direction]++;
+    if (!this._qualitySwitchCountByReason.has(reason) && this._qualitySwitchCountByReason.size >= 16) {
+      this._qualitySwitchReasonOverflow++;
+    } else this._qualitySwitchCountByReason.set(reason, (this._qualitySwitchCountByReason.get(reason) ?? 0) + 1);
     this._currentVideoCodec = newTrack.codec ?? this._currentVideoCodec;
     this._currentBitrate = newTrack.bitrate ?? this._currentBitrate;
     if (newTrack.width !== undefined && newTrack.height !== undefined) {
@@ -625,6 +651,9 @@ export class StatsAccumulator {
       currentVideoCodec: this._currentVideoCodec,
       currentAudioCodec: this._currentAudioCodec,
       qualitySwitchCount: this._qualitySwitchCount,
+      qualitySwitchCountByDirection: Object.freeze({ ...this._qualitySwitchCountByDirection }),
+      qualitySwitchCountByReason: Object.freeze(Object.fromEntries(this._qualitySwitchCountByReason)),
+      qualitySwitchCountByReasonOverflow: this._qualitySwitchReasonOverflow,
 
       // Frames
       framesDecoded: this._framesDecoded,
