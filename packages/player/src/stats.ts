@@ -143,6 +143,17 @@ export interface PlayerStats {
   /** Switches beyond the retained reasons; this plus the reason map sum equals qualitySwitchCount. */
   readonly qualitySwitchCountByReasonOverflow?: number;
 
+  /** Player lifetime (survives migration) admitted seeks, counted at seeking. Superseded before landing counts only as started.
+   * Internal resume/quality operations are excluded. All seek counts survive migration and reads never reset them. */
+  readonly seeksStarted?: number;
+  /** Player lifetime (survives migration) seeks emitting seeked, including the legacy optimistic landing. Omission means unavailable. */
+  readonly seeksLanded?: number;
+  /** Player lifetime (survives migration) admitted seeks reporting SEEK_FAILED, once per seek. Later pages of a landed
+   * seek output can fail, including pages from a switched retrieval. Excludes failures of internal
+   * resume/quality operations and later failures of seeks superseded before landing.
+   * Omission of any seek counter means unavailable. */
+  readonly seeksFailed?: number;
+
   // ── Frames ──────────────────────────────────────────────────
   /** Emitted video decode commands after transforms, before native dispatch. Legacy name; not decoded output. */
   readonly framesDecoded: number;
@@ -307,6 +318,9 @@ export class StatsAccumulator {
   private _qualitySwitchCountByReason = new Map<string, number>();
   private _qualitySwitchReasonOverflow = 0;
   private _targetLatencyMs = 0;
+  private _seeks = { started: 0, landed: 0, failed: 0 };
+  private _seekOutcomes = new WeakMap<object, number>();
+  private _pendingSeek: object | undefined;
 
   // ── Frames ──────────────────────────────────────────────────
   private _framesDecoded = 0;
@@ -433,6 +447,21 @@ export class StatsAccumulator {
     if (newTrack.width !== undefined && newTrack.height !== undefined) {
       this._currentResolution = { width: newTrack.width, height: newTrack.height };
     }
+  }
+
+  /** @internal Only admitted public seeks acquire an entry; retirement never changes totals. */
+  recordSeek(kind: 'started' | 'landed' | 'failed', owner: object): void {
+    if (kind === 'started') {
+      if (this._pendingSeek) this._seekOutcomes.delete(this._pendingSeek);
+      this._pendingSeek = owner;
+      this._seekOutcomes.set(owner, 0);
+    } else {
+      const outcomes = this._seekOutcomes.get(owner), bit = kind === 'landed' ? 1 : 2;
+      if (outcomes === undefined || (outcomes & bit) !== 0) return;
+      this._seekOutcomes.set(owner, outcomes | bit);
+      if (kind === 'landed' && this._pendingSeek === owner) this._pendingSeek = undefined;
+    }
+    this._seeks[kind]++;
   }
 
   /** Set target latency from catalog. @see draft-ietf-moq-msf-00 §5.1.16 */
@@ -650,6 +679,9 @@ export class StatsAccumulator {
       currentResolution: this._currentResolution,
       currentVideoCodec: this._currentVideoCodec,
       currentAudioCodec: this._currentAudioCodec,
+      seeksStarted: this._seeks.started,
+      seeksLanded: this._seeks.landed,
+      seeksFailed: this._seeks.failed,
       qualitySwitchCount: this._qualitySwitchCount,
       qualitySwitchCountByDirection: Object.freeze({ ...this._qualitySwitchCountByDirection }),
       qualitySwitchCountByReason: Object.freeze(Object.fromEntries(this._qualitySwitchCountByReason)),

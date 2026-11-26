@@ -5871,6 +5871,8 @@ export class MoqtPlayer {
       return;
     }
 
+    const seekOwner = {};
+    this._stats.recordSeek('started', seekOwner);
     // Emit seeking event before pipeline reset
     this.emitter.emit('seeking', {
       type: 'seeking',
@@ -5913,6 +5915,7 @@ export class MoqtPlayer {
           },
         }).catch((err: unknown) => {
           const cause = err instanceof Error ? err : new Error(String(err));
+          this._stats.recordSeek('failed', seekOwner);
           this.log.warn('REQUEST_UPDATE seek failed for reqId=%s: %s', requestId, cause.message);
           this.emitError(createPlayerError(
             'degraded', 'connection', PlayerErrorCode.SEEK_FAILED,
@@ -5923,6 +5926,7 @@ export class MoqtPlayer {
       }
     }
 
+    this._stats.recordSeek('landed', seekOwner);
     // Emit seeked event — optimistic (REQUEST_UPDATE sent, awaiting objects)
     this.emitter.emit('seeked', {
       type: 'seeked',
@@ -16833,8 +16837,11 @@ export class MoqtPlayer {
       const retained = candidate, requiresReset = retained?.requiresReset ?? true;
       if (!stillAdmitted() || !admitted() || candidate !== retained) return;
       if (requiresReset) failReplacement(error);
-      else this.emitError(createPlayerError('degraded', 'player', PlayerErrorCode.SEEK_FAILED,
-        `Historical video retrieval stopped: ${error.message}`, { cause: error }));
+      else {
+        this._stats.recordSeek('failed', attempt.epoch);
+        this.emitError(createPlayerError('degraded', 'player', PlayerErrorCode.SEEK_FAILED,
+          `Historical video retrieval stopped: ${error.message}`, { cause: error }));
+      }
     }, () => phase === 'preparing' ? plan.location.groupId : null);
     attempt.preparingRetrievals.add(retrieval);
     const retainedCandidate = candidate, retainedRetrieval = retrieval;
@@ -17272,6 +17279,7 @@ export class MoqtPlayer {
           toTrackName: quality.toTrackName, reason: quality.reason, error: cause });
         return;
       }
+      this._stats.recordSeek('failed', epoch);
       const report = createPlayerError(committed ? 'fatal' : 'degraded', 'player', PlayerErrorCode.SEEK_FAILED,
         `LOC seek media preparation failed: ${cause.message}`, { cause });
       if (committed) this.failCatalogPlayback(report); else this.emitError(report);
@@ -17361,6 +17369,7 @@ export class MoqtPlayer {
           this.emitQualityEvent('quality_switched', { type: 'quality_switched',
             fromTrackName: quality.fromTrackName, toTrackName: quality.toTrackName, reason: quality.reason });
         }
+        if (!continuation) this._stats.recordSeek('landed', epoch);
         if (!continuation) this.emitter.emit('seeked', { type: 'seeked', actualTimeMs,
           groupId: Number(actualLocation.groupId), objectId: Number(actualLocation.objectId) });
       },
@@ -17405,6 +17414,7 @@ export class MoqtPlayer {
       onFailure: (error, kind, current) => {
         if (!current()) return;
         if (kind !== 'live') { failed(error); return; }
+        this._stats.recordSeek('failed', epoch);
         this.emitError(createPlayerError('degraded', 'player', PlayerErrorCode.SEEK_FAILED,
           `Live ${track.role} continuation unavailable: ${error.message}`, { cause: error }));
       },
@@ -17420,6 +17430,7 @@ export class MoqtPlayer {
       && (this.state === PlayerState.PLAYING || this.state === PlayerState.PAUSED))).setPlaying(this.playbackIntent === true);
     this.seekPosition.begin(epoch, timeMs);
     try {
+      if (!continuation) this._stats.recordSeek('started', epoch);
       if (!continuation) this.emitter.emit('seeking', { type: 'seeking', targetTimeMs: timeMs });
       if (quality) this.emitQualityEvent('quality_switching', { type: 'quality_switching', fromTrackName: quality.fromTrackName,
         toTrackName: quality.toTrackName, reason: quality.reason });
@@ -17567,6 +17578,7 @@ export class MoqtPlayer {
     const failed = (error: Error): void => {
       if (!live()) return;
       const committed = attempt.committed;
+      this._stats.recordSeek('failed', epoch);
       const report = createPlayerError(committed ? 'fatal' : 'degraded', 'player', PlayerErrorCode.SEEK_FAILED,
         `Seek media preparation failed: ${error.message}`, { cause: error });
       if (committed && adopted !== null && this.ownedSeekOutput === adopted && this.mseOutputEpoch === epoch
@@ -17650,6 +17662,7 @@ export class MoqtPlayer {
           if (!admitted()) return;
           if (!owned || accepted !== this.ownedSeekOutput) { failed(error); return; }
         } else if (kind === 'planning' && !attempt.positioned) { failed(error); return; }
+        this._stats.recordSeek('failed', epoch);
         this.emitError(createPlayerError('degraded', 'player', PlayerErrorCode.SEEK_FAILED,
           kind === 'live' ? `Live ${role} continuation unavailable: ${error.message}`
             : `Historical ${role} retrieval stopped: ${error.message}`, { cause: error }));
@@ -17709,6 +17722,7 @@ export class MoqtPlayer {
         if (!this.seekPosition.activate(epoch, this.seekPositionReader(resource))) return;
         if (!live()) return;
         attempt.positioned = true;
+        this._stats.recordSeek('landed', epoch);
         this.emitter.emit('seeked', { type: 'seeked', actualTimeMs: sample.currentTime * 1000, ...target });
         this.finishMseSeekInput(attempt);
       },
@@ -17730,6 +17744,7 @@ export class MoqtPlayer {
     })).setPlaying(this.playbackIntent === true);
     this.seekPosition.begin(epoch, timeMs);
     try {
+      this._stats.recordSeek('started', epoch);
       this.emitter.emit('seeking', { type: 'seeking', targetTimeMs: timeMs });
       if (live()) { playback.start(); pump(); } else this.retireMseSeek(attempt);
     } catch (error) { this.retireMseSeek(attempt); this.seekPosition.retire(epoch); throw error; }

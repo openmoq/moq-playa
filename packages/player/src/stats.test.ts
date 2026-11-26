@@ -551,6 +551,23 @@ it('classifies equal and unavailable bitrates without using retained track metad
   expect(stats.snapshot().qualitySwitchCountByDirection).toEqual({ up: 0, down: 0, equal: 1, unknown: 2 });
   expect(stats.snapshot().qualitySwitchCountByReason).toEqual(JSON.parse('{"__proto__":1,"constructor":1,"manual":1}'));
 });
+
+it('counts each admitted seek outcome once and forgets superseded pending admissions', () => {
+  const stats = new StatsAccumulator(), first = {}, second = {}, internal = {};
+  stats.recordSeek('started', first);
+  stats.recordSeek('started', second);
+  for (const owner of [first, internal]) {
+    stats.recordSeek('landed', owner); stats.recordSeek('failed', owner);
+  }
+  stats.recordSeek('landed', second);
+  stats.recordSeek('failed', second); stats.recordSeek('failed', second);
+  const before = stats.snapshot();
+  expect(before).toMatchObject({ seeksStarted: 2, seeksLanded: 1, seeksFailed: 1 });
+  stats.recordSeek('started', {});
+  expect(before).toMatchObject({ seeksStarted: 2, seeksLanded: 1, seeksFailed: 1 });
+  expect(stats.snapshot()).toMatchObject({ seeksStarted: 3, seeksLanded: 1, seeksFailed: 1 });
+});
+
 it('retains a literal other among the first sixteen reasons', () => {
   const stats = new StatsAccumulator();
   recordCommittedQualitySwitch(stats, {}, undefined, 'other');

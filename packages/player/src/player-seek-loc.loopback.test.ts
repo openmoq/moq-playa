@@ -43,6 +43,21 @@ async function sendPreparedAvGroup(f: Awaited<ReturnType<typeof fixture>>, index
 }
 
 describe.each([18, 22] as const)('LOC historical request ownership draft%i', draft => {
+  it.each(['landed', 'failed', 'superseded'] as const)('counts admitted seek outcomes: %s', async outcome => {
+    const f = await fixture(draft, false, true, { producingOutput: true });
+    try {
+      await f.player.seek(2000); await flush(256);
+      if (outcome === 'superseded') { await f.player.seek(2200); await flush(256); }
+      const index = f.fetchIds.length - 1;
+      if (outcome === 'failed') { await f.server.rejectFetch(f.fetchIds[index]!, 3n, 'history unavailable'); await flush(256); }
+      else await sendPreparedGroup(f, index, 2300n);
+      expect(f.seeked).toHaveBeenCalledTimes(outcome === 'failed' ? 0 : 1);
+      expect(f.errors).toHaveLength(outcome === 'failed' ? 1 : 0);
+      expect(f.player.stats).toMatchObject({ seeksStarted: outcome === 'superseded' ? 2 : 1,
+        seeksLanded: outcome === 'failed' ? 0 : 1, seeksFailed: outcome === 'failed' ? 1 : 0 });
+    } finally { await f.destroy(); }
+  });
+
   it.each([false, true])('retrieves a finite snapshot beyond its last indexed Object; audio-only=%s', async audioOnly => {
     const f = await fixture(draft, audioOnly, true, { producingOutput: true, audioOnly, singleTimelineEntry: true });
     const fetch = vi.spyOn(f.client, 'fetch');
@@ -493,6 +508,7 @@ describe.each([18, 22] as const)('LOC resume output continuity draft%i', draft =
       f.player.play(); await flush(128);
       expect(f.player.state).toBe('paused'); expect(f.player.playbackPositionMs).toBe(2100);
       expect(f.errors).toHaveLength(1); expect(f.errors[0]).toMatch(/could not resume/);
+      expect(f.player.stats).toMatchObject({ seeksStarted: 1, seeksLanded: 1, seeksFailed: 0 });
       expect(f.fetchIds).toHaveLength(1); expect(f.outputs).toHaveLength(1);
       refuse = false;
       f.player.play(); await flush(128); await sendPreparedGroup(f, 1, 2100n, 2300n);
@@ -1033,6 +1049,7 @@ describe.each([18, 22] as const)('LOC indexed continuity draft%i', draft => {
         expect(decoded).not.toContain(4_000_000);
         expect(f.outputs[0]!.decoder.destroy).toHaveBeenCalledOnce();
       } else { expect(f.errors).toEqual([]); expect(decoded).toContain(3_000_000); }
+      expect(f.player.stats).toMatchObject({ seeksStarted: 1, seeksLanded: 1, seeksFailed: inconsistent ? 1 : 0 });
     } finally { await f.destroy(); }
   });
 
@@ -1271,6 +1288,7 @@ describe.each([18, 22] as const)('LOC historical-to-live continuation draft%i', 
       const sub = f.requests.filter(request => request.name === 'video')[1]!;
       expect(sub).toBeDefined(); await f.server.rejectSubscribe(sub.id, 3n, 'live request refused'); await flush(512);
       expect(f.errors).toHaveLength(1); expect(f.errors[0]).toMatch(/Live video continuation unavailable/);
+      expect(f.player.stats).toMatchObject({ seeksStarted: 1, seeksLanded: 1, seeksFailed: 1 });
       expect(f.outputs[0]!.decoder.destroy).not.toHaveBeenCalled(); expect(f.outputs).toHaveLength(1);
       f.advance(2_000_000); await flush(256); expect(f.player.playbackPositionMs).toBe(3000);
       expect(f.requests.filter(request => request.name === 'video')).toHaveLength(2);
