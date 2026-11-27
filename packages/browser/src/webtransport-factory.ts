@@ -162,6 +162,9 @@ export function createWebTransport(
     }
     const { transport, handshakeRttMs } = connected;
     const wt = transport as unknown as WebTransportLike;
+    const native = transport as unknown as {
+      getStats?: () => Promise<Exclude<Awaited<ReturnType<NonNullable<WebTransportLike['getConnectionStats']>>>, string | undefined>>;
+    };
 
     // Return a thin wrapper that adds handshakeRttMs without mutating
     // the original WebTransport object (which may freeze properties).
@@ -211,6 +214,29 @@ export function createWebTransport(
     return {
       ...(protocol !== undefined ? { protocol } : {}),
       ...wrappedTransport,
+      ...(typeof native.getStats === 'function' ? { getConnectionStats: async () => {
+        try {
+          const stats = await native.getStats!();
+          const { smoothedRtt, minRtt, rttVariation, datagrams } = stats;
+          const drops = datagrams ? Object.fromEntries(
+            ['droppedIncoming', 'expiredIncoming', 'expiredOutgoing', 'lostOutgoing']
+              .filter(key => datagrams[key as keyof typeof datagrams] !== undefined)
+              .map(key => [key, datagrams[key as keyof typeof datagrams]]),
+          ) : {};
+          return {
+            ...(smoothedRtt !== undefined ? { smoothedRtt } : {}),
+            ...(minRtt !== undefined ? { minRtt } : {}),
+            ...(rttVariation !== undefined ? { rttVariation } : {}),
+            ...(Object.keys(drops).length ? { datagrams: drops } : {}),
+          };
+        } catch (error) {
+          try {
+            const failure = error as { name?: unknown; result?: unknown } | null;
+            if (failure?.name === 'NS_ERROR_NOT_IMPLEMENTED' || failure?.result === 0x80004001) return 'unavailable-in-browser' as const;
+          } catch { /* Rejection fields may themselves throw. */ }
+          return undefined;
+        }
+      } } : {}),
     } satisfies WebTransportLike;
   };
 }

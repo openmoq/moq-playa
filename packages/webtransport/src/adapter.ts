@@ -478,6 +478,10 @@ export class MoqtConnection {
     return this.transport ? { kind: this.transportKind, protocol: this.transport.protocol || null } : null;
   }
 
+  /** @experimental Optional on-demand browser statistics; see WebTransportLike.getConnectionStats.
+   * Absent when the binding cannot read them; never exposes the transport handle. */
+  readonly getConnectionStats?: WebTransportLike['getConnectionStats'];
+
   /**
    * @experimental Detached receive snapshot, built only on call; omission means unavailable.
    * Totals count every decoded object (subgroup, datagram, standalone/joining FETCH and fill),
@@ -1797,6 +1801,7 @@ export class MoqtConnection {
     // connect() owns the supplied transport from entry, including preflight
     // failures. A caller can always tear it down through close().
     this.transport = transport;
+    Object.assign(this, { getConnectionStats: transport.getConnectionStats?.bind(transport) });
     const transportKind = transport.kind ?? 'webtransport';
     let selectedVersion = this.session.draftVersion;
     let nativeRouting: MoqtSetupRouting | undefined;

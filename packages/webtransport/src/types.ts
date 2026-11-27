@@ -55,6 +55,26 @@ export interface WebTransportLike {
    */
   readonly handshakeRttMs?: number;
 
+  /**
+   * @experimental On-demand detached connection statistics; omitted when unsupported.
+   * RTT gauges use WebTransport milliseconds, not WebRTC seconds, and may refresh
+   * rarely on receive-only connections. Chrome requires 160 (or the experimental flag).
+   * Withheld measurements are absent; rejection resolves undefined (unavailable).
+   * Firefox 153 rejects as not implemented: resolves 'unavailable-in-browser'.
+   * After close the browser supplies its last values; a failed connection may be unavailable.
+   */
+  readonly getConnectionStats?: () => Promise<{
+    readonly smoothedRtt?: number;
+    readonly minRtt?: number;
+    readonly rttVariation?: number;
+    readonly datagrams?: {
+      readonly droppedIncoming?: number;
+      readonly expiredIncoming?: number;
+      readonly expiredOutgoing?: number;
+      readonly lostOutgoing?: number;
+    };
+  } | 'unavailable-in-browser' | undefined>;
+
   /** Maximum peer-accepted QUIC datagram payload. Required and non-zero for
    * native QUIC, where MOQT negotiates datagrams at the QUIC layer. */
   readonly maxDatagramSize?: number;
