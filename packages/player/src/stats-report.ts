@@ -1,5 +1,5 @@
 import type { ReceiveStats, SubscriptionReceiveStats, SessionReceiveStats } from '@openmoq/transport';
-import type { MoqtConnection } from '@openmoq/webtransport';
+import type { MoqtConnection, WebTransportLike } from '@openmoq/webtransport';
 import { diagnosticTeardown } from './diagnostics.js';
 import type { PlayerDiagnosticFacade, PlayerDiagnosticSnapshot, PlayerDiagnosticSubscription, PlayerDiagnosticSource } from './diagnostics.js';
 import type { PlayerStats, TTFFBreakdown } from './stats.js';
@@ -21,9 +21,17 @@ export interface MoqSessionStats extends PlayerStatsBase, Partial<Omit<ReceiveSt
   /** Native request snapshot when offered by the connection; no inferred counts. */
   readonly requests?: SessionReceiveStats['requests'];
 }
+type ConnectionStats = Exclude<Awaited<ReturnType<NonNullable<WebTransportLike['getConnectionStats']>>>, string | undefined>;
 /** @experimental Observed binding metadata; no inferred connection timing. */
-export interface MoqTransportStats extends PlayerStatsBase {
+export interface MoqTransportStats extends PlayerStatsBase, ConnectionStats {
   readonly type: 'moq-transport';
+  /** Epoch-millisecond start of the browser read that produced these values; failed-read time if no values exist. */
+  readonly connectionStatsReadMs?: number;
+  /** @experimental RTT gauges are milliseconds, not WebRTC seconds; receive-only values may refresh rarely.
+   * Chrome needs 160 or the experimental flag; Firefox 153 reports not implemented. Datagram fields count native drops.
+   * unavailable-in-browser means absent or not implemented; unavailable means another read failure;
+   * not-read means no refresh completed. Values survive failed reads; status describes the latest completed read. */
+  readonly connectionStatsStatus?: 'available' | 'unavailable-in-browser' | 'unavailable' | 'not-read';
   readonly kind: 'webtransport' | 'quic';
   readonly protocol?: string;
 }
@@ -82,6 +90,8 @@ export type PlayerStatsObject = MoqSessionStats | MoqTransportStats | MoqSubscri
 export type PlayerStatsReport = ReadonlyMap<string, PlayerStatsObject>;
 export interface PlayerStatsSource extends PlayerDiagnosticFacade {
   /** Collect only on demand. After destroy, return detached final values.
+   * Returns cached connection values immediately; live reads replace in-flight refreshes after five seconds.
+   * Teardown freezes the last completed browser read; in-flight results cannot change it.
    * A late attachment cannot recover metadata already removed by teardown. */
   getStats(): Promise<PlayerStatsReport>;
 }
@@ -125,7 +135,12 @@ export function createStatsSource(player: PlayerDiagnosticSource): PlayerStatsSo
   };
   // Four retired sessions cover ordinary overlapping handovers without unbounded history.
   const retired = new Set<MoqtConnection>();
+  const retiredRead = new WeakSet<MoqtConnection>();
   const identities = new WeakMap<MoqtConnection, Map<bigint, SubscriptionIdentity>>();
+  const connectionStats = new WeakMap<MoqtConnection, ConnectionStats & Pick<MoqTransportStats, 'connectionStatsStatus' | 'connectionStatsReadMs'>>();
+  const connectionStatsValuesReadMs = new WeakMap<MoqtConnection, number>();
+  // Reads may replace refreshes after five seconds; identity rejects superseded results.
+  const refreshing = new WeakMap<MoqtConnection, { started: number }>();
   let final: PlayerStatsReport | undefined;
   let terminalConnections: readonly MoqtConnection[] = [];
   const collect = (snapshot: PlayerDiagnosticSnapshot): PlayerStatsReport => {
@@ -148,7 +163,10 @@ export function createStatsSource(player: PlayerDiagnosticSource): PlayerStatsSo
     for (const connection of new Set([...snapshot.connections.map(c => c.connection), ...retired])) {
       const prefix = `connection-${idFor(connection)}`, sessionId = `${prefix}-session`;
       const native = read(connection), info = connection.transportInfo;
-      if (info) put({ id: `${prefix}-transport`, type: 'moq-transport', timestamp, kind: info.kind, ...present({ protocol: info.protocol }) });
+      if (info) put({ id: `${prefix}-transport`, type: 'moq-transport', timestamp, kind: info.kind, ...present({ protocol: info.protocol }),
+        ...(info.kind === 'webtransport' ? connectionStats.get(connection) ?? {
+          connectionStatsStatus: connection.getConnectionStats ? 'not-read' : 'unavailable-in-browser',
+        } : {}) });
       put({ id: sessionId, type: 'moq-session', timestamp, draft: connection.draftVersion,
         state: connection.session.state, ...(info ? { transportId: `${prefix}-transport` } : {}),
         ...receive(native?.totals), ...present({ close: native?.close }),
@@ -203,6 +221,23 @@ export function createStatsSource(player: PlayerDiagnosticSource): PlayerStatsSo
           if (end) report.set(value.id, { ...value, state: 'terminated', ...present({ endedBy: end.endedBy,
             errorCode: end.errorCode, terminationCode: end.terminationCode, errorReason: end.errorReason }) });
         }
+      }
+      if (!final) for (const connection of new Set([...snapshot!.connections.map(c => c.connection), ...retired])) {
+        const getStats = connection.getConnectionStats;
+        const started = performance.now(), pending = refreshing.get(connection);
+        if (!getStats || retiredRead.has(connection) || (pending && started - pending.started < 5_000)) continue;
+        const refresh = { started }, afterRetirement = retired.has(connection);
+        refreshing.set(connection, refresh);
+        void Promise.resolve().then(() => final ? undefined : getStats()).catch(() => undefined).then(value => {
+          if (final || refreshing.get(connection) !== refresh) return;
+          refreshing.delete(connection);
+          if (afterRetirement) retiredRead.add(connection);
+          const connectionStatsStatus = value === 'unavailable-in-browser' ? value : value ? 'available' : 'unavailable';
+          const available = value && typeof value === 'object';
+          if (available) connectionStatsValuesReadMs.set(connection, performance.timeOrigin + started);
+          connectionStats.set(connection, { ...(available ? value : connectionStats.get(connection)), connectionStatsStatus,
+            connectionStatsReadMs: connectionStatsValuesReadMs.get(connection) ?? performance.timeOrigin + started });
+        });
       }
       return structuredClone(report);
     },
