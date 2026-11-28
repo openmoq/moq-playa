@@ -52,6 +52,16 @@ export class WebAudioOutput implements AudioOutputLike {
   get runDrySilenceMs(): number { return this._runDrySilenceMs; }
   get scheduledDurationMs(): number { return this._scheduledDurationMs; }
 
+  get audioContextPlaybackStats(): AudioOutputLike['audioContextPlaybackStats'] {
+    try {
+      const stats = (this.audioCtx as AudioContext & { readonly playbackStats?: AudioOutputLike['audioContextPlaybackStats'] }).playbackStats;
+      if (!stats) return undefined;
+      const { underrunDuration, underrunEvents, totalDuration, averageLatency, minimumLatency, maximumLatency } = stats;
+      if (![underrunDuration, underrunEvents, totalDuration, averageLatency, minimumLatency, maximumLatency].every(Number.isFinite)) return undefined;
+      return { underrunDuration, underrunEvents, totalDuration, averageLatency, minimumLatency, maximumLatency };
+    } catch { return undefined; }
+  }
+
   /** Active source nodes — tracked for flush/destroy. */
   private readonly activeSources: AudioBufferSourceNode[] = [];
   private destroyed = false;

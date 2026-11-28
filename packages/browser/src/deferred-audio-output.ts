@@ -53,6 +53,7 @@ export class DeferredAudioOutput implements AudioOutputLike {
 
   private readonly playoutTotals: Partial<Record<PlayoutKey, number>> = {};
   private readonly playoutSamples = new WeakMap<AudioOutputLike, Partial<Record<PlayoutKey, number>>>();
+  get audioContextPlaybackStats(): AudioOutputLike['audioContextPlaybackStats'] { return this.real?.audioContextPlaybackStats; }
   get runDryCount(): number | undefined { return this.playoutTotal('runDryCount'); }
   get runDrySilenceMs(): number | undefined { return this.playoutTotal('runDrySilenceMs'); }
   get scheduledDurationMs(): number | undefined { return this.playoutTotal('scheduledDurationMs'); }

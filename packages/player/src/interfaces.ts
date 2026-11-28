@@ -260,6 +260,17 @@ export interface AudioScheduleObservation {
 export type AudioScheduleObserver = (event: AudioScheduleObservation) => void | Promise<void>;
 
 export interface AudioOutputLike {
+  /** On-demand copy of AudioContext.playbackStats; absent if unsupported, invalid or reading fails.
+   * Context-wide: every output on that context sees the same values.
+   * Totals run since context creation; latencies run since creation or since anyone
+   * holding the context last called resetLatency().
+   * Seconds except underrunEvents (count). Updated by the browser at most once per second,
+   * only while running and the page is fully active and visible or has microphone permission.
+   * Never calls resetLatency(). */
+  readonly audioContextPlaybackStats?: {
+    readonly underrunDuration: number; readonly underrunEvents: number; readonly totalDuration: number;
+    readonly averageLatency: number; readonly minimumLatency: number; readonly maximumLatency: number;
+  } | undefined;
   /** Instance lifetime run-dry events: a buffer starts after its predecessor ended while running.
    * Totals survive flush; starvation ending in a player flush (pause, seek) is not counted.
    * Source silence (e.g. DTX) is indistinguishable from starvation.

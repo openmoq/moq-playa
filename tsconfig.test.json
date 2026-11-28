@@ -190,6 +190,7 @@
     "packages/player/src/player-mse-group-tail.loopback.test.ts",
     "packages/playback/src/pipeline-tail-release.test.ts",
     "packages/playback/src/pipeline-inputs.test.ts",
+    "packages/browser/src/audio-context-stats.test.ts",
     "packages/browser/src/audio-output-timing.test.ts",
     "packages/browser/src/decoder-input-identity.test.ts",
     "packages/browser/src/canvas-frame-observations.test.ts",
