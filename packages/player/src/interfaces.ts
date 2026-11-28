@@ -260,6 +260,18 @@ export interface AudioScheduleObservation {
 export type AudioScheduleObserver = (event: AudioScheduleObservation) => void | Promise<void>;
 
 export interface AudioOutputLike {
+  /** Instance lifetime run-dry events: a buffer starts after its predecessor ended while running.
+   * Totals survive flush; starvation ending in a player flush (pause, seek) is not counted.
+   * Source silence (e.g. DTX) is indistinguishable from starvation.
+   * Omitted counters remain unavailable in diagnostics. */
+  readonly runDryCount?: number | undefined;
+  /** Instance lifetime run-dry silence in milliseconds of context time, through the new start. */
+  readonly runDrySilenceMs?: number | undefined;
+  /** Instance lifetime scheduled duration in milliseconds of context time at the rate when scheduled.
+   * Includes queued audio later cancelled by flush: scheduled, not audible duration.
+   * Each buffer contributes once; later retiming of queued audio is not reflected.
+   * Survives flush. */
+  readonly scheduledDurationMs?: number | undefined;
   /** Producing timing, decoded PCM trim and owned head sampling. */
   readonly supportsOutputTiming?: true;
   /** Explicit activation may enable producing timing later; this is not readiness or a playhead. */
