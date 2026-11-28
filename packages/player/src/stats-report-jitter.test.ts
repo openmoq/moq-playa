@@ -107,7 +107,7 @@ it.each(['connection', 'LOC seek', 'SUBSCRIBE_OK', 'selected track'] as const)('
     const retired = new MoqtConnection(18);
     try {
       if (guard === 'connection') ownership.supersededRouting = { conn: retired, aliases: new Set([77n, 78n]) };
-      else if (guard === 'LOC seek') ownership.activeLocSeek = {};
+      else if (guard === 'LOC seek') ownership.activeLocSeek = { playback: { videoDiagnosticGraphs: [] } };
       else if (guard === 'SUBSCRIBE_OK') for (const [sub] of aliases) sub.trackAlias = null;
       else for (const [sub] of aliases) sub.trackName = 'unselected';
       expect(f.player.diagnosticSnapshot()).not.toHaveProperty('pipelineJitter');

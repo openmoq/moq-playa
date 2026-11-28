@@ -1047,15 +1047,26 @@ export class MoqtPlayer {
     this._statsRenderer = value;
   }
   private readonly sampledFrameCounts = new WeakMap<object, readonly [number, number]>();
+  private keyframesSubmitted: number | undefined;
+  private readonly sampledKeyframes = new WeakMap<object, number>();
+  private sampleKeyframes(pipeline: Partial<Pick<PlaybackPipeline, 'keyframesSubmitted'>> | null): void {
+    const count = pipeline?.keyframesSubmitted;
+    if (pipeline && count !== undefined) {
+      const previous = this.sampledKeyframes.get(pipeline) ?? 0;
+      this.keyframesSubmitted = (this.keyframesSubmitted ?? 0) + Math.max(0, count - previous);
+      this.sampledKeyframes.set(pipeline, Math.max(count, previous));
+    }
+  }
   private framesDropped = 0;
   private hasMeasuredNativeVideoDrops = false;
   private frameDenominator = 0;
   // Weak keys prevent restored owners being counted twice without retaining retired outputs.
   private sampleFrameCounts(part: (Pick<VideoRendererLike, 'lateFramesDiscarded'>
-    & Partial<Pick<PlaybackPipeline, 'objectsDiscardedBeforeDecodeByReason' | 'staleObjectsDiscardedFromSkippedGroups'>>
+    & Partial<Pick<PlaybackPipeline, 'objectsDiscardedBeforeDecodeByReason' | 'staleObjectsDiscardedFromSkippedGroups' | 'keyframesSubmitted'>>
     & Pick<MediaSourceLike, 'cumulativeDroppedVideoFrames' | 'cumulativeTotalVideoFrames'>) | null): void {
     if (!part) return;
     try {
+      this.sampleKeyframes(part);
       const nativeDrops = part.cumulativeDroppedVideoFrames, nativeTotal = part.cumulativeTotalVideoFrames;
       if (nativeDrops !== undefined) this.hasMeasuredNativeVideoDrops = true;
       const lateDrops = part.lateFramesDiscarded ?? 0;
@@ -4680,6 +4691,13 @@ export class MoqtPlayer {
     return ['cmaf-append-stages', 'loc-video-stages', 'loc-audio-stages'];
   }
 
+  private locDiagnosticGraphs(): PreparedFramePipelines[] {
+    return [...this.retiringLocDiagnosticGraphs ?? [], ...[this.preparingLocSeek, this.activeLocSeek].flatMap(attempt => {
+      return attempt ? [...attempt.playback.videoDiagnosticGraphs, ...(attempt.output ? [attempt.output] : []),
+        ...(attempt.videoOutput ? [attempt.videoOutput] : [])] : [];
+    })];
+  }
+
   private bindLocDiagnostics(runtime: MediaDiagnosticRuntime | undefined): void {
     let binding = this.locDiagnosticBindings;
     if (binding && binding.runtime !== runtime) {
@@ -4697,10 +4715,7 @@ export class MoqtPlayer {
       };
       this.locDiagnosticBindings = binding;
     }
-    const graphs = [...this.retiringLocDiagnosticGraphs ?? [], ...[this.preparingLocSeek, this.activeLocSeek].flatMap(attempt => {
-      return attempt ? [...attempt.playback.videoDiagnosticGraphs, ...(attempt.output ? [attempt.output] : []),
-        ...(attempt.videoOutput ? [attempt.videoOutput] : [])] : [];
-    })];
+    const graphs = this.locDiagnosticGraphs();
     const pipelines = [...new Set([this.videoPipeline, this.audioPipeline,
       ...graphs.flatMap(graph => [graph.pipelines.videoPipeline, graph.pipelines.audioPipeline])]
       .filter((pipeline): pipeline is PlaybackPipeline => pipeline !== null))];
@@ -4778,6 +4793,8 @@ export class MoqtPlayer {
   diagnosticSnapshot(): PlayerDiagnosticSnapshot {
     this.sampleFrameCounts(this.mediaSource);
     this.sampleAudioPlayout();
+    this.sampleKeyframes(this.videoPipeline);
+    for (const graph of this.locDiagnosticGraphs()) this.sampleKeyframes(graph.pipelines.videoPipeline);
     const connections: PlayerDiagnosticConnection[] = [];
     const add = (connection: MoqtConnection | null | undefined, endpoint: string | undefined) => {
       if (!connection || connections.some(c => c.connection === connection)) return;
@@ -4844,6 +4861,7 @@ export class MoqtPlayer {
             && !this.config.disableVideo && this.mseSelection('video') !== null,
         frame: this.usedFramePlayback, videoFrame: this.usedVideoFramePlayback,
         mediaElement: this.usedMediaElementPlayback, videoDrops: this.usedVideoFramePlayback || this.hasMeasuredNativeVideoDrops },
+      ...(this.keyframesSubmitted !== undefined ? { keyframesSubmitted: this.keyframesSubmitted } : {}),
       ...(pipelineJitter.length ? { pipelineJitter } : {}),
       ...(Object.keys(this.audioPlayout).length ? { audioPlayout: { ...this.audioPlayout } } : {}),
       destroyed: this._destroyed, state: this.state, connections, tracks, subscriptions, ...(mediaStages ? { mediaStages } : {}) };
@@ -11171,6 +11189,8 @@ export class MoqtPlayer {
    */
   async destroy(): Promise<void> {
     if (this._destroyed) return;
+    this.sampleKeyframes(this.videoPipeline);
+    for (const graph of this.locDiagnosticGraphs()) this.sampleKeyframes(graph.pipelines.videoPipeline);
     this._destroyed = true;
     const capture = diagnosticTeardown.get(this); diagnosticTeardown.delete(this);
     try { capture?.(); } catch { /* Optional report failures cannot interrupt teardown. */ }
@@ -16635,7 +16655,7 @@ export class MoqtPlayer {
             onPresented: () => { presented = true; finish(); },
             onGraphCreated: () => { this.refreshLocFrameResources(attempt); this.bindLocDiagnostics(this.mediaDiagnosticRuntime); },
             onGraphRetiring: graph => { (this.retiringLocDiagnosticGraphs ??= new Set()).add(graph); },
-            onGraphRetired: graph => { this.retiringLocDiagnosticGraphs?.delete(graph); this.refreshLocFrameResources(attempt); this.bindLocDiagnostics(this.mediaDiagnosticRuntime); },
+            onGraphRetired: graph => { this.sampleKeyframes(graph.pipelines.videoPipeline); this.retiringLocDiagnosticGraphs?.delete(graph); this.refreshLocFrameResources(attempt); this.bindLocDiagnostics(this.mediaDiagnosticRuntime); },
             onCommand: command => {
               if (!current()) return;
               if (command.type === 'configure') this._stats.recordDecoderConfigured();
@@ -17401,6 +17421,7 @@ export class MoqtPlayer {
         }
       },
       onGraphRetired: graph => {
+        this.sampleKeyframes(graph.pipelines.videoPipeline);
         this.retiringLocDiagnosticGraphs?.delete(graph);
         if (this.retiringLocDiagnosticGraphs?.size === 0) this.retiringLocDiagnosticGraphs = undefined;
         this.refreshLocFrameResources(attempt);

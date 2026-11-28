@@ -213,3 +213,23 @@ it('omits unmeasured native drops from reports and retains a measured zero after
   expect((await reports.getStats()).get('video-playout')).toMatchObject({ framesDropped: 2 });
   expect(player.stats.dropRatio).toBe(0.1);
 });
+
+it('retains submitted keyframes across modeled pipeline replacement without counting restored owners twice', () => {
+  const { player, state } = makePlayer();
+  expect(player.diagnosticSnapshot()).not.toHaveProperty('keyframesSubmitted');
+  state.mediaSource = source();
+  expect(player.diagnosticSnapshot()).not.toHaveProperty('keyframesSubmitted');
+  state.mediaSource = null;
+  const first = { bufferedGroupCount: 0, keyframesSubmitted: 2 };
+  state.videoPipeline = first;
+  expect(player.diagnosticSnapshot().keyframesSubmitted).toBe(2);
+  first.keyframesSubmitted = 3;
+  state.videoPipeline = { bufferedGroupCount: 0, ...{ keyframesSubmitted: 1 } };
+  expect(player.diagnosticSnapshot().keyframesSubmitted).toBe(4);
+  state.videoPipeline = first;
+  expect(player.diagnosticSnapshot().keyframesSubmitted).toBe(4);
+  expect(player.diagnosticSnapshot().keyframesSubmitted).toBe(4);
+  expect(player.stats).not.toHaveProperty('keyframesSubmitted');
+  state.videoPipeline = null;
+  expect(player.diagnosticSnapshot().keyframesSubmitted).toBe(4);
+});

@@ -83,7 +83,7 @@ it.each(['selected track', 'connection', 'LOC seek'] as const)('guards the consu
     } else {
       const previous = ownership.activeLocSeek;
       try {
-        ownership.activeLocSeek = {};
+        ownership.activeLocSeek = { playback: { videoDiagnosticGraphs: [] } };
         expect(f.player.diagnosticSnapshot()).not.toHaveProperty('currentVideoGroup');
       } finally { ownership.activeLocSeek = previous; }
     }

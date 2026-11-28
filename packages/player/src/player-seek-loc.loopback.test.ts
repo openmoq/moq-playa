@@ -43,6 +43,37 @@ async function sendPreparedAvGroup(f: Awaited<ReturnType<typeof fixture>>, index
 }
 
 describe.each([18, 22] as const)('LOC historical request ownership draft%i', draft => {
+  it('counts submitted keyframes once across landed seek replacements', async () => {
+    const f = await fixture(draft, false, true, { producingOutput: true });
+    try {
+      const before = f.player.diagnosticSnapshot().keyframesSubmitted!;
+      expect(before).toBeTypeOf('number');
+      await f.player.seek(2000); await flush(128); await sendPreparedGroup(f, 0, 2100n);
+      expect(f.seeked).toHaveBeenCalledTimes(1);
+      expect(f.player.diagnosticSnapshot().keyframesSubmitted).toBe(before + 1);
+      expect(f.player.diagnosticSnapshot().keyframesSubmitted).toBe(before + 1);
+      await f.player.seek(2200); await flush(128); await sendPreparedGroup(f, 1, 2300n);
+      expect(f.seeked).toHaveBeenCalledTimes(2);
+      expect(f.player.diagnosticSnapshot().keyframesSubmitted).toBe(before + 2);
+      expect(f.player.diagnosticSnapshot().keyframesSubmitted).toBe(before + 2);
+    } finally { await f.destroy(); }
+  });
+
+  it.each([false, true])('retains keyframes from a superseded preparing seek; read while preparing=%s', async readWhilePreparing => {
+    // The modeled decoder accepts input without producing output, so the seek cannot land.
+    const f = await fixture(draft, false, true, { producingOutput: false });
+    try {
+      await f.player.seek(2000); await flush(128); await sendPreparedGroup(f, 0, 2100n);
+      expect(vi.mocked(f.outputs[0]!.decoder.decode).mock.calls.filter(([chunk]) => chunk.type === 'key')).toHaveLength(1);
+      expect(f.seeked).not.toHaveBeenCalled();
+      if (readWhilePreparing) expect(f.player.diagnosticSnapshot().keyframesSubmitted).toBe(1);
+      await f.player.seek(2200); await flush(128);
+      expect(f.seeked).not.toHaveBeenCalled();
+      expect(f.player.diagnosticSnapshot().keyframesSubmitted).toBe(1);
+      expect(f.player.diagnosticSnapshot().keyframesSubmitted).toBe(1);
+    } finally { await f.destroy(); }
+  });
+
   it.each(['landed', 'failed', 'superseded'] as const)('counts admitted seek outcomes: %s', async outcome => {
     const f = await fixture(draft, false, true, { producingOutput: true });
     try {

@@ -30,6 +30,9 @@ export interface PlayerDiagnosticSubscription {
   readonly mediaType: string;
 }
 export interface PlayerDiagnosticSnapshot {
+  /** Player lifetime (survives migration) video keyframes submitted to decoders, not decoded, across all frame pipelines.
+   * Absent until a video frame pipeline offers the counter; submission can still fail. */
+  readonly keyframesSubmitted?: number;
   /** Diagnostics-only report availability: video is selected or previously used by a frame path;
    * videoBuffer is currently owned; frame, videoFrame and mediaElement persist once used.
    * videoDrops requires a video frame path or a measured native drop counter, retained after retirement. */
