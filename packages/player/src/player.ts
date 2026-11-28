@@ -1311,7 +1311,26 @@ export class MoqtPlayer {
   private videoTimingMapped = false;
   private videoTimingSource: VideoTimingSource | undefined;
   private mappedClockOwner: object | null = null;
-  private audioOutput: AudioOutputLike | null = null;
+  private _audioOutput: AudioOutputLike | null = null;
+  private get audioOutput(): AudioOutputLike | null { return this._audioOutput; }
+  private set audioOutput(value: AudioOutputLike | null) {
+    if (value !== this._audioOutput) this.sampleAudioPlayout();
+    this._audioOutput = value;
+  }
+  private readonly audioPlayout: { -readonly [K in keyof NonNullable<PlayerDiagnosticSnapshot['audioPlayout']>]: number } = {};
+  private readonly sampledAudioPlayout = new WeakMap<AudioOutputLike, typeof this.audioPlayout>();
+  private sampleAudioPlayout(): void {
+    const output = this.audioOutput;
+    if (!output) return;
+    const previous = this.sampledAudioPlayout.get(output) ?? {};
+    for (const key of ['runDryCount', 'runDrySilenceMs', 'scheduledDurationMs'] as const) try {
+      const value = output[key];
+      if (value === undefined) continue;
+      this.audioPlayout[key] = (this.audioPlayout[key] ?? 0) + Math.max(0, value - (previous[key] ?? 0));
+      previous[key] = Math.max(value, previous[key] ?? 0);
+    } catch { /* Optional counters cannot interrupt playback or diagnostics. */ }
+    this.sampledAudioPlayout.set(output, previous);
+  }
   private lastAudioDomainOwner: object | null = null;
   private lastAudioDomain: AudioTimelineReference['domain'] | null = null;
   private readonly installedDecoderConfigurations = new Map<'video' | 'audio', InstalledDecoderConfiguration>();
@@ -4758,6 +4777,7 @@ export class MoqtPlayer {
   /** On-demand copied metadata for optional tooling; never retains media or credentials. */
   diagnosticSnapshot(): PlayerDiagnosticSnapshot {
     this.sampleFrameCounts(this.mediaSource);
+    this.sampleAudioPlayout();
     const connections: PlayerDiagnosticConnection[] = [];
     const add = (connection: MoqtConnection | null | undefined, endpoint: string | undefined) => {
       if (!connection || connections.some(c => c.connection === connection)) return;
@@ -4825,6 +4845,7 @@ export class MoqtPlayer {
         frame: this.usedFramePlayback, videoFrame: this.usedVideoFramePlayback,
         mediaElement: this.usedMediaElementPlayback, videoDrops: this.usedVideoFramePlayback || this.hasMeasuredNativeVideoDrops },
       ...(pipelineJitter.length ? { pipelineJitter } : {}),
+      ...(Object.keys(this.audioPlayout).length ? { audioPlayout: { ...this.audioPlayout } } : {}),
       destroyed: this._destroyed, state: this.state, connections, tracks, subscriptions, ...(mediaStages ? { mediaStages } : {}) };
   }
 

@@ -218,4 +218,4 @@ export function createMediaDiagnostics(host: MediaDiagnosticHost, emit: MediaSta
 }
 
 export { createStatsSource } from './stats-report.js';
-export type { PlayerStatsBase, MoqSessionStats, MoqTransportStats, MoqSubscriptionStats, MoqCodecStats, VideoPlayoutStats, PlaybackStats, PlayerStatsObject, PlayerStatsReport, PlayerStatsSource } from './stats-report.js';
+export type { PlayerStatsBase, MoqSessionStats, MoqTransportStats, MoqSubscriptionStats, MoqCodecStats, VideoPlayoutStats, AudioPlayoutStats, PlaybackStats, PlayerStatsObject, PlayerStatsReport, PlayerStatsSource } from './stats-report.js';

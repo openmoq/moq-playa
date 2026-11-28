@@ -77,6 +77,12 @@ type Offered<T> = { readonly [K in keyof T]?: NonNullable<T[K]> };
 export interface VideoPlayoutStats extends PlayerStatsBase, Offered<Pick<PlayerStats, 'framesDecoded' | 'framesDropped' | 'framesRendered'>> {
   readonly type: 'video-playout';
 }
+/** @experimental Output-owned totals for the player lifetime (survives migration); durations are milliseconds of context time.
+ * Source silence is indistinguishable from starvation; starvation ending in a player flush (pause, seek) is not counted.
+ * scheduledDurationMs uses the rate when scheduled and includes queued audio later cancelled by flush, not just audible audio. */
+export interface AudioPlayoutStats extends PlayerStatsBase, NonNullable<PlayerDiagnosticSnapshot['audioPlayout']> {
+  readonly type: 'audio-playout';
+}
 type PlaybackMembers = Pick<PlayerStats, 'timeToFirstFrameMs' | 'qualitySwitchCount' | 'qualitySwitchCountByDirection'
   | 'qualitySwitchCountByReason' | 'qualitySwitchCountByReasonOverflow' | 'seeksStarted' | 'seeksLanded' | 'seeksFailed' | 'stallCount' | 'totalStallDurationMs'
   | 'gapCount' | 'gapJumpCount' | 'recoveryActionCount' | 'decodeErrorCount' | 'reconnectCount' | 'videoBufferDepth'
@@ -91,7 +97,7 @@ export interface PlaybackStats extends PlayerStatsBase, Offered<PlaybackMembers>
   readonly renderCushionMs?: number;
   readonly encodeToPresentationMs?: number;
 }
-export type PlayerStatsObject = MoqSessionStats | MoqTransportStats | MoqSubscriptionStats | MoqCodecStats | VideoPlayoutStats | PlaybackStats;
+export type PlayerStatsObject = MoqSessionStats | MoqTransportStats | MoqSubscriptionStats | MoqCodecStats | VideoPlayoutStats | AudioPlayoutStats | PlaybackStats;
 /** @experimental Capped breakdowns retain the first 16 keys in a By<Key> map with a matching overflow count;
  * the map sum plus overflow is the total, and no key is reserved for overflow.
  * Detached map. IDs are stable per owner; counters never reset within an ID.
@@ -162,6 +168,7 @@ export function createStatsSource(player: PlayerDiagnosticSource): PlayerStatsSo
     if (snapshot.playbackPaths?.videoFrame || snapshot.playbackPaths?.videoDrops) put({ id: 'video-playout', type: 'video-playout', timestamp,
       ...(snapshot.playbackPaths.videoDrops ? { framesDropped: stats.framesDropped } : {}),
       ...(snapshot.playbackPaths?.videoFrame ? { framesDecoded: stats.framesDecoded, framesRendered: stats.framesRendered } : {}) });
+    if (snapshot.audioPlayout) put({ id: 'audio-playout', type: 'audio-playout', timestamp, ...snapshot.audioPlayout });
     put({ id: 'playback', type: 'playback', timestamp, state: snapshot.state,
       ...present(Object.fromEntries(playbackKeys.map(key => [key, stats[key]]))),
       ...(snapshot.playbackPaths?.frame ? { gapCount: stats.gapCount } : {}),
@@ -206,6 +213,7 @@ export function createStatsSource(player: PlayerDiagnosticSource): PlayerStatsSo
           ...receive(received), ...present({ trackAlias: received?.trackAlias, endedBy: received?.endedBy,
             errorCode: received?.errorCode, terminationCode: received?.terminationCode, errorReason: received?.errorReason }), ...present({ codecId, state: sub?.state, largestLocation }),
           ...(meta ? { namespace: meta.namespace, name: meta.name, mediaType: meta.mediaType } : {}),
+          ...(meta?.mediaType === 'audio' && snapshot.audioPlayout ? { playoutId: 'audio-playout' } : {}),
           ...(meta?.mediaType === 'video' ? { ...(report.has('video-playout') ? { playoutId: 'video-playout' } : {}),
             ...(group?.connection === connection && group.requestId === requestId && largestLocation && largestLocation.groupId >= group.groupId ? { groupsBehind: largestLocation.groupId - group.groupId } : {}) } : {}) });
       }

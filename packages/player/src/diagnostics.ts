@@ -1,5 +1,6 @@
 import type { MoqtConnection } from '@openmoq/webtransport';
 import type { PlayerEventMap } from './events.js';
+import type { AudioOutputLike } from './interfaces.js';
 import type { PlayerStats } from './stats.js';
 import type { PlayerStateValue } from './state.js';
 
@@ -40,6 +41,9 @@ export interface PlayerDiagnosticSnapshot {
     readonly mediaElement: boolean;
     readonly videoDrops: boolean;
   };
+  /** Output-owned player lifetime (survives migration) totals accumulated across replacements; absent until offered.
+   * Durations are milliseconds of context time; source silence can also cause run-dry. */
+  readonly audioPlayout?: Pick<AudioOutputLike, 'runDryCount' | 'runDrySilenceMs' | 'scheduledDurationMs'>;
   /** Jitter in milliseconds, measured per frame, keyed by feeding subscription independently of consumed Group.
    * Restarts whenever the player resets the frame pipeline (seek, resume after pause, stall recovery,
    * decode-error recovery, track restart) and when a timing source is installed.
