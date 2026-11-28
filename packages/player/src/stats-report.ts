@@ -87,6 +87,15 @@ export interface VideoPlayoutStats extends PlayerStatsBase, Offered<Pick<PlayerS
 export interface AudioPlayoutStats extends PlayerStatsBase, NonNullable<PlayerDiagnosticSnapshot['audioPlayout']> {
   readonly type: 'audio-playout';
 }
+/** @experimental Current context's playbackStats: seconds except underrunEvents; not accumulated across contexts.
+ * Context-wide: every output on the context sees the same values. Updated by the browser at most once per second,
+ * only while the context runs and the page is fully active and visible or has microphone permission.
+ * underrunEvents/underrunDuration count audio render-thread deadline misses. A starved graph renders silence on time;
+ * starvation is counted by audio-playout runDryCount/runDrySilenceMs, not these underrun members.
+ * Latencies run since context creation or since anyone holding the context last called resetLatency(). */
+export interface AudioContextStats extends PlayerStatsBase, NonNullable<PlayerDiagnosticSnapshot['audioContextPlaybackStats']> {
+  readonly type: 'audio-context';
+}
 type PlaybackMembers = Pick<PlayerStats, 'timeToFirstFrameMs' | 'qualitySwitchCount' | 'qualitySwitchCountByDirection'
   | 'qualitySwitchCountByReason' | 'qualitySwitchCountByReasonOverflow' | 'seeksStarted' | 'seeksLanded' | 'seeksFailed' | 'stallCount' | 'totalStallDurationMs'
   | 'gapCount' | 'gapJumpCount' | 'recoveryActionCount' | 'decodeErrorCount' | 'reconnectCount' | 'videoBufferDepth'
@@ -101,10 +110,11 @@ export interface PlaybackStats extends PlayerStatsBase, Offered<PlaybackMembers>
   readonly renderCushionMs?: number;
   readonly encodeToPresentationMs?: number;
 }
-export type PlayerStatsObject = MoqSessionStats | MoqTransportStats | MoqSubscriptionStats | MoqCodecStats | VideoPlayoutStats | AudioPlayoutStats | PlaybackStats;
+export type PlayerStatsObject = MoqSessionStats | MoqTransportStats | MoqSubscriptionStats | MoqCodecStats | VideoPlayoutStats | AudioPlayoutStats | AudioContextStats | PlaybackStats;
 /** @experimental Capped breakdowns retain the first 16 keys in a By<Key> map with a matching overflow count;
  * the map sum plus overflow is the total, and no key is reserved for overflow.
- * Detached map. IDs are stable per owner; counters never reset within an ID.
+ * Detached map. IDs are stable per owner; counters never reset within an ID,
+ * except audio-context, which follows the current context and may restart.
  * Unavailable measurements are omitted. Readers must tolerate new types and members. */
 export type PlayerStatsReport = ReadonlyMap<string, PlayerStatsObject>;
 export interface PlayerStatsSource extends PlayerDiagnosticFacade {
@@ -173,6 +183,7 @@ export function createStatsSource(player: PlayerDiagnosticSource): PlayerStatsSo
       ...(snapshot.playbackPaths?.videoDrops ? { framesDropped: stats.framesDropped } : {}),
       ...(snapshot.playbackPaths?.videoFrame ? { framesDecoded: stats.framesDecoded, framesRendered: stats.framesRendered } : {}),
       ...present({ keyframesSubmitted: snapshot.keyframesSubmitted }) });
+    if (snapshot.audioContextPlaybackStats) put({ id: 'audio-context', type: 'audio-context', timestamp, ...snapshot.audioContextPlaybackStats });
     if (snapshot.audioPlayout) put({ id: 'audio-playout', type: 'audio-playout', timestamp, ...snapshot.audioPlayout });
     put({ id: 'playback', type: 'playback', timestamp, state: snapshot.state,
       ...present(Object.fromEntries(playbackKeys.map(key => [key, stats[key]]))),

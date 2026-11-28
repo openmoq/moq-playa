@@ -4792,6 +4792,16 @@ export class MoqtPlayer {
   /** On-demand copied metadata for optional tooling; never retains media or credentials. */
   diagnosticSnapshot(): PlayerDiagnosticSnapshot {
     this.sampleFrameCounts(this.mediaSource);
+    let audioContextPlaybackStats: AudioOutputLike['audioContextPlaybackStats'];
+    try {
+      const stats = this.audioOutput?.audioContextPlaybackStats;
+      if (stats) {
+        const { underrunDuration, underrunEvents, totalDuration, averageLatency, minimumLatency, maximumLatency } = stats;
+        if ([underrunDuration, underrunEvents, totalDuration, averageLatency, minimumLatency, maximumLatency].every(Number.isFinite)) {
+          audioContextPlaybackStats = { underrunDuration, underrunEvents, totalDuration, averageLatency, minimumLatency, maximumLatency };
+        }
+      }
+    } catch { /* Optional diagnostics. */ }
     this.sampleAudioPlayout();
     this.sampleKeyframes(this.videoPipeline);
     for (const graph of this.locDiagnosticGraphs()) this.sampleKeyframes(graph.pipelines.videoPipeline);
@@ -4864,6 +4874,7 @@ export class MoqtPlayer {
       ...(this.keyframesSubmitted !== undefined ? { keyframesSubmitted: this.keyframesSubmitted } : {}),
       ...(pipelineJitter.length ? { pipelineJitter } : {}),
       ...(Object.keys(this.audioPlayout).length ? { audioPlayout: { ...this.audioPlayout } } : {}),
+      ...(audioContextPlaybackStats ? { audioContextPlaybackStats } : {}),
       destroyed: this._destroyed, state: this.state, connections, tracks, subscriptions, ...(mediaStages ? { mediaStages } : {}) };
   }
 

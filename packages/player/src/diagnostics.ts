@@ -30,6 +30,8 @@ export interface PlayerDiagnosticSubscription {
   readonly mediaType: string;
 }
 export interface PlayerDiagnosticSnapshot {
+  /** Current output's context-wide playback statistics, copied on read; absent when unavailable. */
+  readonly audioContextPlaybackStats?: AudioOutputLike['audioContextPlaybackStats'];
   /** Player lifetime (survives migration) video keyframes submitted to decoders, not decoded, across all frame pipelines.
    * Absent until a video frame pipeline offers the counter; submission can still fail. */
   readonly keyframesSubmitted?: number;

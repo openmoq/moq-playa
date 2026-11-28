@@ -17,6 +17,8 @@
   // `*.test.ts` corpus predates any typecheck gate and does not compile clean
   // under these options; widening this include is a separate cleanup.
   "include": [
+    "packages/player/src/player-audio-context.test.ts",
+    "packages/player/src/player-audio-context-seek.test.ts",
     "packages/player/src/stats-report-types.test.ts",
     "packages/transport/src/session/request-stats.test.ts",
     "packages/webtransport/src/*stats*.test.ts",
