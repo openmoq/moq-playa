@@ -463,6 +463,22 @@ export class PlaybackPipeline {
         if (firstUnplayed !== undefined && obj.objectId >= firstUnplayed) this._staleObjectsDiscardedFromSkippedGroups++;
     }
 
+    /** Current jitter in milliseconds, measured per frame from capture timestamps,
+     * not per-packet RTP jitter. Restarts on reset() and when a timing source is installed;
+     * continues across resetForTrackSwitch().
+     * Undefined when adaptive tolerance is off or before the first transit difference. */
+    get jitterEmaMs(): number | undefined {
+        return this.adaptiveTolerance?.hasMeasuredJitter ? this.adaptiveTolerance.jitterEmaMs : undefined;
+    }
+
+    /** Current faster-gain average of absolute transit differences in milliseconds, not statistical variance.
+     * Measured per frame from capture timestamps, not per-packet RTP jitter.
+     * Restarts on reset() and when a timing source is installed; continues across resetForTrackSwitch().
+     * Undefined when adaptive tolerance is off or before the first transit difference. */
+    get jitterVarMs(): number | undefined {
+        return this.adaptiveTolerance?.hasMeasuredJitter ? this.adaptiveTolerance.jitterVarMs : undefined;
+    }
+
     private _gapCount = 0;
     /** Instance lifetime missing-group skip decisions, including decisions interrupted by callbacks; survives reset. */
     get gapCount(): number { return this._gapCount; }

@@ -2326,3 +2326,36 @@ it('contains a late-audio handler exception as a dropped frame', () => {
     expect(() => pipeline.tick()).not.toThrow();
     expect(commands.filter(command => command.type === 'decode_audio')).toEqual([]);
 });
+
+
+it.each(['video', 'audio'] as const)('offers measured %s jitter and restarts it on reset', mediaType => {
+    const clock = new MockClock();
+    const { pipeline } = createPipeline({ mediaType, clock,
+        config: { ...DEFAULT_CONFIG, adaptiveTolerance: true } });
+    const disabled = createPipeline({ mediaType, clock }).pipeline;
+    expect(pipeline.jitterEmaMs).toBeUndefined();
+    expect(pipeline.jitterVarMs).toBeUndefined();
+    pipeline.pushObject(makeData(0, 0));
+    pipeline.pushObject(makeData(0, 1), audioHeaders(0n), undefined, { backfill: true });
+    expect(pipeline.jitterEmaMs).toBeUndefined();
+    expect(pipeline.jitterVarMs).toBeUndefined();
+    for (const target of [pipeline, disabled]) target.pushObject(makeData(1, 0), audioHeaders(0n));
+    expect(pipeline.jitterEmaMs).toBeUndefined();
+    expect(pipeline.jitterVarMs).toBeUndefined();
+    clock.advance(60_000);
+    for (const target of [pipeline, disabled]) target.pushObject(makeData(1, 1), audioHeaders(20_000n));
+    expect(pipeline.jitterEmaMs).toBe(5);
+    expect(pipeline.jitterVarMs).toBe(10);
+    expect(disabled.jitterEmaMs).toBeUndefined();
+    expect(disabled.jitterVarMs).toBeUndefined();
+    pipeline.reset();
+    expect(pipeline.jitterEmaMs).toBeUndefined();
+    expect(pipeline.jitterVarMs).toBeUndefined();
+    pipeline.pushObject(makeData(2, 0), audioHeaders(1_000_000n));
+    expect(pipeline.jitterEmaMs).toBeUndefined();
+    expect(pipeline.jitterVarMs).toBeUndefined();
+    clock.advance(28_000);
+    pipeline.pushObject(makeData(2, 1), audioHeaders(1_020_000n));
+    expect(pipeline.jitterEmaMs).toBe(1);
+    expect(pipeline.jitterVarMs).toBe(2);
+});
