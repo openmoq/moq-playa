@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { DeferredAudioOutput } from './deferred-audio-output.js';
 import { WebAudioOutput } from './webaudio-output.js';
 
 // A context-clock model; suspension freezes time, independently of wall time.
@@ -80,5 +81,36 @@ describe('audio run-dry context totals', () => {
     const f = fixture(); f.schedule(); f.output.setPlaybackRate(1.25); f.schedule();
     expect(f.output.scheduledDurationMs).toBeCloseTo(36);
     f.output.setPlaybackRate(1); expect(f.output.scheduledDurationMs).toBeCloseTo(36);
+  });
+});
+
+describe('deferred audio run-dry totals', () => {
+  it('omits unavailable totals and drops unactivated data', () => {
+    const output = new DeferredAudioOutput(); let closed = 0;
+    output.schedule({ close() { closed++; } }, 0);
+    expect(closed).toBe(1); expect(output.runDryCount).toBeUndefined();
+    const f = fixture(); output.activate(f.output); f.context.currentTime = 1;
+    output.schedule({ numberOfChannels: 1, numberOfFrames: 960, sampleRate: 48000,
+      timestamp: 0, copyTo() {}, close() {} }, 0);
+    expect(output.runDryCount).toBe(0); expect(output.scheduledDurationMs).toBeCloseTo(20);
+  });
+  it('ignores muted gaps without flushing queued audio', () => {
+    const f = fixture(), output = new DeferredAudioOutput(); output.activate(f.output);
+    f.schedule(100_000); output.enabled = false; output.enabled = true; f.schedule();
+    expect(f.starts[1]).toBeCloseTo(0.12);
+    output.enabled = false; f.context.currentTime = 1;
+    output.schedule({ close() {} }, 0); expect(f.starts).toHaveLength(2);
+    output.enabled = true; f.schedule();
+    expect(output.runDryCount).toBe(0); expect(output.scheduledDurationMs).toBeCloseTo(60);
+    f.context.currentTime = 2; f.schedule(); expect(output.runDryCount).toBe(1);
+  });
+  it('retains replaced totals without double counting restored outputs', () => {
+    const a = fixture(), b = fixture(), output = new DeferredAudioOutput(); output.activate(a.output);
+    a.schedule(); a.context.currentTime = 0.05; a.schedule();
+    b.context.currentTime = 1; output.activate(b.output); b.schedule();
+    expect(output.runDryCount).toBe(1); expect(output.runDrySilenceMs).toBeCloseTo(30);
+    expect(output.scheduledDurationMs).toBeCloseTo(60);
+    output.activate(a.output); expect(output.scheduledDurationMs).toBeCloseTo(60);
+    output.destroy(); expect(output.runDryCount).toBe(1); expect(output.scheduledDurationMs).toBeCloseTo(60);
   });
 });
