@@ -1,7 +1,7 @@
 import { locSeekFixture as fixture } from '../test-support/loc-seek.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flush } from '../../webtransport/src/testkit/loopback.js';
-import { createMediaDiagnostics } from './media-diagnostics.js';
+import { createMediaDiagnostics, createStatsSource } from './media-diagnostics.js';
 import type { MediaStageObservation } from './media-diagnostic-types.js';
 import { encodeLocHeaders, locWireProfileForDraft } from '@openmoq/loc';
 import { PlaybackPipeline, SyncController } from '@openmoq/playback';
@@ -71,6 +71,21 @@ describe.each([18, 22] as const)('LOC historical request ownership draft%i', dra
       expect(f.seeked).not.toHaveBeenCalled();
       expect(f.player.diagnosticSnapshot().keyframesSubmitted).toBe(1);
       expect(f.player.diagnosticSnapshot().keyframesSubmitted).toBe(1);
+    } finally { await f.destroy(); }
+  });
+
+  it('freezes preparing seek keyframes on destroy without a prior read', async () => {
+    const f = await fixture(draft, false, true, { producingOutput: false });
+    const source = createStatsSource(f.player);
+    try {
+      await f.player.seek(2000); await flush(128); await sendPreparedGroup(f, 0, 2100n);
+      expect(vi.mocked(f.outputs[0]!.decoder.decode).mock.calls.filter(([chunk]) => chunk.type === 'key')).toHaveLength(1);
+      expect(f.seeked).not.toHaveBeenCalled();
+      await f.player.destroy();
+      const snapshot = f.player.diagnosticSnapshot().keyframesSubmitted;
+      expect(snapshot).toBe(1);
+      expect((await source.getStats()).get('video-playout')).toMatchObject({ keyframesSubmitted: snapshot });
+      expect((await source.getStats()).get('video-playout')).toMatchObject({ keyframesSubmitted: snapshot });
     } finally { await f.destroy(); }
   });
 

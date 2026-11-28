@@ -75,6 +75,10 @@ type Offered<T> = { readonly [K in keyof T]?: NonNullable<T[K]> };
  * framesDecoded counts decode commands; framesRendered counts renderer callbacks.
  * Both are available only after the video frame path has been used. Absent without video. */
 export interface VideoPlayoutStats extends PlayerStatsBase, Offered<Pick<PlayerStats, 'framesDecoded' | 'framesDropped' | 'framesRendered'>> {
+  /** Player lifetime (survives migration) keyframes submitted to decoders, not decoded; submission can still fail.
+   * Includes all frame pipelines, including seek pipelines; framesDropped samples only playing pipelines.
+   * Absent until a video frame pipeline has existed. */
+  readonly keyframesSubmitted?: number;
   readonly type: 'video-playout';
 }
 /** @experimental Output-owned totals for the player lifetime (survives migration); durations are milliseconds of context time.
@@ -165,9 +169,10 @@ export function createStatsSource(player: PlayerDiagnosticSource): PlayerStatsSo
     const timestamp = performance.timeOrigin + performance.now();
     const report = new Map<string, PlayerStatsObject>();
     const put = (value: PlayerStatsObject): void => { report.set(value.id, value); };
-    if (snapshot.playbackPaths?.videoFrame || snapshot.playbackPaths?.videoDrops) put({ id: 'video-playout', type: 'video-playout', timestamp,
-      ...(snapshot.playbackPaths.videoDrops ? { framesDropped: stats.framesDropped } : {}),
-      ...(snapshot.playbackPaths?.videoFrame ? { framesDecoded: stats.framesDecoded, framesRendered: stats.framesRendered } : {}) });
+    if (snapshot.playbackPaths?.videoFrame || snapshot.playbackPaths?.videoDrops || snapshot.keyframesSubmitted !== undefined) put({ id: 'video-playout', type: 'video-playout', timestamp,
+      ...(snapshot.playbackPaths?.videoDrops ? { framesDropped: stats.framesDropped } : {}),
+      ...(snapshot.playbackPaths?.videoFrame ? { framesDecoded: stats.framesDecoded, framesRendered: stats.framesRendered } : {}),
+      ...present({ keyframesSubmitted: snapshot.keyframesSubmitted }) });
     if (snapshot.audioPlayout) put({ id: 'audio-playout', type: 'audio-playout', timestamp, ...snapshot.audioPlayout });
     put({ id: 'playback', type: 'playback', timestamp, state: snapshot.state,
       ...present(Object.fromEntries(playbackKeys.map(key => [key, stats[key]]))),

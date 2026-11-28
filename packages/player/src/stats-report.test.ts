@@ -275,9 +275,24 @@ it('links video subscriptions only when the video playout entry exists', async (
     const source = createStatsSource(h.player);
     expect(subscriptionIdentity(await source.getStats())).toHaveProperty('playoutId', 'video-playout');
     const snapshot = h.player.diagnosticSnapshot();
-    vi.spyOn(h.player, 'diagnosticSnapshot').mockReturnValue({ ...snapshot, playbackPaths: { video: false, videoBuffer: false, frame: false, videoFrame: false, mediaElement: false, videoDrops: false } });
+    vi.spyOn(h.player, 'diagnosticSnapshot').mockReturnValue({ ...snapshot, keyframesSubmitted: undefined, playbackPaths: { video: false, videoBuffer: false, frame: false, videoFrame: false, mediaElement: false, videoDrops: false } });
     const report = await source.getStats();
     expect(report.has('video-playout')).toBe(false);
     expect(subscriptionIdentity(report)).not.toHaveProperty('playoutId');
+  } finally { await h.close(); }
+});
+
+it('gathers submitted keyframes only when offered by the diagnostic snapshot', async () => {
+  const h = fixture();
+  try {
+    const source = createStatsSource(h.player);
+    expect((await source.getStats()).has('video-playout')).toBe(false);
+    const snapshot = h.player.diagnosticSnapshot();
+    const read = vi.spyOn(h.player, 'diagnosticSnapshot');
+    read.mockReturnValue({ ...snapshot, playbackPaths: undefined, keyframesSubmitted: 7 });
+    expect((await source.getStats()).get('video-playout')).toMatchObject({ keyframesSubmitted: 7 });
+    read.mockReturnValue({ ...snapshot, playbackPaths: undefined, keyframesSubmitted: 0 });
+    expect((await source.getStats()).get('video-playout')).toMatchObject({ keyframesSubmitted: 0 });
+    read.mockRestore();
   } finally { await h.close(); }
 });
