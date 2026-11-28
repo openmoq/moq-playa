@@ -1715,7 +1715,7 @@ export class MoqtPlayer {
   /** Only playback-admitted Objects advance the handover watermark. */
   private readonly deliveredLocations = new WeakMap<object, { group: bigint; object: bigint }>();
   private readonly deliverySubscriptions = new Map<bigint, object>();
-  private readonly videoPipelineSubscriptions = new WeakMap<PlaybackPipeline, object>();
+  private readonly pipelineSubscriptions = new WeakMap<PlaybackPipeline, object>();
 
   /** One initial retrieval and its completed/abandoned fence per issued owner. */
   private readonly warmMediaOwners = new Map<object, WarmMediaOwner>();
@@ -1724,7 +1724,7 @@ export class MoqtPlayer {
     if (obj.kind !== 'data') return;
     const sub = this.deliverySubscriptions.get(BigInt(obj.trackAlias));
     if (!sub) return;
-    if (pipeline && pipeline === this.videoPipeline) this.videoPipelineSubscriptions.set(pipeline, sub);
+    if (pipeline) this.pipelineSubscriptions.set(pipeline, sub);
     const previous = this.deliveredLocations.get(sub);
     const location = { group: BigInt(obj.groupId), object: BigInt(obj.objectId) };
     if (!previous || location.group > previous.group || location.group === previous.group && location.object > previous.object) {
@@ -4801,10 +4801,21 @@ export class MoqtPlayer {
         + (this.locDiagnosticBindings?.pipelines.reduce((sum, pipeline) => sum + pipeline.inputEvidenceLossCount, 0) ?? 0),
     }; }
     catch { /* A faulty custom diagnostics getter cannot break a player snapshot. */ }
-    const groupId = this.videoPipeline?.currentGroupId, selected = this.mseSelection('video');
-    const consumer = !this.activeLocSeek && subscriptions.find(sub => sub.mediaType === 'video' && sub.trackAlias !== null
-      && sub.connection === this.connection && identityKey(sub.namespace, sub.name) === selected?.key
-      && this.activeSubscriptions.get(sub.requestId) === (this.videoPipeline && this.videoPipelineSubscriptions.get(this.videoPipeline)));
+    const pipelineOwner = (pipeline: PlaybackPipeline | null, mediaType: 'video' | 'audio') => {
+      const selected = this.mseSelection(mediaType);
+      return !this.activeLocSeek && subscriptions.find(sub => sub.trackAlias !== null
+        && sub.connection === this.connection && identityKey(sub.namespace, sub.name) === selected?.key
+        && this.activeSubscriptions.get(sub.requestId) === (pipeline && this.pipelineSubscriptions.get(pipeline)));
+    };
+    const pipelineJitter: NonNullable<PlayerDiagnosticSnapshot['pipelineJitter']>[number][] = [];
+    for (const [mediaType, pipeline] of [['video', this.videoPipeline], ['audio', this.audioPipeline]] as const) {
+      const jitterEmaMs = pipeline?.jitterEmaMs, jitterVarMs = pipeline?.jitterVarMs;
+      const owner = pipelineOwner(pipeline, mediaType);
+      if (owner && jitterEmaMs !== undefined && jitterVarMs !== undefined) pipelineJitter.push({
+        connection: owner.connection, requestId: owner.requestId, jitterEmaMs, jitterVarMs,
+      });
+    }
+    const groupId = this.videoPipeline?.currentGroupId, consumer = pipelineOwner(this.videoPipeline, 'video');
     return { ...(groupId !== undefined && groupId >= 0n && consumer
       ? { currentVideoGroup: { connection: consumer.connection, requestId: consumer.requestId, groupId } } : {}),
       playbackPaths: { video: this.usedVideoFramePlayback || (!this.config.disableVideo && this.mseSelection('video') !== null),
@@ -4813,6 +4824,7 @@ export class MoqtPlayer {
             && !this.config.disableVideo && this.mseSelection('video') !== null,
         frame: this.usedFramePlayback, videoFrame: this.usedVideoFramePlayback,
         mediaElement: this.usedMediaElementPlayback, videoDrops: this.usedVideoFramePlayback || this.hasMeasuredNativeVideoDrops },
+      ...(pipelineJitter.length ? { pipelineJitter } : {}),
       destroyed: this._destroyed, state: this.state, connections, tracks, subscriptions, ...(mediaStages ? { mediaStages } : {}) };
   }
 

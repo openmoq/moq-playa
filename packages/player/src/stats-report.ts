@@ -53,6 +53,15 @@ export interface MoqSubscriptionStats extends PlayerStatsBase, Partial<Omit<Subs
   /** Largest Object Group minus consumed Group, not publisher live edge or network lag.
    * A gauge on the video frame path only that can restart on seek; absent without both positions or when negative. */
   readonly groupsBehind?: bigint;
+  /** Current jitter in milliseconds, measured per frame from capture timestamps, not per-packet RTP jitter.
+   * Restarts whenever the player resets the frame pipeline (seek, resume after pause, stall recovery,
+   * decode-error recovery, track restart) and when a timing source is installed.
+   * Continues across quality switches and session handovers, so a new feeding subscription can carry earlier samples.
+   * Absent before measurement and on the media-source path. */
+  readonly jitterEmaMs?: number;
+  /** Faster-gain average of absolute transit differences, not statistical variance.
+   * Same measurement, milliseconds, availability and restart lifetime as jitterEmaMs. */
+  readonly jitterVarMs?: number;
 }
 /** @experimental Catalog metadata for a subscribed track. */
 export interface MoqCodecStats extends PlayerStatsBase {
@@ -191,7 +200,9 @@ export function createStatsSource(player: PlayerDiagnosticSource): PlayerStatsSo
           ...present({ mediaType: meta?.mediaType, packaging: track?.packaging }) });
         const sub = (connection.session.getSubscription(requestId) ?? connection.session.getIncomingSubscription(requestId)), largestLocation = sub?.largestLocation;
         const group = snapshot.currentVideoGroup;
+        const jitter = snapshot.pipelineJitter?.find(value => value.connection === connection && value.requestId === requestId);
         put({ id: `${prefix}-subscription-${requestId}`, type: 'moq-subscription', timestamp, sessionId, requestId,
+          ...present({ jitterEmaMs: jitter?.jitterEmaMs, jitterVarMs: jitter?.jitterVarMs }),
           ...receive(received), ...present({ trackAlias: received?.trackAlias, endedBy: received?.endedBy,
             errorCode: received?.errorCode, terminationCode: received?.terminationCode, errorReason: received?.errorReason }), ...present({ codecId, state: sub?.state, largestLocation }),
           ...(meta ? { namespace: meta.namespace, name: meta.name, mediaType: meta.mediaType } : {}),

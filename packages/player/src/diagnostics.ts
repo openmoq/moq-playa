@@ -40,6 +40,13 @@ export interface PlayerDiagnosticSnapshot {
     readonly mediaElement: boolean;
     readonly videoDrops: boolean;
   };
+  /** Jitter in milliseconds, measured per frame, keyed by feeding subscription independently of consumed Group.
+   * Restarts whenever the player resets the frame pipeline (seek, resume after pause, stall recovery,
+   * decode-error recovery, track restart) and when a timing source is installed.
+   * Continues across quality switches and session handovers, so a new feeding subscription can carry earlier samples.
+   * Absent without a measured live owner; includes audio when it has a frame pipeline. */
+  readonly pipelineJitter?: readonly (Pick<PlayerDiagnosticSubscription, 'connection' | 'requestId'>
+    & { readonly jitterEmaMs: number; readonly jitterVarMs: number })[];
   /** Consuming live frame subscription and Group; absent without a known position and owner. */
   readonly currentVideoGroup?: { readonly connection: MoqtConnection; readonly requestId: bigint; readonly groupId: bigint };
   readonly mediaStages?: { readonly evidenceLossCount: number; readonly unobservableAppendCount: number; readonly unattributedInputCount: number;
