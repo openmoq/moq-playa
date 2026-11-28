@@ -479,6 +479,11 @@ export class PlaybackPipeline {
         return this.adaptiveTolerance?.hasMeasuredJitter ? this.adaptiveTolerance.jitterVarMs : undefined;
     }
 
+    private _keyframesSubmitted = 0;
+    /** Instance lifetime video keyframes submitted to the decoder, not decoded; submission can still fail.
+     * Survives reset(); unavailable for audio pipelines. */
+    get keyframesSubmitted(): number | undefined { return this.mediaType === 'video' ? this._keyframesSubmitted : undefined; }
+
     private _gapCount = 0;
     /** Instance lifetime missing-group skip decisions, including decisions interrupted by callbacks; survives reset. */
     get gapCount(): number { return this._gapCount; }
@@ -1676,6 +1681,7 @@ export class PlaybackPipeline {
                         : {}),
                 };
                 if (batch) batch.submitted++;
+                if (decision.chunk.type === 'key') this._keyframesSubmitted++;
                 this.onCommand(renderTiming ? { ...command, renderTiming } : command);
             } else if (decision.action === 'skip') {
                 this.reportSample(inputs, input, batch, decision.reason === 'waiting for keyframe' ? 'awaiting keyframe' : 'decoder policy');

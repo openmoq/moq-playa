@@ -124,6 +124,31 @@ function createPipeline(opts: {
 // ─── Tests ────────────────────────────────────────────────────────────
 
 describe('PlaybackPipeline', () => {
+    it('counts only submitted video keyframes across reset', () => {
+        const { pipeline, commands } = createPipeline({ mediaType: 'video', clock: new MockClock() });
+        pipeline.pushObject(makeData(0, 0), videoHeaders(0n, true));
+        pipeline.tick(); // The unconfigured decoder skips this keyframe.
+        expect(commands.filter(c => c.type === 'decode_video')).toHaveLength(0);
+        expect(pipeline.keyframesSubmitted).toBe(0);
+        pipeline.configure(new Uint8Array([1, 100]));
+        pipeline.pushObject(makeData(0, 1), videoHeaders(33_333n, true));
+        pipeline.pushObject(makeData(0, 2), videoHeaders(66_666n, false));
+        pipeline.tick();
+        expect(commands.filter(c => c.type === 'decode_video').map(c => c.chunk.type)).toEqual(['key', 'delta']);
+        expect(pipeline.keyframesSubmitted).toBe(1);
+        pipeline.reset();
+        expect(pipeline.keyframesSubmitted).toBe(1);
+        pipeline.pushObject(makeData(1, 0), videoHeaders(100_000n, true));
+        pipeline.tick();
+        expect(commands.filter(c => c.type === 'decode_video')).toHaveLength(3);
+        expect(pipeline.keyframesSubmitted).toBe(2);
+        const audio = createPipeline({ mediaType: 'audio', clock: new MockClock() });
+        audio.pipeline.configure(new Uint8Array([1]));
+        audio.pipeline.pushObject(makeData(0, 0), audioHeaders(0n)); audio.pipeline.tick();
+        expect(audio.commands.filter(c => c.type === 'decode_audio')).toHaveLength(1);
+        expect(audio.pipeline.keyframesSubmitted).toBeUndefined();
+    });
+
     it.each(['video', 'audio'] as const)('preserves exact %s source time on the emitted decode command', (mediaType) => {
         const clock = new MockClock();
         const { pipeline, commands } = createPipeline({ mediaType, clock });
