@@ -17271,6 +17271,7 @@ export class MoqtPlayer {
     if (this.activeLocSeek === attempt) this.activeLocSeek = null;
     if (attempt.output && this.commandDispatcher === attempt.output.pipelines.commandDispatcher) {
       this.commandDispatcher = null; this.statsRenderer = null; this.videoPipeline = null; this.audioPipeline = null;
+      this.audioOutput = null;
       this.frameOutputResources = [];
     }
     const failures: unknown[] = [];
