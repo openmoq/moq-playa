@@ -84,7 +84,7 @@ Header. The adapter converts a CML `RangeError` into the
 LOCMAF error of the right section (6, or 13 for the protection boxes) at the
 box offset.
 
-**Lines.** mp4-box.ts 1423 → 1359 lines against upstream main; track-context.ts 196 → 230.
+**Lines.** mp4-box.ts 1423 → 1258 lines against upstream main; track-context.ts 196 → 230.
 
 **Per-fragment cost.** Four functions run on every fragment:
 `readSegmentTimeRanges`, `peekSegmentMetadata`, `readBaseMediaDecodeTime` and
@@ -102,8 +102,9 @@ grow with the number of samples. It is the cost of `iterateChildBoxes`, which
 creates one cursor per box.
 
 **Bundle size.** Against upstream main, `dist/browser/index.js` of
-`@openmoq/browser` grows from 365.4 kB to 370.5 kB (87.8 kB to 89.8 kB
-gzipped). `@openmoq/locmaf` grows from 97.9 kB to 103.7 kB (23.5 kB to
+`@openmoq/browser` grows from 365.4 kB to 372.0 kB (87.8 kB to 90.3 kB
+gzipped). The CML writers are 1.5 kB of that growth.
+`@openmoq/locmaf` grows from 97.9 kB to 103.7 kB (23.5 kB to
 25.1 kB gzipped).
 
 **Stayed local, and why.**
@@ -130,10 +131,11 @@ gzipped). `@openmoq/locmaf` grows from 97.9 kB to 103.7 kB (23.5 kB to
   or trun leave it 0), so such a trun is unscored. An unresolved field is 0.
   `first_sample_flags` wins for sample 0 even next to per-sample flags, a
   combination the spec forbids. Each sample also carries its mdat offset.
-- *The in-place tfdt patch* and the *sample-dropping rewriter's* byte surgery
-  (`rewriteFragmentDropSamples`, `rewriteTrun`): CML writers produce new boxes
-  and have no splice or in-place operation; the rewriter must preserve
-  unknown trailing boxes verbatim and rebase `data_offset`.
+- *The in-place tfdt patch*: one `DataView` write at the position the read
+  cursor gives. CML has no in-place operation, and this write needs none.
+- *The policy of the sample-dropping rewriter* (`rewriteFragmentDropSamples`):
+  which samples to drop, the extension of the last kept duration, and the
+  `data_offset` rebase. The boxes themselves are written by CML (see below).
 - *HEVC NAL helpers*: codec layer, not ISO BMFF.
 - *LOCMAF's box walker* (`iso-box.ts`) and its section-numbered error
   reporting (`cmaf-chunk.ts`, `chunk-samples.ts`, `emsg.ts`): the unit tests
@@ -141,6 +143,20 @@ gzipped). `@openmoq/locmaf` grows from 97.9 kB to 103.7 kB (23.5 kB to
   before a truncated or undersized box with no error, and the position it
   leaves does not tell the two cases apart. Its `readEmsg` returns an empty
   box for an unknown version where LOCMAF reports an error.
+- *LOCMAF's canonical chunk writer* (`buildCanonicalChunk` in
+  `reconstruct.ts`): it writes the moof, the CENC boxes and the mdat with
+  `ByteWriter` and box sizes computed up front. A trial wrote the same bytes
+  with CML's write cursor and field functions (`beginIsoFullBox`,
+  `writeUint32`, `endIsoBox`), so that CML computes the sizes. The trial has
+  28 fewer lines of code. It adds 1950 bytes to the minified LOCMAF bundle
+  (677 after gzip), because `ByteWriter` stays for the LOCMAF wire format. It
+  is 5 to 25 percent slower for an object of one sample and within 10 percent
+  for a chunk of 30 samples. It returns a view of a larger buffer unless the
+  sizes are computed anyway. A second trial with box objects and CML's box
+  writers was larger and slower, and CML has no writer for saiz, saio or senc.
+  The function also charges the read budget with the exact output size before
+  it allocates, so it needs the computed sizes in any case. The trials ran on
+  the function before the read budget was added.
 - *tkhd track_ID* in `track-context.ts`: CML's `readTkhd` needs the whole
   80/92-byte box; LOCMAF needs one leading field, and two synthetic fixtures
   in the repo (and plausibly minimal real headers) stop 4 bytes short.
@@ -164,6 +180,23 @@ schm too short for CML's reader is now a section 13 error. Before, a frma
 under 4 content bytes or a schm under 8 was ignored, and a schm of 8 to 11
 content bytes (no `scheme_version`) was accepted. `@openmoq/locmaf` now has a
 runtime dependency (its index.ts note was updated).
+
+**Rebuilds go through CML's writers.** `filterInitSegment` and
+`rewriteFragmentDropSamples` do not splice bytes by hand. Each builds a
+container object whose edited child is a box object (the trun, through
+`writeTrun`) and whose other children are raw boxes (`{ type, bytes }`), which
+`writeChildBoxes` copies unchanged. CML computes every box size. The rewriter
+writes into one cursor of the exact output size (`createIsoBoxWriteCursor`
+with `capacity`) and returns the cursor's buffer. `writeIsoBoxes` grows its
+buffer from 1024 bytes and returns a copy, and with both the rewrite of a
+523 KB fragment took 3.4 times as long. The final copy is most of that cost.
+The output is identical to a hand-written splice for well-formed input, and
+the rewrite of a 55 KB fragment takes 17.5 µs where the splice took 26 µs.
+Four differences from upstream on unusual input: a box between the moof and
+the mdat is kept (it was dropped), mdat bytes after the last declared sample
+are kept (they were zeroed), a moof or traf with bytes that are not complete
+boxes returns null (they were copied), and a duration above 2^32 - 1 returns
+null (it was written modulo 2^32).
 
 **What version 2 resolved.** Version 1 lacked these, and each was a reason to
 keep code local: a `bigint` option for 64-bit fields (`int64:

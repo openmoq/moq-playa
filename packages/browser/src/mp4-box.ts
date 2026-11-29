@@ -27,8 +27,10 @@
  *     on top: a trex default of 0 is not a duration source for the overlap
  *     check, and an unresolved field is 0.
  *   - The sample-dropping rewriter (`rewriteFragmentDropSamples`) and the
- *     in-place tfdt patch are byte surgery on the original buffer; CML's
- *     writers produce new boxes and have no in-place or splice operations.
+ *     init segment filter rebuild boxes with CML's writers: an edited box is
+ *     written from a box object and every other box is copied as a raw box,
+ *     so CML computes each box size.
+ *   - The tfdt patch writes one field in place through the cursor's `view`.
  *   - The HEVC NAL helpers are codec-layer, not ISO BMFF.
  *
  * Every function is TOTAL: malformed input yields null/empty, never a throw.
@@ -40,7 +42,10 @@
  */
 
 import {
+  beginIsoBox,
   createIsoBoxReadCursor,
+  createIsoBoxWriteCursor,
+  endIsoBox,
   iterateChildBoxes,
   readHdlr,
   readInt64AsBigInt,
@@ -57,7 +62,14 @@ import {
   resolveTrunSamples as resolveCmlTrunSamples,
   seekIsoBox,
   seekIsoBoxes,
+  writeBytes,
+  writeChildBoxes,
+  writeIsoBox,
+  writeIsoBoxes,
+  writeTrun,
   type IsoBoxReadCursor,
+  type IsoBoxType,
+  type ParsedIsoBox,
   type TrackFragmentBaseMediaDecodeTimeBox,
   type TrackFragmentHeaderBox,
   type TrackRunBox,
@@ -115,6 +127,24 @@ function cursorOver(data: Uint8Array): BoxCursor {
 /** The bytes of a box (header included) as a view into the cursor's buffer. */
 function boxBytes(box: BoxCursor): Uint8Array {
   return new Uint8Array(box.view.buffer, box.view.byteOffset + box.start, box.end - box.start);
+}
+
+/**
+ * The child boxes of `parent` for a CML writer. `edit` returns the box object
+ * that replaces a child, `null` to drop the child, or `undefined` to copy the
+ * child unchanged as a raw box. Children are read from `parent.pos`, and the
+ * list ends before a child that overruns `parent`.
+ */
+function editChildBoxes(
+  parent: BoxCursor,
+  edit: (type: IsoBoxType, child: BoxCursor) => ParsedIsoBox | null | undefined,
+): ParsedIsoBox[] {
+  const boxes: ParsedIsoBox[] = [];
+  for (const [type, child] of iterateChildBoxes(parent)) {
+    const edited = edit(type, child);
+    if (edited !== null) boxes.push(edited ?? { type, bytes: boxBytes(child) });
+  }
+  return boxes;
 }
 
 /** The fields of a box read by a CML reader, with the box's byte range. */
@@ -244,36 +274,22 @@ function trakTrackId(trak: BoxCursor): number | null {
   return tkhd ? readTkhd(tkhd).trackId : null;
 }
 
-/** Build a container box from a type string and children. */
+/** Build a box from a type string and the parts of its body. Only tests call it. */
 export function buildBox(type: string, children: Uint8Array[]): Uint8Array {
-  const contentSize = children.reduce((sum, c) => sum + c.byteLength, 0);
-  const box = new Uint8Array(8 + contentSize);
-  writeU32(box, 0, 8 + contentSize);
-  box[4] = type.charCodeAt(0);
-  box[5] = type.charCodeAt(1);
-  box[6] = type.charCodeAt(2);
-  box[7] = type.charCodeAt(3);
-  let offset = 8;
-  for (const child of children) {
-    box.set(child, offset);
-    offset += child.byteLength;
-  }
-  return box;
-}
-
-/** Filter mvex to keep only trex entries matching keepTrackId. */
-function filterMvex(mvex: BoxCursor, keepTrackId: number): Uint8Array {
-  const children: Uint8Array[] = [];
-  for (const [type, child] of iterateChildBoxes(mvex)) {
-    if (type === 'trex' && readTrex(child).trackId !== keepTrackId) continue;
-    children.push(boxBytes(child));
-  }
-  return buildBox('mvex', children);
+  const size = children.reduce((sum, child) => sum + child.byteLength, 8);
+  const cursor = createIsoBoxWriteCursor({ capacity: size });
+  const start = beginIsoBox(cursor, type);
+  for (const child of children) writeBytes(cursor, child);
+  endIsoBox(cursor, start);
+  return cursor.bytes;
 }
 
 /**
  * Filter a multiplexed init segment to keep only the trak matching
  * the given handler type. MSE rejects moovs with non-matching traks.
+ *
+ * The moov and its mvex are rebuilt with CML's writer: the other traks and
+ * their trex boxes are dropped and every other child is copied unchanged.
  *
  * Returns the input unchanged when it has no moov, a single trak, no trak of
  * the handler, or an hdlr, tkhd or trex too short for its fields.
@@ -283,33 +299,28 @@ export function filterInitSegment(initData: Uint8Array, keepHandler: 'vide' | 's
     const moov = seekIsoBox(cursorOver(initData), ['moov']);
     if (!moov) return initData;
 
-    const children = [...iterateChildBoxes(moov)];
-    const traks = children.filter(([type]) => type === 'trak').map(([, trak]) => trak);
-    const kept = new Set(traks.filter((trak) => trakHandlerType(trak) === keepHandler));
+    const traks = seekIsoBoxes(moov, ['trak']);
+    const kept = traks.filter((trak) => trakHandlerType(trak) === keepHandler);
     let keepTrackId: number | null = null;
     for (const trak of kept) keepTrackId = trakTrackId(trak);
     if (traks.length <= 1 || keepTrackId === null) return initData;
 
-    const moovChildren: Uint8Array[] = [];
-    for (const [type, child] of children) {
-      if (type === 'trak') {
-        if (kept.has(child)) moovChildren.push(boxBytes(child));
-      } else if (type === 'mvex') {
-        moovChildren.push(filterMvex(child, keepTrackId));
-      } else {
-        moovChildren.push(boxBytes(child));
-      }
-    }
+    const keptStarts = new Set(kept.map((trak) => trak.start));
+    const boxes = editChildBoxes(moov, (type, child) => {
+      if (type === 'trak') return keptStarts.has(child.start) ? undefined : null;
+      if (type !== 'mvex') return undefined;
+      return {
+        type,
+        boxes: editChildBoxes(child, (childType, trex) =>
+          childType === 'trex' && readTrex(trex).trackId !== keepTrackId ? null : undefined),
+      };
+    });
 
-    const before = initData.subarray(0, moov.start);
-    const after = initData.subarray(moov.end);
-    const newMoov = buildBox('moov', moovChildren);
-    const result = new Uint8Array(before.byteLength + newMoov.byteLength + after.byteLength);
-    let offset = 0;
-    result.set(before, offset); offset += before.byteLength;
-    result.set(newMoov, offset); offset += newMoov.byteLength;
-    result.set(after, offset);
-    return result;
+    return writeIsoBoxes([
+      initData.subarray(0, moov.start),
+      { type: 'moov', boxes },
+      initData.subarray(moov.end),
+    ]);
   } catch {
     return initData;
   }
@@ -1113,110 +1124,8 @@ function locateTrafBoxes(moof: Uint8Array): {
   };
 }
 
-/**
- * Build a new trun box that keeps only the samples for which
- * `keepMask[i] === true`. Preserves the original version, the
- * `data_offset` and `first_sample_flags` prelude flags, and the
- * `sample_size` / `sample_flags` / `sample_cto` per-sample fields.
- *
- * The output **always** has `TRUN_FLAG_SAMPLE_DURATION` set with
- * explicit per-sample durations, even when the input relied on
- * `default_sample_duration` from tfhd/trex. Resolved per-sample
- * durations come from `samples[i].duration` (which `iterateTrunSamples`
- * already factored in defaults for). This lets the rewriter extend the
- * last kept sample's duration to absorb dropped samples' decode time —
- * otherwise the fragment ends short and the next fragment's bmd leaves
- * a presentation-time gap that stalls MSE-style demuxers.
- *
- * `data_offset` (when its flag is set) is signed and, in CMAF profiles
- * that use `default_base_is_moof` (the norm), measured from moof start.
- * Since rewriting the trun is the only thing that changes the moof
- * size, the mdat that follows shifts earlier (or later) by exactly the
- * trun's size delta — so `data_offset` is rebased by the same delta to
- * keep pointing at the same mdat byte.
- *
- * Caller is responsible for validating that `keepMask.length` matches
- * the original sample_count and that `samples.length` matches too.
- */
-function rewriteTrun(
-  trun: Uint8Array,
-  keepMask: readonly boolean[],
-  samples: readonly TrunSample[],
-  bumpLastDurationBy: number,
-): Uint8Array {
-  const view = new DataView(trun.buffer, trun.byteOffset, trun.byteLength);
-  const inFlags = (view.getUint8(9) << 16) | (view.getUint8(10) << 8) | view.getUint8(11);
-
-  // Input layout: size(4) + 'trun'(4) + version+flags(4) + sample_count(4)
-  // = 16 bytes; followed by optional data_offset(4), first_sample_flags(4),
-  // then per-sample records in field order [duration?, size?, flags?, cto?].
-  const hasDataOffset = (inFlags & TRUN_FLAG_DATA_OFFSET) !== 0;
-  const hasFirstSampleFlags = (inFlags & TRUN_FLAG_FIRST_SAMPLE_FLAGS) !== 0;
-  const inHasPerDuration = (inFlags & TRUN_FLAG_SAMPLE_DURATION) !== 0;
-  const hasPerSize = (inFlags & TRUN_FLAG_SAMPLE_SIZE) !== 0;
-  const hasPerFlags = (inFlags & TRUN_FLAG_SAMPLE_FLAGS) !== 0;
-  const hasPerCto = (inFlags & TRUN_FLAG_SAMPLE_CTO) !== 0;
-  const prelude = 16 + (hasDataOffset ? 4 : 0) + (hasFirstSampleFlags ? 4 : 0);
-  const inRecordSize = (inHasPerDuration ? 4 : 0) + (hasPerSize ? 4 : 0)
-    + (hasPerFlags ? 4 : 0) + (hasPerCto ? 4 : 0);
-
-  // Output layout always carries per-sample durations. Other field flags
-  // are preserved from the input.
-  const outFlags = inFlags | TRUN_FLAG_SAMPLE_DURATION;
-  const outRecordSize = 4 /* sample_duration */
-    + (hasPerSize ? 4 : 0) + (hasPerFlags ? 4 : 0) + (hasPerCto ? 4 : 0);
-
-  let keptCount = 0;
-  let lastKeptIndex = -1;
-  for (let i = 0; i < keepMask.length; i++) {
-    if (keepMask[i]) { keptCount++; lastKeptIndex = i; }
-  }
-
-  const newSize = prelude + keptCount * outRecordSize;
-  const trunDelta = newSize - trun.byteLength; // negative when shrinking, 0 if no-op
-  const out = new Uint8Array(newSize);
-  const outView = new DataView(out.buffer, out.byteOffset, out.byteLength);
-  // Copy prelude (box size, type, version+flags, sample_count, optional
-  // data_offset + first_sample_flags). We patch fields below.
-  out.set(trun.subarray(0, prelude), 0);
-  writeU32(out, 0, newSize);
-  // Patch flags to include TRUN_FLAG_SAMPLE_DURATION if input lacked it.
-  out[9] = (outFlags >> 16) & 0xff;
-  out[10] = (outFlags >> 8) & 0xff;
-  out[11] = outFlags & 0xff;
-  // Patch sample_count
-  writeU32(out, 12, keptCount);
-  // Re-anchor data_offset by the trun's overall size change. The
-  // surrounding moof shrinks/grows by `trunDelta`, mdat shifts by the
-  // same amount, so the offset (relative to moof start under
-  // default_base_is_moof) must shift by `trunDelta`.
-  if (hasDataOffset && trunDelta !== 0) {
-    const oldOffset = view.getInt32(16);
-    outView.setInt32(16, oldOffset + trunDelta);
-  }
-
-  // Write per-sample records. Duration is always written first
-  // (sourced from samples[i].duration so defaults are honored).
-  // Subsequent fields are byte-copied from the input record.
-  let writePos = prelude;
-  for (let i = 0; i < keepMask.length; i++) {
-    if (!keepMask[i]) continue;
-    const baseDuration = samples[i]!.duration;
-    const duration = (i === lastKeptIndex)
-      ? baseDuration + bumpLastDurationBy
-      : baseDuration;
-    writeU32(out, writePos, duration);
-    writePos += 4;
-
-    // Copy size / flags / cto verbatim from input record (skip its
-    // duration field if it had one).
-    let srcOffset = prelude + i * inRecordSize + (inHasPerDuration ? 4 : 0);
-    const tailLen = (hasPerSize ? 4 : 0) + (hasPerFlags ? 4 : 0) + (hasPerCto ? 4 : 0);
-    out.set(trun.subarray(srcOffset, srcOffset + tailLen), writePos);
-    writePos += tailLen;
-  }
-  return out;
-}
+/** The CML writers that `rewriteFragmentDropSamples` needs beyond raw boxes and containers. */
+const REWRITE_CONFIG = { writers: { trun: writeTrun } };
 
 /**
  * Rewrite a CMAF fragment to drop a subset of samples chosen by
@@ -1226,23 +1135,34 @@ function rewriteTrun(
  *   - the segment has no moof/mdat,
  *   - the moof has multi-traf or multi-trun,
  *   - the trun is malformed,
+ *   - the moof or its traf has bytes that are not complete boxes,
  *   - mdat is too small to contain the declared samples,
+ *   - a value of the new trun does not fit its field,
  *   - no samples would be dropped (caller can short-circuit on null).
  *
  * Pure: does not mutate the input.
  *
- * Sample-table surgery includes:
- *   - rewriting `trun.sample_count` and per-sample arrays
- *   - shrinking the mdat by the dropped samples' bytes
- *   - patching mdat box size, traf box size, and moof box size in turn
+ * The moof is rebuilt with CML's writers. The trun is written from a box
+ * object with the kept samples, and every other box of the moof and the traf
+ * is copied unchanged, so CML computes the trun, traf and moof sizes. The
+ * mdat is written with the bytes of the kept samples, in order.
+ *
+ * The new trun **always** has `TRUN_FLAG_SAMPLE_DURATION` set with explicit
+ * per-sample durations, even when the input relied on
+ * `default_sample_duration` from tfhd/trex. The last kept sample's duration
+ * is extended by the dropped samples' decode time. Otherwise the fragment
+ * ends short and the next fragment's bmd leaves a presentation-time gap that
+ * stalls MSE-style demuxers.
  *
  * Note on `tfhd.base_data_offset` / `trun.data_offset`: when the moof
  * shrinks, any absolute `base_data_offset` would need re-anchoring.
  * We do NOT support fragments that set tfhd flag 0x000001
  * (BASE_DATA_OFFSET) — return `null` in that case so the caller falls
  * back to the original. CMAF segments routinely use the
- * `default_base_is_moof` flag (0x020000) instead, where mdat data is
- * implicitly relative to moof; our rewrite preserves that.
+ * `default_base_is_moof` flag (0x020000) instead, where `data_offset` is
+ * measured from the moof start. The trun is the only box of the moof that
+ * changes size, so the mdat moves by the trun's size change and
+ * `data_offset` is rebased by the same amount.
  */
 export function rewriteFragmentDropSamples(
   segment: Uint8Array,
@@ -1252,11 +1172,10 @@ export function rewriteFragmentDropSamples(
   const loc = locateMoofMdat(segment);
   if (!loc) return null;
 
-  const moof = segment.subarray(loc.moofOffset, loc.moofOffset + loc.moofSize);
-  const mdatPayload = segment.subarray(
-    loc.mdatOffset + 8,
-    loc.mdatOffset + loc.mdatSize,
-  );
+  const moofEnd = loc.moofOffset + loc.moofSize;
+  const mdatEnd = loc.mdatOffset + loc.mdatSize;
+  const moof = segment.subarray(loc.moofOffset, moofEnd);
+  const mdatPayload = segment.subarray(loc.mdatOffset + 8, mdatEnd);
 
   const traf = locateTrafBoxes(moof);
   if (!traf) return null;
@@ -1265,7 +1184,6 @@ export function rewriteFragmentDropSamples(
   // out of scope for this rewriter.
   if ((traf.tfhd.flags & TFHD_FLAG_BASE_DATA_OFFSET) !== 0) return null;
 
-  const trunBox = moof.subarray(traf.trunOffset, traf.trunOffset + traf.trunSize);
   const samples = resolveTrunSamples(traf.trun, tfhdDefaults(traf.tfhd), trex);
 
   // Validate mdat is large enough for the declared samples
@@ -1273,87 +1191,68 @@ export function rewriteFragmentDropSamples(
   for (const s of samples) totalSampleBytes += s.size;
   if (totalSampleBytes > mdatPayload.byteLength) return null;
 
-  // Build keep-mask. Track dropped sample bytes (for mdat resize) and
-  // dropped sample durations (so we can extend the last kept sample to
-  // absorb the time hole — otherwise the next fragment's bmd leaves a
-  // presentation-time gap that stalls MSE-style demuxers).
-  const keepMask: boolean[] = new Array(samples.length);
-  let droppedCount = 0;
+  // Split the samples. Track dropped sample bytes (for the mdat size) and
+  // dropped sample durations (so the last kept sample can absorb the time
+  // hole). A kept record keeps the size / flags / cto fields of its input
+  // record and takes its duration from the resolved sample, so defaults are
+  // honored.
+  const keptRecords: TrackRunSample[] = [];
+  const keptBytes: Uint8Array[] = [];
   let droppedBytes = 0;
   let droppedDuration = 0;
   for (let i = 0; i < samples.length; i++) {
     const s = samples[i]!;
     const bytes = mdatPayload.subarray(s.mdatOffset, s.mdatOffset + s.size);
-    const drop = shouldDrop(s, bytes);
-    keepMask[i] = !drop;
-    if (drop) {
-      droppedCount++;
+    if (shouldDrop(s, bytes)) {
       droppedBytes += s.size;
       droppedDuration += s.duration;
+    } else {
+      keptRecords.push({ ...traf.trun.samples[i], sampleDuration: s.duration });
+      keptBytes.push(bytes);
     }
   }
-  if (droppedCount === 0) return null;
+  if (keptRecords.length === samples.length) return null;
+  const lastKept = keptRecords[keptRecords.length - 1];
+  if (lastKept) lastKept.sampleDuration = (lastKept.sampleDuration ?? 0) + droppedDuration;
 
-  // Rewrite trun with kept samples only. Bumps the last kept sample's
-  // duration so the fragment ends where the publisher said it would.
-  // Output trun always includes per-sample durations (added if absent
-  // in the input), sourced from the resolved `samples[i].duration`.
-  const newTrun = rewriteTrun(trunBox, keepMask, samples, droppedDuration);
-  const trunDelta = newTrun.byteLength - trunBox.byteLength; // can be + or -
+  try {
+    const trun: TrunBox = {
+      ...traf.trun,
+      flags: traf.trun.flags | TRUN_FLAG_SAMPLE_DURATION,
+      samples: keptRecords,
+    };
+    // Write the trun once on its own to learn its size change.
+    const trunDelta = writeIsoBox(trun, REWRITE_CONFIG).byteLength - traf.trunSize;
+    if (trun.dataOffset !== undefined) trun.dataOffset += trunDelta;
 
-  // Rewrite traf: copy through, splicing newTrun in place of old trun
-  const newTrafSize = traf.trafSize + trunDelta;
-  const newTraf = new Uint8Array(newTrafSize);
-  // Copy traf header + everything before trun
-  const trunRelInTraf = traf.trunOffset - traf.trafOffset;
-  newTraf.set(moof.subarray(traf.trafOffset, traf.trafOffset + trunRelInTraf), 0);
-  // Copy newTrun
-  newTraf.set(newTrun, trunRelInTraf);
-  // Copy everything after old trun (trailing boxes, e.g., sbgp, subs)
-  const oldTrunEnd = traf.trunOffset + traf.trunSize;
-  const trafEnd = traf.trafOffset + traf.trafSize;
-  newTraf.set(
-    moof.subarray(oldTrunEnd, trafEnd),
-    trunRelInTraf + newTrun.byteLength,
-  );
-  // Patch traf size
-  writeU32(newTraf, 0, newTrafSize);
+    const moofBody = cursorOver(moof);
+    moofBody.pos = 8;
+    const boxes = editChildBoxes(moofBody, (_type, child) => child.start !== traf.trafOffset ? undefined : {
+      type: 'traf',
+      boxes: editChildBoxes(child, (_type, box) => box.start === traf.trunOffset ? trun : undefined),
+    });
 
-  // Rewrite moof: copy through, splicing newTraf in place of old traf
-  const newMoofSize = loc.moofSize + trunDelta;
-  const newMoof = new Uint8Array(newMoofSize);
-  const trafRelInMoof = traf.trafOffset; // moof is moof.subarray, traf.trafOffset is relative to moof start
-  newMoof.set(moof.subarray(0, trafRelInMoof), 0);
-  newMoof.set(newTraf, trafRelInMoof);
-  newMoof.set(
-    moof.subarray(trafRelInMoof + traf.trafSize, loc.moofSize),
-    trafRelInMoof + newTrafSize,
-  );
-  writeU32(newMoof, 0, newMoofSize);
+    // One buffer of the exact output size: prefix (styp/sidx), moof, the
+    // bytes between moof and mdat, mdat, trailing boxes.
+    const size = segment.byteLength + trunDelta - droppedBytes;
+    const cursor = createIsoBoxWriteCursor({ capacity: size, ...REWRITE_CONFIG });
+    writeChildBoxes(cursor, [
+      segment.subarray(0, loc.moofOffset),
+      { type: 'moof', boxes },
+      segment.subarray(moofEnd, loc.mdatOffset),
+    ]);
+    const mdatStart = beginIsoBox(cursor, 'mdat');
+    for (const bytes of keptBytes) writeBytes(cursor, bytes);
+    // Bytes of the mdat after the last declared sample are not sample data.
+    writeBytes(cursor, mdatPayload.subarray(totalSampleBytes));
+    endIsoBox(cursor, mdatStart);
+    writeBytes(cursor, segment.subarray(mdatEnd));
 
-  // Rewrite mdat: keep only the bytes of kept samples, in order
-  const newMdatPayloadSize = mdatPayload.byteLength - droppedBytes;
-  const newMdat = new Uint8Array(8 + newMdatPayloadSize);
-  writeU32(newMdat, 0, 8 + newMdatPayloadSize);
-  newMdat[4] = 0x6d; newMdat[5] = 0x64; newMdat[6] = 0x61; newMdat[7] = 0x74; // 'mdat'
-  let writePos = 8;
-  for (let i = 0; i < samples.length; i++) {
-    if (!keepMask[i]) continue;
-    const s = samples[i]!;
-    newMdat.set(mdatPayload.subarray(s.mdatOffset, s.mdatOffset + s.size), writePos);
-    writePos += s.size;
+    // A different size means the moof or the traf had bytes that are not
+    // complete boxes, which the rebuild does not copy.
+    return cursor.pos === size ? cursor.bytes : null;
+  } catch {
+    // A value does not fit its field, such as a duration above 2^32 - 1.
+    return null;
   }
-
-  // Stitch back: prefix (styp/sidx) + newMoof + newMdat + trailing
-  const prefix = segment.subarray(0, loc.moofOffset);
-  const trailing = segment.subarray(loc.mdatOffset + loc.mdatSize);
-  const out = new Uint8Array(
-    prefix.byteLength + newMoof.byteLength + newMdat.byteLength + trailing.byteLength,
-  );
-  let o = 0;
-  out.set(prefix, o); o += prefix.byteLength;
-  out.set(newMoof, o); o += newMoof.byteLength;
-  out.set(newMdat, o); o += newMdat.byteLength;
-  out.set(trailing, o);
-  return out;
 }

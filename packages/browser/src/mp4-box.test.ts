@@ -1193,4 +1193,50 @@ describe('rewriteFragmentDropSamples', () => {
         for (let i = 0; i < 20; i++) expect(newMdat[i]).toBe(2);
         for (let i = 20; i < 50; i++) expect(newMdat[i]).toBe(3);
     });
+
+    /** The types of the top-level boxes of a segment, in order. */
+    function topLevelTypes(segment: Uint8Array): string[] {
+        const types: string[] = [];
+        for (let pos = 0; pos + 8 <= segment.byteLength; pos += boxSize(segment, pos)) {
+            types.push(boxType(segment, pos));
+        }
+        return types;
+    }
+
+    const dropFirst = (s: TrunSample) => s.index === 0;
+
+    it('keeps a box between the moof and the mdat', () => {
+        const seg = buildFragment({ sampleSizes: [10, 20, 30] });
+        const moofSize = boxSize(seg, 0);
+        const withGap = cat(seg.subarray(0, moofSize), box('free', new Uint8Array(4)), seg.subarray(moofSize));
+        const out = rewriteFragmentDropSamples(withGap, dropFirst);
+        expect(out).not.toBeNull();
+        expect(topLevelTypes(out!)).toEqual(['moof', 'free', 'mdat']);
+        expect(totalMdatPayload(out!).byteLength).toBe(20 + 30);
+    });
+
+    it('keeps the bytes of the mdat after the last declared sample', () => {
+        const seg = buildFragment({ sampleSizes: [10, 20, 30] });
+        const moofSize = boxSize(seg, 0);
+        const longer = cat(seg, new Uint8Array([0xaa, 0xbb, 0xcc]));
+        new DataView(longer.buffer).setUint32(moofSize, boxSize(seg, moofSize) + 3);
+        const out = rewriteFragmentDropSamples(longer, dropFirst);
+        expect(out).not.toBeNull();
+        const payload = totalMdatPayload(out!);
+        expect(payload.byteLength).toBe(20 + 30 + 3);
+        expect([...payload.subarray(50)]).toEqual([0xaa, 0xbb, 0xcc]);
+    });
+
+    it('returns null when the moof has bytes that are not a complete box', () => {
+        const seg = buildFragment({ sampleSizes: [10, 20, 30] });
+        const moofSize = boxSize(seg, 0);
+        const padded = cat(seg.subarray(0, moofSize), new Uint8Array(4), seg.subarray(moofSize));
+        new DataView(padded.buffer).setUint32(0, moofSize + 4);
+        expect(rewriteFragmentDropSamples(padded, dropFirst)).toBeNull();
+    });
+
+    it('returns null when the extended duration does not fit 32 bits', () => {
+        const seg = buildFragment({ sampleSizes: [10, 20, 30], sampleDuration: 0xffffffff });
+        expect(rewriteFragmentDropSamples(seg, dropFirst)).toBeNull();
+    });
 });
