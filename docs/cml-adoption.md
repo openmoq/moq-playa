@@ -37,9 +37,11 @@ parsing go through CML's read cursor. `seekIsoBox`, `seekIsoBoxes` and
 `readHdlr` and `readTkhd` read their fields: init-segment filtering by handler
 and track_ID (`filterInitSegment`, mvex/trex filtering), trex defaults, mdhd
 timescale, tfdt lookup for read and in-place patch, segment time ranges, tfhd
-defaults, trun sample iteration, and the rewriter's traf/tfhd/trun locator.
-The hand-written `boundedBoxes` walker and the fixed-offset field reads are
-gone from these functions. A cursor bounded to one box has the box's byte range (`start`, `end`),
+defaults, trun sample iteration, the rewriter's traf/tfhd/trun locator, and
+the first-sample presentation time.
+The hand-written `boundedBoxes` walker is gone. Every nested box is found
+with CML's cursor, and only the tolerant top-level framing walk stays local
+(see below). A cursor bounded to one box has the box's byte range (`start`, `end`),
 which the filter, the tfdt patch and the rewriter need; CML's
 `iterateChildBoxes` yields one bounded cursor per child. Each function reads only
 the boxes it needs, so an unrelated malformed box cannot fail an otherwise
@@ -48,6 +50,30 @@ throw) contract holds. The cursor is created with the `readInt64AsBigInt`
 option, so `tfdt.baseMediaDecodeTime` is an exact `bigint` from CML's own
 `readTfdt` (unit test case 9 and corpus vector `bmff/frag-tfdt-v1-large`,
 9007199254740993, need the exact value).
+
+**The exact-layout validator.** `readFirstSamplePresentationTime` rejects
+more than ISO/IEC 14496-12 requires: more than one moof or traf, unknown
+versions and flags, a box whose size differs from the size its version and
+flags imply, child boxes that do not end exactly at their parent, and the
+`size == 0` and `size == 1` header forms. CML's cursor and readers check none
+of these, and CML has no strict mode. The function applies each rule as a
+check on what CML returns:
+- *Exact containment.* `iterateChildBoxes` stops before a box that overruns
+  its parent, a size below the header size, or a partial header. The last
+  child then ends before the parent does, and the function compares the two.
+- *Header form.* The first four bytes of a box equal its size only for the
+  32-bit form. They are 0 for `size == 0` and 1 for largesize.
+- *Exact box size.* `readTfhd` and `readTfdt` leave the cursor after the last
+  field they read, so `pos === end` holds only for a box of exactly the size
+  its version and flags imply.
+- *Versions and flags.* The function compares the `version` and `flags` that
+  the readers return with the values it accepts.
+
+The trun is read with CML's field functions (`readUint8`, `readUint24`,
+`readUint32`) on the bounded cursor. Only sample zero is needed, and `readTrun`
+creates one object per sample. The function still bounds the whole declared
+sample table. `mp4-source-timing.test.ts` is unchanged, and
+`mp4-source-timing-layout.test.ts` adds the header forms.
 
 **Replaced in `packages/locmaf`.** `track-context.ts` reads the mdhd, hdlr,
 trex, frma, schm and tenc fields of the CMAF Header with CML readers through a
@@ -58,7 +84,7 @@ Header. The adapter converts a CML `RangeError` into the
 LOCMAF error of the right section (6, or 13 for the protection boxes) at the
 box offset.
 
-**Lines.** mp4-box.ts 1423 → 1358 lines against upstream main; track-context.ts 196 → 230.
+**Lines.** mp4-box.ts 1423 → 1359 lines against upstream main; track-context.ts 196 → 230.
 
 **Per-fragment cost.** Four functions run on every fragment:
 `readSegmentTimeRanges`, `peekSegmentMetadata`, `readBaseMediaDecodeTime` and
@@ -69,17 +95,22 @@ durations with CML's `readTrunTotals`, which creates no object per sample. A
 micro-benchmark on Node 24 (1-sample and 30-sample fragments) puts all four
 at or below the cost of the hand-written code they replaced.
 
+`readFirstSamplePresentationTime` also runs on every fragment, and it is
+slower than upstream's hand-written function: about 0.8 µs per call against
+0.55 µs on Node 24, for fragments of 1 to 600 samples. The difference does not
+grow with the number of samples. It is the cost of `iterateChildBoxes`, which
+creates one cursor per box.
+
 **Bundle size.** Against upstream main, `dist/browser/index.js` of
-`@openmoq/browser` grows from 365.4 kB to 371.3 kB (87.8 kB to 89.9 kB
+`@openmoq/browser` grows from 365.4 kB to 370.5 kB (87.8 kB to 89.8 kB
 gzipped). `@openmoq/locmaf` grows from 97.9 kB to 103.7 kB (23.5 kB to
 25.1 kB gzipped).
 
 **Stayed local, and why.**
-- *`readFirstSamplePresentationTime`* and its bounded walker: the function is
-  an exact-layout validator. It rejects unknown flags, a box whose size
-  differs from the size its flags imply, and the `size == 0` and `size == 1`
-  header forms. CML's cursor accepts those header forms and its readers do
-  not check exact sizes, so the function keeps its fixed-offset reads.
+- *The rules of `readFirstSamplePresentationTime`*: cardinality, the known
+  flag masks, the accepted versions, a nonzero track_ID, and the layout of a
+  trun sample record. They are Playa policy on top of CML's cursor (see
+  above).
 - *Top-level segment framing* in `readSegmentTimeRanges`,
   `peekSegmentMetadata` and `locateMoofMdat`: Playa clamps an overrunning
   top-level moof to the buffer (corpus vector `bmff/box-overrun` pins it),
@@ -123,7 +154,12 @@ malformed input: CML reads a nested box with `size == 0` ("to end") or
 `size == 1` (largesize) as the spec says where Playa's walker stopped; a
 nested tfhd, tfdt or trun too short for its fields fails the enclosing moof
 (null) instead of being skipped; `readMdhdTimescale` still rejects versions
-other than 0/1 through an explicit check. In `track-context.ts`, a frma or
+other than 0/1 through an explicit check. `readFirstSamplePresentationTime`
+returns null for a fragment that has a `uuid` box below 24 bytes, because
+CML counts the 16 bytes of `usertype` as header and treats a shorter `uuid`
+box as truncated. Upstream's walker skipped such a box. A differential fuzz of
+400 000 mutated fragments against upstream's function found no other
+difference. In `track-context.ts`, a frma or
 schm too short for CML's reader is now a section 13 error. Before, a frma
 under 4 content bytes or a schm under 8 was ignored, and a schm of 8 to 11
 content bytes (no `scheme_version`) was accepted. `@openmoq/locmaf` now has a
@@ -147,8 +183,14 @@ the local reader that summed a trun's durations.
 
 **Upstream candidates.**
 - `readTfdt` reads an unknown version as version 0, and `readEmsg` returns an
-  empty box for one. A strict option, or an error, would let callers drop
-  their own version checks.
+  empty box for one. An error for an unknown version would let callers drop
+  their own version checks. A strict mode for exact sizes and unknown flags
+  was explored and not proposed: hls.js, dash.js and Shaka Player have no
+  validator of this kind, and the checks above need no new export. CML
+  documents them in its guide ("Checking the exact layout of a box") and
+  tests the cursor position after `readTfhd`, `readTfdt`, `readTrun` and
+  `readTrunTotals`. That change is on a branch of `common-media-library` and
+  is not merged yet.
 - `readAudioSampleEntry`: honour the QuickTime v1/v2 extension sizes before
   reading child boxes.
 - `readTkhd` (and the other header readers) cannot read only the leading

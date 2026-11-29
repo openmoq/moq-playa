@@ -16,6 +16,11 @@
  *     `locateMoofMdat`) keeps the tolerant walk that clamps an overrunning
  *     top-level moof to the buffer (the conformance corpus pins that
  *     behaviour), whereas CML stops before a box that overruns its container.
+ *   - `readFirstSamplePresentationTime` is an exact-layout validator. CML
+ *     walks the boxes and reads the tfhd and tfdt fields. The strict rules
+ *     (one moof, one traf, known versions and flags, exact box sizes, no
+ *     `size == 0` or largesize header) are checks on the cursor positions and
+ *     on the fields that CML returns.
  *   - `trun` is read through a guard that caps `sample_count`. CML's `readTrun`
  *     already rejects a count whose sample records do not fit the box.
  *   - Sample resolution uses CML's `resolveTrunSamples` with Playa's policy
@@ -46,6 +51,9 @@ import {
   readTrex,
   readTrun,
   readTrunTotals,
+  readUint24,
+  readUint32,
+  readUint8,
   resolveTrunSamples as resolveCmlTrunSamples,
   seekIsoBox,
   seekIsoBoxes,
@@ -371,38 +379,36 @@ export function readBaseMediaDecodeTime(moof: Uint8Array): bigint | null {
   return locateTfdt(moof)?.box.baseMediaDecodeTime ?? null;
 }
 
-/** A child box discovered by {@link boundedBoxes}. */
-interface BoundedBox {
-  readonly type: string;
-  readonly start: number;
-  readonly size: number;
-  /** Offset of the box body (after the 8-byte header). */
-  readonly bodyStart: number;
-  /** Exclusive end offset (`start + size`). */
-  readonly end: number;
+/**
+ * True when the box header has the 32-bit size form, so the size field is the
+ * size of the box. False for `size == 0` (the box extends to the end of its
+ * container) and for `size == 1` (largesize). CML's cursor accepts both forms
+ * as ISO/IEC 14496-12 allows; {@link readFirstSamplePresentationTime} rejects
+ * them.
+ */
+function hasSize32(box: BoxCursor): boolean {
+  return box.view.getUint32(box.start) === box.end - box.start;
 }
 
 /**
- * Iterate the child boxes in `data[start, end)`, bounding `end` to the buffer.
- * Yields ONLY boxes fully contained within `[start, min(end, data.length))` — a
- * box whose declared size is `< 8`, or overruns the container / buffer, STOPS the
- * walk (a length that can't be trusted can't be used to find the next box).
- *
- * Only {@link readFirstSamplePresentationTime} uses this walker. That function
- * is an exact-layout validator: it rejects unknown flags, any box whose size
- * differs from the size its flags imply, and the `size == 0` and `size == 1`
- * header forms. CML's cursor accepts those header forms and its readers do not
- * check exact sizes, so the validator keeps its own fixed-offset reads.
+ * The single child box of `type` in a child list that ends exactly at the end
+ * of `parent`. Returns null when there is no such child or more than one, when
+ * any child has a `size == 0` or `size == 1` header, and when the children do
+ * not cover the parent. CML's walk stops before a box that overruns its
+ * parent, a size below the header size, or a partial header, so in each of
+ * those cases the last child ends before the parent does.
  */
-function* boundedBoxes(data: Uint8Array, start: number, end: number): Generator<BoundedBox> {
-  const limit = Math.min(end, data.byteLength);
-  let pos = start;
-  while (pos >= 0 && pos + 8 <= limit) {
-    const size = boxSize(data, pos);
-    if (size < 8 || pos + size > limit) return; // malformed / overruns container
-    yield { type: boxType(data, pos), start: pos, size, bodyStart: pos + 8, end: pos + size };
-    pos += size;
+function onlyChild(parent: BoxCursor, type: string): BoxCursor | null {
+  let found: BoxCursor | null = null;
+  let end = parent.pos;
+  for (const [childType, child] of iterateChildBoxes(parent)) {
+    if (!hasSize32(child)) return null;
+    end = child.end;
+    if (childType !== type) continue;
+    if (found) return null;
+    found = child;
   }
+  return end === parent.end ? found : null;
 }
 
 /**
@@ -410,83 +416,69 @@ function* boundedBoxes(data: Uint8Array, start: number, end: number): Generator<
  * Accepts one moof with optional bounded prefix/suffix boxes. Multiple moofs
  * or trafs are ambiguous. Empty runs contribute no sample; later samples are
  * never searched for a minimum PTS. This does not prove native presentation.
+ *
+ * This is an exact-layout validator on CML's read cursor. The cursor bounds
+ * every box to its parent, and the tfhd and tfdt fields come from CML's
+ * readers. The strict rules are checks on what the cursor and the readers
+ * return: {@link onlyChild} and {@link hasSize32} for the box structure, the
+ * version and flags of each box, and `pos === end` after a reader, which holds
+ * only when the box has exactly the size its version and flags imply.
  */
 export function readFirstSamplePresentationTime(moof: Uint8Array): bigint | null {
-  let root: BoundedBox | undefined;
-  let end = 0;
-  for (const box of boundedBoxes(moof, 0, moof.byteLength)) {
-    end = box.end;
-    if (box.type !== 'moof') continue;
-    if (root) return null;
-    root = box;
-  }
-  if (!root || end !== moof.byteLength) return null;
+  try {
+    const root = onlyChild(cursorOver(moof), 'moof');
+    const traf = root && onlyChild(root, 'traf');
+    if (!traf) return null;
 
-  let traf: BoundedBox | undefined;
-  end = root.bodyStart;
-  for (const box of boundedBoxes(moof, root.bodyStart, root.end)) {
-    end = box.end;
-    if (box.type !== 'traf') continue;
-    if (traf) return null;
-    traf = box;
-  }
-  if (!traf || end !== root.end) return null;
-
-  const view = new DataView(moof.buffer, moof.byteOffset, moof.byteLength);
-  let decodeTime: bigint | null = null;
-  let firstOffset: bigint | undefined;
-  let hasHeader = false, durationIsEmpty = false;
-  end = traf.bodyStart;
-  for (const box of boundedBoxes(moof, traf.bodyStart, traf.end)) {
-    end = box.end;
-    if (box.type !== 'tfhd' && box.type !== 'tfdt' && box.type !== 'trun') continue;
-    if (box.size < 12) return null;
-    const version = moof[box.bodyStart]!;
-    const flags = readU32(moof, box.bodyStart) & 0xffffff;
-    if (box.type === 'tfhd') {
-      const knownFlags = TFHD_FLAG_BASE_DATA_OFFSET | TFHD_FLAG_SAMPLE_DESCRIPTION_INDEX
-        | TFHD_FLAG_DEFAULT_SAMPLE_DURATION | TFHD_FLAG_DEFAULT_SAMPLE_SIZE | TFHD_FLAG_DEFAULT_SAMPLE_FLAGS
-        | 0x010000 /* duration-is-empty */ | 0x020000 /* default-base-is-moof */;
-      if (hasHeader || version !== 0 || flags & ~knownFlags || box.size < 16) return null;
-      let size = 16;
-      if (flags & TFHD_FLAG_BASE_DATA_OFFSET) size += 8;
-      if (flags & TFHD_FLAG_SAMPLE_DESCRIPTION_INDEX) size += 4;
-      if (flags & TFHD_FLAG_DEFAULT_SAMPLE_DURATION) size += 4;
-      if (flags & TFHD_FLAG_DEFAULT_SAMPLE_SIZE) size += 4;
-      if (flags & TFHD_FLAG_DEFAULT_SAMPLE_FLAGS) size += 4;
-      if (box.size !== size || view.getUint32(box.start + 12) === 0) return null;
-      hasHeader = true;
-      durationIsEmpty = (flags & 0x010000) !== 0;
-    } else if (box.type === 'tfdt') {
-      if (decodeTime !== null || flags !== 0 || version > 1 || box.size !== (version === 0 ? 16 : 20)) return null;
-      decodeTime = version === 0 ? BigInt(view.getUint32(box.start + 12)) : view.getBigUint64(box.start + 12);
-    } else {
-      const knownFlags = TRUN_FLAG_DATA_OFFSET | TRUN_FLAG_FIRST_SAMPLE_FLAGS | TRUN_FLAG_SAMPLE_DURATION
-        | TRUN_FLAG_SAMPLE_SIZE | TRUN_FLAG_SAMPLE_FLAGS | TRUN_FLAG_SAMPLE_CTO;
-      if (version > 1 || flags & ~knownFlags || box.size < 16
-          || (flags & TRUN_FLAG_FIRST_SAMPLE_FLAGS) && (flags & TRUN_FLAG_SAMPLE_FLAGS)) return null;
-      const count = view.getUint32(box.start + 12);
-      let samples = box.start + 16;
-      if (flags & TRUN_FLAG_DATA_OFFSET) samples += 4;
-      if (flags & TRUN_FLAG_FIRST_SAMPLE_FLAGS) samples += 4;
-      let stride = 0;
-      if (flags & TRUN_FLAG_SAMPLE_DURATION) stride += 4;
-      if (flags & TRUN_FLAG_SAMPLE_SIZE) stride += 4;
-      if (flags & TRUN_FLAG_SAMPLE_FLAGS) stride += 4;
-      if (flags & TRUN_FLAG_SAMPLE_CTO) stride += 4;
-      // Bound the WHOLE declared table, even though only sample zero is read.
-      if (samples + count * stride !== box.end) return null;
-      if (count && firstOffset === undefined) {
-        if (flags & TRUN_FLAG_SAMPLE_DURATION) samples += 4;
-        if (flags & TRUN_FLAG_SAMPLE_SIZE) samples += 4;
-        if (flags & TRUN_FLAG_SAMPLE_FLAGS) samples += 4;
-        firstOffset = flags & TRUN_FLAG_SAMPLE_CTO
-          ? BigInt(version === 1 ? view.getInt32(samples) : view.getUint32(samples)) : 0n;
+    let decodeTime: bigint | null = null;
+    let firstOffset: bigint | undefined;
+    let hasHeader = false;
+    let end = traf.pos;
+    for (const [type, box] of iterateChildBoxes(traf)) {
+      if (!hasSize32(box)) return null;
+      end = box.end;
+      if (type === 'tfhd') {
+        if (hasHeader) return null;
+        const { version, flags, trackId } = readTfhd(box);
+        if (version !== 0 || flags & ~TFHD_KNOWN_FLAGS || flags & TFHD_FLAG_DURATION_IS_EMPTY
+            || trackId === 0 || box.pos !== box.end) return null;
+        hasHeader = true;
+      } else if (type === 'tfdt') {
+        if (decodeTime !== null) return null;
+        const tfdt = readTfdt(box);
+        if (tfdt.version > 1 || tfdt.flags !== 0 || box.pos !== box.end) return null;
+        decodeTime = tfdt.baseMediaDecodeTime;
+      } else if (type === 'trun') {
+        // Read with CML's field functions, not readTrun: only sample zero is
+        // needed, and readTrun creates one object per sample.
+        const version = readUint8(box);
+        const flags = readUint24(box);
+        const count = readUint32(box);
+        if (version > 1 || flags & ~TRUN_KNOWN_FLAGS
+            || (flags & TRUN_FLAG_FIRST_SAMPLE_FLAGS) && (flags & TRUN_FLAG_SAMPLE_FLAGS)) return null;
+        if (flags & TRUN_FLAG_DATA_OFFSET) box.pos += 4;
+        if (flags & TRUN_FLAG_FIRST_SAMPLE_FLAGS) box.pos += 4;
+        // Bytes of one sample record before its composition time offset.
+        let ctoOffset = 0;
+        if (flags & TRUN_FLAG_SAMPLE_DURATION) ctoOffset += 4;
+        if (flags & TRUN_FLAG_SAMPLE_SIZE) ctoOffset += 4;
+        if (flags & TRUN_FLAG_SAMPLE_FLAGS) ctoOffset += 4;
+        const stride = flags & TRUN_FLAG_SAMPLE_CTO ? ctoOffset + 4 : ctoOffset;
+        // Bound the WHOLE declared table, even though only sample zero is read.
+        if (box.pos + count * stride !== box.end) return null;
+        if (count && firstOffset === undefined) {
+          const at = box.pos + ctoOffset;
+          firstOffset = flags & TRUN_FLAG_SAMPLE_CTO
+            ? BigInt(version === 1 ? box.view.getInt32(at) : box.view.getUint32(at)) : 0n;
+        }
       }
     }
+    if (end !== traf.end || !hasHeader || decodeTime === null || firstOffset === undefined) return null;
+    return decodeTime + firstOffset;
+  } catch {
+    // A CML reader throws a RangeError for a field that passes the end of its box.
+    return null;
   }
-  if (end !== traf.end || !hasHeader || durationIsEmpty || decodeTime === null || firstOffset === undefined) return null;
-  return decodeTime + firstOffset;
 }
 
 /**
@@ -579,6 +571,12 @@ const TFHD_FLAG_SAMPLE_DESCRIPTION_INDEX = 0x000002;
 const TFHD_FLAG_DEFAULT_SAMPLE_DURATION = 0x000008;
 const TFHD_FLAG_DEFAULT_SAMPLE_SIZE = 0x000010;
 const TFHD_FLAG_DEFAULT_SAMPLE_FLAGS = 0x000020;
+const TFHD_FLAG_DURATION_IS_EMPTY = 0x010000;
+const TFHD_FLAG_DEFAULT_BASE_IS_MOOF = 0x020000;
+/** Every tfhd flag that {@link readFirstSamplePresentationTime} accepts. */
+const TFHD_KNOWN_FLAGS = TFHD_FLAG_BASE_DATA_OFFSET | TFHD_FLAG_SAMPLE_DESCRIPTION_INDEX
+  | TFHD_FLAG_DEFAULT_SAMPLE_DURATION | TFHD_FLAG_DEFAULT_SAMPLE_SIZE | TFHD_FLAG_DEFAULT_SAMPLE_FLAGS
+  | TFHD_FLAG_DURATION_IS_EMPTY | TFHD_FLAG_DEFAULT_BASE_IS_MOOF;
 
 // trun flags (ISO/IEC 14496-12 §8.8.8)
 const TRUN_FLAG_DATA_OFFSET = 0x000001;
@@ -587,6 +585,9 @@ const TRUN_FLAG_SAMPLE_DURATION = 0x000100;
 const TRUN_FLAG_SAMPLE_SIZE = 0x000200;
 const TRUN_FLAG_SAMPLE_FLAGS = 0x000400;
 const TRUN_FLAG_SAMPLE_CTO = 0x000800;
+/** Every trun flag that {@link readFirstSamplePresentationTime} accepts. */
+const TRUN_KNOWN_FLAGS = TRUN_FLAG_DATA_OFFSET | TRUN_FLAG_FIRST_SAMPLE_FLAGS | TRUN_FLAG_SAMPLE_DURATION
+  | TRUN_FLAG_SAMPLE_SIZE | TRUN_FLAG_SAMPLE_FLAGS | TRUN_FLAG_SAMPLE_CTO;
 
 /**
  * Compute the total sample duration contributed by one trun: the per-sample
