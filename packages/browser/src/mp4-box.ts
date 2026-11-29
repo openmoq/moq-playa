@@ -134,15 +134,29 @@ function boxBytes(box: BoxCursor): Uint8Array {
  * that replaces a child, `null` to drop the child, or `undefined` to copy the
  * child unchanged as a raw box. Children are read from `parent.pos`, and the
  * list ends before a child that overruns `parent`.
+ *
+ * With `keepTail`, the bytes after the last complete child are copied
+ * unchanged too. They are not a box: padding, or a child that overruns
+ * `parent`.
  */
 function editChildBoxes(
   parent: BoxCursor,
   edit: (type: IsoBoxType, child: BoxCursor) => ParsedIsoBox | null | undefined,
+  keepTail = false,
 ): ParsedIsoBox[] {
   const boxes: ParsedIsoBox[] = [];
+  let end = parent.pos;
   for (const [type, child] of iterateChildBoxes(parent)) {
+    end = child.end;
     const edited = edit(type, child);
     if (edited !== null) boxes.push(edited ?? { type, bytes: boxBytes(child) });
+  }
+  if (keepTail && end < parent.end) {
+    const { view } = parent;
+    const tail = new Uint8Array(view.buffer, view.byteOffset + end, parent.end - end);
+    // CML's writeChildBoxes copies a byte array unchanged, but the type of a
+    // container's `boxes` field lists only boxes.
+    boxes.push(tail as unknown as ParsedIsoBox);
   }
   return boxes;
 }
@@ -1135,7 +1149,6 @@ const REWRITE_CONFIG = { writers: { trun: writeTrun } };
  *   - the segment has no moof/mdat,
  *   - the moof has multi-traf or multi-trun,
  *   - the trun is malformed,
- *   - the moof or its traf has bytes that are not complete boxes,
  *   - mdat is too small to contain the declared samples,
  *   - a value of the new trun does not fit its field,
  *   - no samples would be dropped (caller can short-circuit on null).
@@ -1227,10 +1240,11 @@ export function rewriteFragmentDropSamples(
 
     const moofBody = cursorOver(moof);
     moofBody.pos = 8;
+    // Bytes of the moof or the traf that are not a complete box are kept.
     const boxes = editChildBoxes(moofBody, (_type, child) => child.start !== traf.trafOffset ? undefined : {
       type: 'traf',
-      boxes: editChildBoxes(child, (_type, box) => box.start === traf.trunOffset ? trun : undefined),
-    });
+      boxes: editChildBoxes(child, (_type, box) => box.start === traf.trunOffset ? trun : undefined, true),
+    }, true);
 
     // One buffer of the exact output size: prefix (styp/sidx), moof, the
     // bytes between moof and mdat, mdat, trailing boxes.
@@ -1248,8 +1262,8 @@ export function rewriteFragmentDropSamples(
     endIsoBox(cursor, mdatStart);
     writeBytes(cursor, segment.subarray(mdatEnd));
 
-    // A different size means the moof or the traf had bytes that are not
-    // complete boxes, which the rebuild does not copy.
+    // The buffer has the exact output size. A different size would mean that
+    // the rebuild did not reproduce the moof, so no fragment is returned.
     return cursor.pos === size ? cursor.bytes : null;
   } catch {
     // A value does not fit its field, such as a duration above 2^32 - 1.

@@ -1227,12 +1227,27 @@ describe('rewriteFragmentDropSamples', () => {
         expect([...payload.subarray(50)]).toEqual([0xaa, 0xbb, 0xcc]);
     });
 
-    it('returns null when the moof has bytes that are not a complete box', () => {
+    // buildFragment writes moof { mfhd (16 bytes), traf }, so the traf starts
+    // at byte 24 and ends where the moof ends.
+    it.each([
+        ['moof', [0]],
+        ['traf', [0, 24]],
+    ])('keeps bytes at the end of the %s that are not a complete box', (_name, sizeFields) => {
         const seg = buildFragment({ sampleSizes: [10, 20, 30] });
         const moofSize = boxSize(seg, 0);
-        const padded = cat(seg.subarray(0, moofSize), new Uint8Array(4), seg.subarray(moofSize));
-        new DataView(padded.buffer).setUint32(0, moofSize + 4);
-        expect(rewriteFragmentDropSamples(padded, dropFirst)).toBeNull();
+        const junk = new Uint8Array([1, 2, 3, 4]);
+        const padded = cat(seg.subarray(0, moofSize), junk, seg.subarray(moofSize));
+        const view = new DataView(padded.buffer);
+        for (const at of sizeFields) view.setUint32(at, view.getUint32(at) + junk.length);
+
+        const out = rewriteFragmentDropSamples(padded, dropFirst);
+        expect(out).not.toBeNull();
+        expect(topLevelTypes(out!)).toEqual(['moof', 'mdat']);
+        // The trun loses one record of 8 bytes (duration and size).
+        const newMoofSize = boxSize(out!, 0);
+        expect(newMoofSize).toBe(moofSize + junk.length - 8);
+        expect([...out!.subarray(newMoofSize - junk.length, newMoofSize)]).toEqual([...junk]);
+        expect(totalMdatPayload(out!).byteLength).toBe(20 + 30);
     });
 
     it('returns null when the extended duration does not fit 32 bits', () => {

@@ -84,7 +84,7 @@ Header. The adapter converts a CML `RangeError` into the
 LOCMAF error of the right section (6, or 13 for the protection boxes) at the
 box offset.
 
-**Lines.** mp4-box.ts 1423 → 1258 lines against upstream main; track-context.ts 196 → 230.
+**Lines.** mp4-box.ts 1423 → 1272 lines against upstream main; track-context.ts 196 → 230.
 
 **Per-fragment cost.** Four functions run on every fragment:
 `readSegmentTimeRanges`, `peekSegmentMetadata`, `readBaseMediaDecodeTime` and
@@ -102,8 +102,8 @@ grow with the number of samples. It is the cost of `iterateChildBoxes`, which
 creates one cursor per box.
 
 **Bundle size.** Against upstream main, `dist/browser/index.js` of
-`@openmoq/browser` grows from 365.4 kB to 372.0 kB (87.8 kB to 90.3 kB
-gzipped). The CML writers are 1.5 kB of that growth.
+`@openmoq/browser` grows from 365.4 kB to 372.3 kB (87.8 kB to 90.3 kB
+gzipped). The CML writers are 1.8 kB of that growth.
 `@openmoq/locmaf` grows from 97.9 kB to 103.7 kB (23.5 kB to
 25.1 kB gzipped).
 
@@ -192,11 +192,11 @@ buffer from 1024 bytes and returns a copy, and with both the rewrite of a
 523 KB fragment took 3.4 times as long. The final copy is most of that cost.
 The output is identical to a hand-written splice for well-formed input, and
 the rewrite of a 55 KB fragment takes 17.5 µs where the splice took 26 µs.
-Four differences from upstream on unusual input: a box between the moof and
-the mdat is kept (it was dropped), mdat bytes after the last declared sample
-are kept (they were zeroed), a moof or traf with bytes that are not complete
-boxes returns null (they were copied), and a duration above 2^32 - 1 returns
-null (it was written modulo 2^32).
+Bytes of the moof or the traf that are not a complete box are copied too, as
+before. Three differences from upstream on unusual input: a box between the
+moof and the mdat is kept (it was dropped), mdat bytes after the last declared
+sample are kept (they were zeroed), and a duration above 2^32 - 1 returns null
+(it was written modulo 2^32).
 
 **What version 2 resolved.** Version 1 lacked these, and each was a reason to
 keep code local: a `bigint` option for 64-bit fields (`int64:
