@@ -1,0 +1,13 @@
+Red5 Playa
+Copyright (c) Red5
+
+This product bundles third-party code in its published browser bundles
+(dist/browser) because each package's tsup config marks every dependency
+as noExternal. The bundled works and their licenses:
+
+- SVTA Common Media Library (@svta/cml-*)
+  Copyright (c) Streaming Video Technology Alliance
+  Licensed under the Apache License, Version 2.0
+  https://github.com/streaming-video-technology-alliance/common-media-library
+
+  Packages bundled: @svta/cml-iso-bmff, @svta/cml-utils
