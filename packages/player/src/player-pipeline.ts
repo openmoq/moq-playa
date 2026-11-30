@@ -84,13 +84,13 @@ export interface PipelineCallbacks {
    */
   onAttached?: () => void;
   onFirstFrame: () => void;
-  onStall: (durationMs: number) => void;
+  onStall: (durationMs: number) => boolean | void;
   /**
    * A detected stall ended with genuine recovery. Full outage length.
    *
    * Optional: a caller that only wants detection stays source-compatible.
    */
-  onStallRecovered?: (durationMs: number) => void;
+  onStallRecovered?: (durationMs: number, countDuration?: boolean) => void;
   onDecodeError: (mediaType: 'video' | 'audio', error: Error) => void;
   onFrameRendered: (captureTimestampUs: bigint, actualRenderUs: number) => void;
   onFeedback: (fb: DecoderFeedback) => void;
@@ -274,6 +274,7 @@ export function createPipelines(
 
   if (videoDecoder || audioDecoder) {
     commandDispatcher = new CommandDispatcher(defined({
+      nowMs: () => clock.now() / 1000,
       videoDecoder,
       audioDecoder,
       renderer,
@@ -286,7 +287,7 @@ export function createPipelines(
       audioChannels: trackInfo.audio?.channels,
       onFirstFrame: () => callbacks.onFirstFrame(),
       onStall: (durationMs: number) => callbacks.onStall(durationMs),
-      onStallRecovered: (durationMs: number) => callbacks.onStallRecovered?.(durationMs),
+      onStallRecovered: (durationMs: number, countDuration = true) => callbacks.onStallRecovered?.(durationMs, countDuration),
       onError: (mediaType: 'video' | 'audio', error: Error) => callbacks.onDecodeError(mediaType, error),
       onFrameRendered: (captureTimestampUs: bigint, actualRenderUs: number) => callbacks.onFrameRendered(captureTimestampUs, actualRenderUs),
       onFeedback: (fb: DecoderFeedback) => callbacks.onFeedback(fb),

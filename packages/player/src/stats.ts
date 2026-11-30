@@ -214,7 +214,7 @@ export interface PlayerStats {
    *  @see draft-einarsson-moq-locmaf-01 §3, §18 */
   readonly locmafObjectsRejected: number;
   /**
-   * Summed length of stalls that **completed**.
+   * Summed length of stalls that recovered or ended in a live catch-up jump or late-audio reference slip.
    *
    * A detection reports elapsed-at-threshold, a fixed latency into an outage
    * still in progress, so it contributes nothing. Episodes censored by pause,
@@ -532,9 +532,9 @@ export class StatsAccumulator {
   }
 
   /**
-   * Record a stall that ended with genuine playback recovery.
+   * Record a stall that recovered or ended in a live catch-up jump or late-audio reference slip.
    *
-   * Only a completed episode contributes to `totalStallDurationMs`. Detection
+   * A completed episode contributes to `totalStallDurationMs`. Detection
    * reports elapsed-at-threshold, which is a fixed latency, not the outage —
    * adding it would make a 43 s freeze read as a few hundred milliseconds.
    * Episodes censored by pause, seek, or destroy never complete and so

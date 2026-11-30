@@ -10839,7 +10839,8 @@ export class MoqtPlayer {
     this.lastLiveJumpUs = now;
     record.since = null;
     const dispatcher = this.commandDispatcher!;
-    dispatcher.flush();
+    const stallDurationMs = dispatcher.flush();
+    if (stallDurationMs !== undefined) this._stats.recordStallRecovered(stallDurationMs);
     // LOC audio is independently decodable; retire decodes carrying pre-jump render times.
     dispatcher.dispatch({ type: 'reset', mediaType: 'audio', reason: 'live latency jump' });
     this.emitter.emit('recovery_action', { type: 'recovery_action',
@@ -10894,7 +10895,8 @@ export class MoqtPlayer {
     this.lateAudioAsksUs.length = 0;
     this.lateAudioDebtUs += byUs;
     sync.slipReference(byUs);
-    dispatcher.flush();
+    const stallDurationMs = dispatcher.flush();
+    if (stallDurationMs !== undefined) this._stats.recordStallRecovered(stallDurationMs);
     dispatcher.dispatch({ type: 'reset', mediaType: 'audio', reason: 'sustained late audio' });
     return true;
   }
@@ -13868,13 +13870,13 @@ export class MoqtPlayer {
         this.log.info('First frame rendered');
         this.emitter.emit('first_frame', { type: 'first_frame' });
       },
-      onStallRecovered: (durationMs) => {
+      onStallRecovered: (durationMs, countDuration = true) => {
         if (this.videoDeliveryEnding()) return;
-        this._stats.recordStallRecovered(durationMs);
+        if (countDuration) this._stats.recordStallRecovered(durationMs);
         this.emitter.emit('stall_recovered', { type: 'stall_recovered', durationMs });
       },
       onStall: (durationMs) => {
-        if (this.videoDeliveryEnding()) return;
+        if (this.videoDeliveryEnding()) return false;
         this._stats.recordStall(durationMs);
         this.emitter.emit('stall', { type: 'stall', durationMs });
         // A closed session still contributes stall stats, but cannot recover media.
