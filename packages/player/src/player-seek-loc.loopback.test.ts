@@ -1,3 +1,4 @@
+import { CanvasRenderer } from '../../browser/src/canvas-renderer.js';
 import { locSeekFixture as fixture } from '../test-support/loc-seek.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flush } from '../../webtransport/src/testkit/loopback.js';
@@ -43,6 +44,33 @@ async function sendPreparedAvGroup(f: Awaited<ReturnType<typeof fixture>>, index
 }
 
 describe.each([18, 22] as const)('LOC historical request ownership draft%i', draft => {
+  it('breaks display history on pause and committed seek but not preparation', async () => {
+    const f = await fixture(draft, false, true, { producingOutput: true });
+    const oldBreak = vi.fn(); f.renderer.breakVideoContinuity = oldBreak;
+    const adoptedBreak = vi.spyOn(CanvasRenderer.prototype, 'breakVideoContinuity');
+    try {
+      f.player.pause(); expect(oldBreak).toHaveBeenCalledOnce(); oldBreak.mockClear();
+      await f.player.seek(2000); await flush(128);
+      expect(oldBreak).not.toHaveBeenCalled(); expect(adoptedBreak).not.toHaveBeenCalled();
+      await sendPreparedGroup(f, 0, 2100n);
+      expect(f.seeked).toHaveBeenCalledOnce();
+      expect(oldBreak).toHaveBeenCalled(); expect(adoptedBreak).toHaveBeenCalled();
+    } finally { adoptedBreak.mockRestore(); await f.destroy(); }
+  });
+
+  it('adopts frame seek output when both continuity hooks throw', async () => {
+    const f = await fixture(draft, false, true, { producingOutput: true });
+    const oldBreak = vi.fn(() => { throw new Error('measurement unavailable'); }); f.renderer.breakVideoContinuity = oldBreak;
+    const adoptedBreak = vi.spyOn(CanvasRenderer.prototype, 'breakVideoContinuity').mockImplementation(() => { throw new Error('measurement unavailable'); });
+    try {
+      await f.player.seek(2000); await flush(128);
+      expect(oldBreak).not.toHaveBeenCalled(); expect(adoptedBreak).not.toHaveBeenCalled();
+      await sendPreparedGroup(f, 0, 2100n);
+      expect(f.seeked).toHaveBeenCalledOnce();
+      expect(oldBreak).toHaveBeenCalled(); expect(adoptedBreak).toHaveBeenCalled();
+    } finally { adoptedBreak.mockRestore(); f.renderer.breakVideoContinuity = () => {}; await f.destroy(); }
+  });
+
   it('counts submitted keyframes once across landed seek replacements', async () => {
     const f = await fixture(draft, false, true, { producingOutput: true });
     try {

@@ -154,7 +154,7 @@ interface LocmafChunkDetails {
   readonly timescale: number;
   readonly baseMediaDecodeTime: bigint;
 }
-import type { MediaSourceLike, MediaAppendQueueLease, MediaSwitchRecovery, VideoPresentation, VideoRendererLike, AudioOutputLike } from './interfaces.js';
+import type { VideoPlayoutCounters, MediaSourceLike, MediaAppendQueueLease, MediaSwitchRecovery, VideoPresentation, VideoRendererLike, AudioOutputLike } from './interfaces.js';
 import { CommandDispatcher, type DispatcherOutputObserver } from './command-dispatcher.js';
 import { LiveCatchUp, type PlaybackRateOutput } from './live-catch-up.js';
 import { LocRateOutput } from './loc-rate-output.js';
@@ -1037,14 +1037,36 @@ export class MoqtPlayer {
   private get mediaSource(): MediaSourceLike | null { return this._mediaSource; }
   private set mediaSource(value: MediaSourceLike | null) {
     if (value) this.usedMediaElementPlayback = true;
-    if (value !== this._mediaSource) this.sampleFrameCounts(this._mediaSource);
+    if (value !== this._mediaSource) { this.sampleFrameCounts(this._mediaSource); this.sampleVideoPlayout(this._mediaSource); }
     this._mediaSource = value;
   }
   private _statsRenderer: VideoRendererLike | null = null;
   private get statsRenderer(): VideoRendererLike | null { return this._statsRenderer; }
   private set statsRenderer(value: VideoRendererLike | null) {
-    if (value !== this._statsRenderer) this.sampleFrameCounts(this._statsRenderer);
+    if (value !== this._statsRenderer) { this.sampleFrameCounts(this._statsRenderer); this.sampleVideoPlayout(this._statsRenderer); }
     this._statsRenderer = value;
+  }
+  private readonly videoPlayout: { -readonly [K in keyof VideoPlayoutCounters]: number } = {};
+  private readonly sampledVideoPlayout = new WeakMap<object, typeof this.videoPlayout>();
+  private sampleVideoPlayout(output: VideoPlayoutCounters | null): void {
+    if (!output) return;
+    const previous = this.sampledVideoPlayout.get(output) ?? {};
+    for (const key of ['freezeCount', 'totalFreezesDuration', 'pauseCount', 'totalPausesDuration'] as const) try {
+      const value = output[key];
+      if (value === undefined) continue;
+      this.videoPlayout[key] = (this.videoPlayout[key] ?? 0) + Math.max(0, value - (previous[key] ?? 0));
+      previous[key] = Math.max(value, previous[key] ?? 0);
+    } catch { /* Optional counters cannot interrupt playback or diagnostics. */ }
+    this.sampledVideoPlayout.set(output, previous);
+  }
+
+  private breakVideoContinuity(): void {
+    this.breakOutputVideoContinuity(this.statsRenderer);
+    this.breakOutputVideoContinuity(this.mediaSource);
+  }
+  private breakOutputVideoContinuity(output: Pick<VideoRendererLike, 'breakVideoContinuity'> | null | undefined): void {
+    try { output?.breakVideoContinuity?.(); }
+    catch { /* Optional measurement cannot interrupt playback. */ }
   }
   private readonly sampledFrameCounts = new WeakMap<object, readonly [number, number]>();
   private keyframesSubmitted: number | undefined;
@@ -4791,6 +4813,7 @@ export class MoqtPlayer {
 
   /** On-demand copied metadata for optional tooling; never retains media or credentials. */
   diagnosticSnapshot(): PlayerDiagnosticSnapshot {
+    this.sampleVideoPlayout(this.statsRenderer); this.sampleVideoPlayout(this.mediaSource);
     this.sampleFrameCounts(this.mediaSource);
     let audioContextPlaybackStats: AudioOutputLike['audioContextPlaybackStats'];
     try {
@@ -4873,6 +4896,7 @@ export class MoqtPlayer {
         mediaElement: this.usedMediaElementPlayback, videoDrops: this.usedVideoFramePlayback || this.hasMeasuredNativeVideoDrops },
       ...(this.keyframesSubmitted !== undefined ? { keyframesSubmitted: this.keyframesSubmitted } : {}),
       ...(pipelineJitter.length ? { pipelineJitter } : {}),
+      ...(Object.keys(this.videoPlayout).length ? { videoPlayout: { ...this.videoPlayout } } : {}),
       ...(Object.keys(this.audioPlayout).length ? { audioPlayout: { ...this.audioPlayout } } : {}),
       ...(audioContextPlaybackStats ? { audioContextPlaybackStats } : {}),
       destroyed: this._destroyed, state: this.state, connections, tracks, subscriptions, ...(mediaStages ? { mediaStages } : {}) };
@@ -5872,6 +5896,7 @@ export class MoqtPlayer {
     // Same transaction shape as play(): validate, commit everything, announce
     // last. See play() for why the announcement cannot come earlier.
     const fromState = this.applyState(PlayerState.PAUSED);
+    this.breakVideoContinuity();
     this.subscriptionManager?.invalidateMediaInputs();
     this.livePlaybackOwner = null;
     this.stopLiveCatchUp();
@@ -6016,6 +6041,7 @@ export class MoqtPlayer {
     // rather than censoring an outage that is still running. The LOC path is
     // cancelled inside CommandDispatcher.flush() below; CMAF needs its own
     // call, and it must land before the resets.
+    this.breakVideoContinuity();
     this.mediaSource?.cancelStallEpisode?.();
 
     // Reset playback pipelines — flush jitter buffer, decoder state, sync reference.
@@ -17462,6 +17488,10 @@ export class MoqtPlayer {
             throw new Error('Frame quality target decoder configuration changed');
           }
         }
+        if (attempt.reason === 'seek') {
+          this.breakVideoContinuity();
+          this.breakOutputVideoContinuity(output.output.renderer);
+        }
         const previous = this.activeLocSeek, oldVideo = this.videoPipeline, oldAudio = this.audioPipeline;
         const initialDispatcher = attempt.initialDispatcher; attempt.initialDispatcher = null;
         attempt.output = output; attempt.videoOutput = output; this.activeLocSeek = attempt;
@@ -17844,6 +17874,7 @@ export class MoqtPlayer {
           this.retireMediaSubscription(id, connection);
           void connection.unsubscribe(varint(id)).catch(() => {});
         }
+        this.breakOutputVideoContinuity(source);
         source.cancelStallEpisode?.();
         // The seek now replaces the output; a refused or still-preparing seek leaves playback, and this, as they were.
         this.revokeVideoSwitchRecovery();

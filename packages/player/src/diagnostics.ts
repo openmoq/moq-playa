@@ -1,6 +1,6 @@
 import type { MoqtConnection } from '@openmoq/webtransport';
 import type { PlayerEventMap } from './events.js';
-import type { AudioOutputLike } from './interfaces.js';
+import type { VideoPlayoutCounters, AudioOutputLike } from './interfaces.js';
 import type { PlayerStats } from './stats.js';
 import type { PlayerStateValue } from './state.js';
 
@@ -30,6 +30,8 @@ export interface PlayerDiagnosticSubscription {
   readonly mediaType: string;
 }
 export interface PlayerDiagnosticSnapshot {
+  /** Lifetime display totals across outputs; absent until measured. Durations are seconds. */
+  readonly videoPlayout?: VideoPlayoutCounters;
   /** Current output's context-wide playback statistics, copied on read; absent when unavailable. */
   readonly audioContextPlaybackStats?: AudioOutputLike['audioContextPlaybackStats'];
   /** Player lifetime (survives migration) video keyframes submitted to decoders, not decoded, across all frame pipelines.

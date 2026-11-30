@@ -233,3 +233,28 @@ it('retains submitted keyframes across modeled pipeline replacement without coun
   state.videoPipeline = null;
   expect(player.diagnosticSnapshot().keyframesSubmitted).toBe(4);
 });
+
+it('retains optional display totals across replaced outputs and copied reports', async () => {
+  const { player, state } = makePlayer();
+  // Exercise the existing output adoption setters without fabricating a transport.
+  const outputs = player as unknown as { statsRenderer: object | null };
+  const report = createStatsSource(player);
+  expect(player.diagnosticSnapshot()).not.toHaveProperty('videoPlayout');
+  expect((await report.getStats()).has('video-playout')).toBe(false);
+  const first = { freezeCount: 1, totalFreezesDuration: .25, pauseCount: 1, totalPausesDuration: 6 };
+  outputs.statsRenderer = first;
+  expect(player.diagnosticSnapshot().videoPlayout).toEqual(first);
+  const copy = player.diagnosticSnapshot().videoPlayout;
+  first.freezeCount = 2; first.totalFreezesDuration = .5;
+  outputs.statsRenderer = { freezeCount: 0, totalFreezesDuration: 0, pauseCount: 0, totalPausesDuration: 0 };
+  state.mediaSource = { ...source(), freezeCount: 3, totalFreezesDuration: 1, pauseCount: 0, totalPausesDuration: 0 };
+  state.mediaSource = { ...source(), freezeCount: 1, totalFreezesDuration: .3, pauseCount: 1, totalPausesDuration: 7 };
+  const expected = { freezeCount: 6, totalFreezesDuration: 1.8, pauseCount: 2, totalPausesDuration: 13 };
+  expect(player.diagnosticSnapshot().videoPlayout).toEqual(expected);
+  expect((await report.getStats()).get('video-playout')).toMatchObject(expected);
+  expect(copy).toEqual({ freezeCount: 1, totalFreezesDuration: .25, pauseCount: 1, totalPausesDuration: 6 });
+  outputs.statsRenderer = first; // Restoring a sampled owner must not count it twice.
+  expect(player.diagnosticSnapshot().videoPlayout).toEqual(expected);
+  outputs.statsRenderer = null; state.mediaSource = null;
+  expect((await report.getStats()).get('video-playout')).toMatchObject(expected);
+});
