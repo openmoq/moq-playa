@@ -1024,7 +1024,13 @@ export class Player {
     });
 
     this.engine.on('stall', (e) => {
+      if (this.presentationRetired) return;
       this.emitter.emit('stall', { durationMs: e.durationMs });
+    });
+
+    this.engine.on('stall_recovered', () => {
+      if (this.presentationRetired) return;
+      this.emitter.emit('unstall', {});
     });
 
     this.engine.on('state_changed', (e) => {
