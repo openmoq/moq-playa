@@ -1768,6 +1768,7 @@ describe('MoqtPlayer', () => {
           },
         });
         expect((adapter.subscribe as any).mock.calls.length).toBe(before + 1);
+        expect(player.stats.recoveryActionCount).toBe(1);
       });
 
       it('emits nothing for draft-18 EXPIRED, which reuses 0x06', async () => {
@@ -3578,12 +3579,36 @@ describe('MoqtPlayer', () => {
         expect(slip.mock.calls).toEqual(ending === 'slip' ? [[700_000]] : []);
         expect(renderer.flush).toHaveBeenCalledTimes(ending === 'recovery' ? 0 : 1);
         expect(renderer.cancelStallEpisode).toHaveBeenCalledTimes(ending === 'recovery' ? 0 : 1);
+        expect(player.stats.recoveryActionCount).toBe(ending === 'jump' ? 2 : 1);
         expect(player.stats.stallCount).toBe(1);
         expect(player.stats.totalStallDurationMs).toBe(ending === 'pause' ? 0 : 7250);
         // Another catch-up cannot count a recovered or cancelled episode again.
         clockTime = 14_000_000;
         internal.checkLiveJump();
         expect(player.stats.totalStallDurationMs).toBe(ending === 'pause' ? 0 : 7250);
+        await player.destroy();
+      });
+
+      it.each([false, true])('counts stall actions and only an admitted pipeline recovery: suppressed=%s', async (suppressed) => {
+        const { player, renderer } = await playerWithRenderer(createMockAdapter());
+        // Drive pipeline event delivery without requiring missing media groups.
+        const internal = player as unknown as {
+          handlePipelineEvent(mediaType: 'video', event: { type: 'recovery'; action: { type: 'skip_forward' } }): void;
+        };
+        const actions: unknown[] = [];
+        player.on('recovery_action', event => actions.push(event.action));
+        renderer.onStall(250);
+        renderer.onStallRecovered(500);
+        renderer.onStall(250);
+        renderer.onStallRecovered(500);
+        renderer.onStall(250);
+        if (suppressed) player.hooks.onRecovery.add(() => null);
+        internal.handlePipelineEvent('video', { type: 'recovery', action: { type: 'skip_forward' } });
+        expect(actions).toEqual([
+          { type: 'skip_forward' }, { type: 'skip_forward' },
+          { type: 'jump_to_live', trigger: 'stalls' }, ...(suppressed ? [] : [{ type: 'skip_forward' }]),
+        ]);
+        expect(player.stats.recoveryActionCount).toBe(suppressed ? 3 : 4);
         await player.destroy();
       });
 

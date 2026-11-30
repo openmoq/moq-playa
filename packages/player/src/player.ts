@@ -10843,6 +10843,7 @@ export class MoqtPlayer {
     if (stallDurationMs !== undefined) this._stats.recordStallRecovered(stallDurationMs);
     // LOC audio is independently decodable; retire decodes carrying pre-jump render times.
     dispatcher.dispatch({ type: 'reset', mediaType: 'audio', reason: 'live latency jump' });
+    this._stats.recordRecoveryAction();
     this.emitter.emit('recovery_action', { type: 'recovery_action',
       action: { type: 'jump_to_live', trigger: 'latency', byMs: Math.round(byUs / 1000) } });
   }
@@ -13907,6 +13908,7 @@ export class MoqtPlayer {
           // Tell relay to restart from live edge
           this.requestFreshSubscriptionStart('video');
 
+          this._stats.recordRecoveryAction();
           this.emitter.emit('recovery_action', {
             type: 'recovery_action',
             action: { type: 'jump_to_live', trigger: 'stalls' },
@@ -13919,6 +13921,7 @@ export class MoqtPlayer {
         // must self-detect via stall rate.
         if (this.recoveryController) {
           const action = this.recoveryController.evaluate({ type: 'stall' as any, durationMs } as any);
+          this._stats.recordRecoveryAction();
           this.emitter.emit('recovery_action', {
             type: 'recovery_action',
             action,
@@ -15173,7 +15176,6 @@ export class MoqtPlayer {
   private handlePipelineEvent(mediaType: 'video' | 'audio', evt: PlaybackEvent): void {
     // Stats: record event-level metrics before delegating
     if (evt.type === 'gap_detected') this._stats.recordGapDetected();
-    if (evt.type === 'recovery') this._stats.recordRecoveryAction();
     if (evt.type === 'partial_group_abandoned' && mediaType === 'video') {
       this.lastLocPartialAbandonUs = this.clock.now();
       this.locHealthyRenderCount = 0;
@@ -15190,6 +15192,7 @@ export class MoqtPlayer {
       recoveryHook: (action) => {
         const result = this.hooks.onRecovery.run(action);
         if (result) {
+          this._stats.recordRecoveryAction();
           doRecoveryAction(result, mediaType, this.qualityController, this.log, {
             onQualityReduced: (newTrack) => {
               if (!this.mediaRecoveryOwnsConnection(this.connection)) return;
@@ -15421,6 +15424,7 @@ export class MoqtPlayer {
         restart.refusal = null;
         restart.failure = null;
         restart.attempts++;
+        this._stats.recordRecoveryAction();
         this.emitter.emit('recovery_action', {
           type: 'recovery_action',
           action: {
@@ -16249,6 +16253,7 @@ export class MoqtPlayer {
 
     // Now that the replacement exists and its outcome is observed, announce it.
     if (cause === 'too_far_behind') {
+      this._stats.recordRecoveryAction();
       this.emitter.emit('recovery_action', {
         type: 'recovery_action',
         action: { type: 'track_resubscribe', trigger: 'too_far_behind', trackName, mediaType },

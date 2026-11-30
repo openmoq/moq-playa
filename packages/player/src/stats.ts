@@ -225,7 +225,11 @@ export interface PlayerStats {
   readonly totalStallDurationMs: number;
   /** Number of decode errors. */
   readonly decodeErrorCount: number;
-  /** Number of recovery actions taken. */
+  /** Number of pipeline recoveries and player recovery actions, each counted once:
+   * skips, quality reductions, subscription pauses/resubscribes, termination,
+   * jumps to live (latency or repeated stalls), and track restarts/resubscribes.
+   * A pipeline recovery also published as recovery_action is not counted again.
+   */
   readonly recoveryActionCount: number;
 
   // ── Session ─────────────────────────────────────────────────
