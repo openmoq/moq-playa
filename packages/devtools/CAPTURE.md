@@ -260,3 +260,17 @@ identities, not buffered media. No terminal media-discard outcome is invented
 for that observation boundary; a later observer cannot acquire that history.
 Actual pipeline removal reasons are listed with the transport, assembler and
 append reasons in PLAYER.md.
+
+### Player report sampling
+
+The optional player adapter samples one complete `stats_report` immediately on
+attachment and about once per second, serializing Map values and bigint without
+renaming report members. Only one read can be in flight. Detach invalidates
+pending reads and stops timers. Destruction while attached emits one frozen
+final report followed by capture end; explicit installation disposal withdraws
+the registration. Media-stage and page-element observations remain at four Hz.
+`stats_report` is current state coalesced as one identity. It obeys the same
+retention, pending-delivery and 262144-byte message limits as other facts:
+oversized reports are omitted whole, with sparse drops or snapshot omissions
+reported, never partial entries. Both exposure modes follow the same contract.
+See PLAYER.md for the complete numeric-source migration.
