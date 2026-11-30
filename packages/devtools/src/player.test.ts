@@ -373,6 +373,7 @@ it('the destroy hook runs once even when final ENDED publication throws', async 
 
 it('does not invent an alias binding for an observed FETCH receipt', async () => {
   const h = await live(), registry = new DiagnosticRegistry();
+  h.server.onFetch = () => {};
   const installed = installPlayerDiagnostics(h.engine, { registry, exposure: 'development' });
   const attached = attach(registry, installed.source);
   const received: unknown[] = [];

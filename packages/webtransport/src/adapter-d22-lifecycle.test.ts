@@ -13,6 +13,12 @@ afterEach(async () => { for (const conn of connections.splice(0)) await conn.clo
 
 async function simulated() {
   const conn = new MoqtConnection(22);
+  conn.onSubscribe = () => {};
+  conn.onPublish = () => {};
+  conn.onFetch = () => {};
+  conn.onTrackStatus = () => {};
+  conn.onSubscribeNamespace = () => {};
+  conn.onSubscribeTracks = () => {};
   connections.push(conn);
   const sim = new TransportSim();
   sim.openIncomingUni().push(codec.encode({ type: 'SETUP', setupOptions: new Map() }));

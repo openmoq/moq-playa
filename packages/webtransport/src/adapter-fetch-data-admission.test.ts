@@ -325,6 +325,7 @@ for (const draft of [18, 22] as const) it(`draft${draft} inbound standalone FETC
 
 for (const draft of [18, 22] as const) it(`draft${draft} bare acceptance advertises the known requested coverage in its wire convention`, async () => {
   const f = await fixture(draft);
+  f.conn.onFetch = () => {};
   try {
     const incoming = f.transport.pushIncomingBidi().push(f.codec.encode({ type: 'FETCH', requestId: 1n, parameters: new Map(), fetch: {
       fetchType: 1, trackNamespace: exact, trackName: name,

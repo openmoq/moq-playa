@@ -336,6 +336,7 @@ it.each([{ draft: 18, target: 0 }, { draft: 22, target: 0 }, { draft: 18, target
   'draft $draft real SDK pages preserve reference for indexed Object $target and stage early successor data+FIN before OK', async ({ draft, target }) => {
   const f = fixture(false, false, 'locmaf', { objectId: BigInt(target), mediaPts: 4000 + target * 2000, targetMs: 5000 + target * 1500 }), { a, b } = createLoopback();
   const client = new MoqtConnection(draft), server = new MoqtConnection(draft, { role: 'server' });
+  server.onFetch = () => {};
   const generic = vi.fn(), errors: string[] = [], pages = new Map<bigint, ReturnType<typeof f.page>>();
   client.onObject = generic; client.onError = server.onError = error => { errors.push(error.message); };
   client.onMessage = message => {

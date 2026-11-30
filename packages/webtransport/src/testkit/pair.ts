@@ -68,6 +68,17 @@ export async function connectedPair(
   const { a, b } = createLoopback(opts.faults ?? {});
   const client = new MoqtConnection(version, opts.clientOptions);
   const server = new MoqtConnection(version, { role: 'server', ...(opts.serverOptions ?? {}) });
+  // Tests drive replies explicitly after observing admission. Register handlers
+  // so those requests remain pending until the test accepts, rejects or cancels.
+  // Tests of an absent handler must delete the corresponding hook.
+  for (const endpoint of [client, server]) {
+    endpoint.onSubscribe = () => {};
+    endpoint.onPublish = () => {};
+    endpoint.onFetch = () => {};
+    endpoint.onTrackStatus = () => {};
+    endpoint.onSubscribeNamespace = () => {};
+    endpoint.onSubscribeTracks = () => {};
+  }
   const errors: Error[] = [];
   client.onError = (e) => errors.push(e);
   server.onError = (e) => errors.push(e);

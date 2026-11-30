@@ -342,6 +342,8 @@ async function connectAdapter(
   mock: MockTransport,
 ): Promise<MoqtConnection> {
   const adapter = new MoqtConnection();
+  adapter.onSubscribe = () => {};
+  adapter.onFetch = () => {};
   const connectPromise = adapter.connect(mock.transport);
   await flush();
   mock.pushControlBytes(encodeServerSetup());
@@ -361,6 +363,8 @@ async function connectPublisherWithAlias(
   alias: bigint,
 ): Promise<MoqtConnection> {
   const adapter = new MoqtConnection();
+  adapter.onSubscribe = () => {};
+  adapter.onFetch = () => {};
   const connectPromise = adapter.connect(mock.transport, { maxRequestId: varint(100) });
   await flush();
   mock.pushControlBytes(encodeServerSetup());
@@ -4061,6 +4065,7 @@ describe('MoqtConnection draft-14', () => {
   it('draft-16: a SUBSCRIBE_OK crossing a §5.1 cancellation is ignored (not delivered, no session close)', async () => {
     const mock = createMockTransport();
     const adapter = new MoqtConnection(16);
+    adapter.onPublish = () => {};
     const connectP = adapter.connect(mock.transport, { maxRequestId: varint(100) }); // grant peer credit
     await flush();
     mock.pushControlBytes(encodeServerSetup());
@@ -4168,6 +4173,7 @@ describe('MoqtConnection draft-14', () => {
   it('draft-16: a crossed REQUEST_ERROR is suppressed from onMessage but present on qlog', async () => {
     const mock = createMockTransport();
     const adapter = new MoqtConnection(16);
+    adapter.onPublish = () => {};
     const connectP = adapter.connect(mock.transport, { maxRequestId: varint(100) });
     await flush();
     mock.pushControlBytes(encodeServerSetup());
@@ -4634,6 +4640,7 @@ describe('MoqtConnection draft-14', () => {
       mock: MockTransport,
     ): Promise<MoqtConnection> {
       const adapter = new MoqtConnection();
+      adapter.onSubscribe = () => {};
       const connectPromise = adapter.connect(mock.transport, {
         maxRequestId: varint(100),
       });
@@ -4785,6 +4792,7 @@ describe('MoqtConnection draft-14', () => {
         // so the close must be issued synchronously, before the rollback await.
         const mock = createMockTransport();
         const adapter = new MoqtConnection();
+        adapter.onSubscribe = () => {};
         const connectPromise = adapter.connect(mock.transport, { maxRequestId: varint(100) });
         await flush();
         mock.pushControlBytes(encodeServerSetup());
@@ -4824,6 +4832,7 @@ describe('MoqtConnection draft-14', () => {
         // live routing may survive.
         const mock = createMockTransport();
         const adapter = new MoqtConnection();
+        adapter.onSubscribe = () => {};
         const connectPromise = adapter.connect(mock.transport, { maxRequestId: varint(100) });
         await flush();
         mock.pushControlBytes(encodeServerSetup());
