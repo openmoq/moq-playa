@@ -183,6 +183,9 @@ export class CmafAssembler {
   /** Tracks (media type and tagged identity) already warned about non-media drops. */
   private readonly droppedNonMediaWarned = new Set<string>();
 
+  /** Whether a failed RASL strip has been warned about. */
+  private raslStripFailedWarned = false;
+
   /** Per-track rebase epoch (in that track's timescale units). */
   private videoEpoch: bigint | null = null;
   /** Whether the retained video epoch has known, rescalable tick units. */
@@ -805,6 +808,14 @@ export class CmafAssembler {
     const rewritten = rewriteFragmentDropSamples(
       segment, shouldDrop, this.videoTrex ?? undefined,
     );
+    // The rewriter found RASL samples to drop but could not write the new
+    // fragment, for example because a duration does not fit its field. The
+    // original fragment goes through with the RASL samples, so warn once.
+    if (rewritten === null && sawRasl && !this.raslStripFailedWarned) {
+      this.raslStripFailedWarned = true;
+      console.warn('[CMAF] could not strip RASL samples from a video fragment; '
+        + 'appending it unchanged');
+    }
     // Defensive: only return rewritten when both pattern conditions
     // matched. If first sample wasn't CRA, no RASLs got dropped, so
     // rewriter would have returned null anyway — but check explicitly.

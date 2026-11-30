@@ -167,8 +167,8 @@ importers:
         specifier: workspace:*
         version: link:../webtransport
       '@svta/cml-iso-bmff':
-        specifier: ^2.0.0
-        version: 2.0.0(@svta/cml-utils@1.8.0)
+        specifier: ^2.1.0
+        version: 2.1.0(@svta/cml-utils@1.8.0)
       '@svta/cml-utils':
         specifier: ^1.8.0
         version: 1.8.0
@@ -275,8 +275,8 @@ importers:
   packages/locmaf:
     dependencies:
       '@svta/cml-iso-bmff':
-        specifier: ^2.0.0
-        version: 2.0.0(@svta/cml-utils@1.8.0)
+        specifier: ^2.1.0
+        version: 2.1.0(@svta/cml-utils@1.8.0)
       '@svta/cml-utils':
         specifier: ^1.8.0
         version: 1.8.0
@@ -689,8 +689,8 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@svta/cml-iso-bmff@2.0.0':
-    resolution: {integrity: sha512-qPcEx9bGBzQS+XCzTj8s2hwML9sGA+WJzWYhkYY8FEtrVrZH/tuEtkxs2YE4llYqlL9BMXUexQOXp+ExwJ5pPA==}
+  '@svta/cml-iso-bmff@2.1.0':
+    resolution: {integrity: sha512-Rpl14q6MFInxOsKvWnkHMcSMzVZiS+Kk5X2mui/1TJaiv/izYm+8rT3oQ1g1w7Evzmg5nq0QOkfO0TxTrYBDEw==}
     engines: {node: '>=20'}
     peerDependencies:
       '@svta/cml-utils': ^1.8.0
@@ -1586,7 +1586,7 @@ snapshots:
   '@rollup/rollup-win32-x64-msvc@4.59.0':
     optional: true
 
-  '@svta/cml-iso-bmff@2.0.0(@svta/cml-utils@1.8.0)':
+  '@svta/cml-iso-bmff@2.1.0(@svta/cml-utils@1.8.0)':
     dependencies:
       '@svta/cml-utils': 1.8.0
 

@@ -87,7 +87,9 @@ function readFields<T>(
 ): T {
     try {
         return reader(createIsoBoxReadCursor(buf.subarray(box.contentStart, box.end)));
-    } catch {
+    } catch (error) {
+        // Any other error is a defect, not a malformed Header.
+        if (!(error instanceof RangeError)) throw error;
         throw new LocmafFormatError(section, box.start, `'${box.type}' box too short for its fields`);
     }
 }
@@ -129,7 +131,7 @@ export function parseLocmafTrackContext(init: Uint8Array, budget?: LocmafReadBud
 
     const tkhd = need(findChild(init, trak.contentStart, trak.end, 'tkhd', SECTION, budget), 'tkhd', trak.start);
     // track_ID is read at its fixed offset rather than through CML's readTkhd,
-    // which needs the whole 80/92-byte box: a Header whose tkhd stops after
+    // which needs the whole 92-byte or 104-byte box: a Header whose tkhd stops after
     // track_ID is still usable, and reconstruction needs nothing past it.
     const tkhdV1 = init[tkhd.contentStart] === 1;
     requireContent(tkhd, tkhdV1 ? 24 : 16);

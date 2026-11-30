@@ -49,7 +49,7 @@
     "build:browser": "tsup"
   },
   "dependencies": {
-    "@svta/cml-iso-bmff": "^2.0.0",
+    "@svta/cml-iso-bmff": "^2.1.0",
     "@svta/cml-utils": "^1.8.0"
   }
 }

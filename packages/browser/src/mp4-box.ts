@@ -7,20 +7,29 @@
  *
  * Box structure and field parsing is delegated to `@svta/cml-iso-bmff`
  * version 2: boxes are located with its read cursor (`seekIsoBox`,
- * `iterateChildBoxes`) and their fields are read with the tfhd/tfdt/trun/trex/mdhd/
- * hdlr/tkhd readers. The cursor carries each box's byte range, and the
+ * `iterateChildBoxes`) and their fields are read with the tfhd/tfdt/trun/trex/mdhd
+ * readers. The cursor carries each box's byte range, and the
  * `readInt64AsBigInt` option keeps `tfdt.baseMediaDecodeTime` an exact
- * `bigint`. What stays local is Playa policy, not parsing:
+ * `bigint`. The two validators, `readSegmentTimeRanges` and
+ * `readFirstSamplePresentationTime`, create their cursor with the
+ * `truncated: 'throw'` option of version 2.1, so a box with a size below its
+ * header size, or past the end of its parent, is an error and not the end of
+ * the walk. What stays local is Playa policy, not parsing:
  *
  *   - Top-level segment framing (`readSegmentTimeRanges`, `peekSegmentMetadata`,
- *     `locateMoofMdat`) keeps the tolerant walk that clamps an overrunning
- *     top-level moof to the buffer (the conformance corpus pins that
- *     behaviour), whereas CML stops before a box that overruns its container.
+ *     `locateMoofMdat`) is a local walk. `readSegmentTimeRanges` clamps an
+ *     overrunning top-level moof to the buffer (the conformance corpus pins
+ *     that behaviour), whereas CML stops before a box that overruns its
+ *     container.
  *   - `readFirstSamplePresentationTime` is an exact-layout validator. CML
  *     walks the boxes and reads the tfhd and tfdt fields. The strict rules
  *     (one moof, one traf, known versions and flags, exact box sizes, no
  *     `size == 0` or largesize header) are checks on the cursor positions and
  *     on the fields that CML returns.
+ *   - The init segment filter reads hdlr.handler_type, tkhd.track_ID and
+ *     trex.track_ID at their fixed offsets. CML's `readHdlr`, `readTkhd` and
+ *     `readTrex` need the whole box, and a short box in a trak that is
+ *     dropped must not stop the filter.
  *   - `trun` is read through a guard that caps `sample_count`. CML's `readTrun`
  *     already rejects a count whose sample records do not fit the box.
  *   - Sample resolution uses CML's `resolveTrunSamples` with Playa's policy
@@ -33,9 +42,11 @@
  *   - The tfdt patch writes one field in place through the cursor's `view`.
  *   - The HEVC NAL helpers are codec-layer, not ISO BMFF.
  *
- * Every function is TOTAL: malformed input yields null/empty, never a throw.
- * CML's readers throw (RangeError) on a box too short for its fields, so each
- * parse is wrapped and a thrown error is treated as "malformed".
+ * Malformed input yields null/empty, never a throw. CML's readers throw a
+ * RangeError on a box too short for its fields, so each parse is wrapped and
+ * a RangeError is treated as "malformed". Any other error is a defect and is
+ * rethrown. `patchBaseMediaDecodeTime` throws a RangeError for a value that
+ * does not fit the tfdt version: that is a caller error, not malformed input.
  *
  * @see ISO/IEC 14496-12 (ISO Base Media File Format)
  * @module
@@ -47,12 +58,10 @@ import {
   createIsoBoxWriteCursor,
   endIsoBox,
   iterateChildBoxes,
-  readHdlr,
   readInt64AsBigInt,
   readMdhd,
   readTfdt,
   readTfhd,
-  readTkhd,
   readTrex,
   readTrun,
   readTrunTotals,
@@ -118,11 +127,29 @@ type BoxCursor = IsoBoxReadCursor<bigint>;
 type TfhdBox = TrackFragmentHeaderBox<bigint>;
 type TfdtBox = TrackFragmentBaseMediaDecodeTimeBox<bigint>;
 
-/** A cursor at the first byte of `data`. */
-function cursorOver(data: Uint8Array): BoxCursor {
-  return createIsoBoxReadCursor(data, { int64: readInt64AsBigInt });
+/**
+ * What a CML walk does before a truncated box: a box with a size below its
+ * header size, or a size past the end of its parent. With `'stop'`, the walk
+ * ends with no error. With `'throw'`, the walk throws a RangeError.
+ */
+type Truncated = 'stop' | 'throw';
+
+/**
+ * A cursor at the first byte of `data`. Every cursor that a walk creates from
+ * it has the same `truncated` option.
+ */
+function cursorOver(data: Uint8Array, truncated: Truncated = 'stop'): BoxCursor {
+  return createIsoBoxReadCursor(data, { int64: readInt64AsBigInt, truncated });
 }
 
+/**
+ * Rethrow `error` unless it is a RangeError. CML throws a RangeError for
+ * malformed data, so any other error is a defect, and a caller must not
+ * report it as malformed input.
+ */
+function rethrowUnlessRangeError(error: unknown): asserts error is RangeError {
+  if (!(error instanceof RangeError)) throw error;
+}
 
 /** The bytes of a box (header included) as a view into the cursor's buffer. */
 function boxBytes(box: BoxCursor): Uint8Array {
@@ -239,53 +266,91 @@ interface TrafBoxes<T> {
 /**
  * Read the first tfhd, the first tfdt and every trun of every traf in a moof
  * (header included). `readTrunBox` reads each trun, so a caller that needs
- * only durations does not pay for one object per sample. The moof's declared size is not consulted: its children are read
- * from byte 8 to the end of `moof`, so the caller passes a moof it has
- * already bounded.
+ * only durations does not pay for one object per sample. The moof's declared
+ * size is not consulted: its children are read from byte 8 to the end of
+ * `moof`, so the caller passes a moof it has already bounded.
  *
- * Returns null when one of those boxes is too short for its fields (CML
- * throws), a tfdt has an unsupported version, or a trun fails the guard. A
- * child whose declared size overruns its parent ends that parent's walk
- * without an error.
+ * With `truncated: 'stop'`, a truncated child of the moof or of a traf ends
+ * the walk of that list without an error. With `'throw'`, it is an error.
+ *
+ * @throws RangeError when one of those boxes is too short for its fields, a
+ *   tfdt has an unsupported version, a trun fails the guard, or (with
+ *   `'throw'`) the moof or a traf has a truncated child. The message names
+ *   the cause.
  */
 function readTrafs<T>(
   moof: Uint8Array,
   readTrunBox: (cursor: BoxCursor) => T,
-): TrafBoxes<T>[] | null {
-  const moofBody = cursorOver(moof);
+  truncated: Truncated,
+): TrafBoxes<T>[] {
+  const moofBody = cursorOver(moof, truncated);
   moofBody.pos = 8;
-  try {
-    return seekIsoBoxes(moofBody, ['traf']).map((traf) => {
-      const tfhd = seekIsoBox(traf, ['tfhd']);
-      const tfdt = seekIsoBox(traf, ['tfdt']);
-      return {
-        start: traf.start,
-        end: traf.end,
-        tfhd: tfhd ? locate(tfhd, readTfhd) : undefined,
-        tfdt: tfdt ? locate(tfdt, readTfdtChecked) : undefined,
-        truns: seekIsoBoxes(traf, ['trun']).map((trun) => locate(trun, readTrunBox)),
-      };
-    });
-  } catch {
-    return null;
-  }
+  return seekIsoBoxes(moofBody, ['traf']).map((traf) => {
+    const tfhd = seekIsoBox(traf, ['tfhd']);
+    const tfdt = seekIsoBox(traf, ['tfdt']);
+    return {
+      start: traf.start,
+      end: traf.end,
+      tfhd: tfhd ? locate(tfhd, readTfhd) : undefined,
+      tfdt: tfdt ? locate(tfdt, readTfdtChecked) : undefined,
+      // seekIsoBoxes reads every child of the traf, so with 'throw' it checks
+      // the whole list. seekIsoBox above stops at the first match.
+      truns: seekIsoBoxes(traf, ['trun']).map((trun) => locate(trun, readTrunBox)),
+    };
+  });
 }
 
 // ─── Init segment filtering ─────────────────────────────────────────
 
+/** Read a four-character code at the cursor's position and move past it. */
+function readFourCc(cursor: BoxCursor): string {
+  const code = readUint32(cursor);
+  return String.fromCharCode(code >>> 24, (code >>> 16) & 0xff, (code >>> 8) & 0xff, code & 0xff);
+}
+
 /**
- * Find the handler type (first mdia → first hdlr → handler_type) inside a trak.
- * Returns 'vide', 'soun', or null.
+ * The handler_type of the first hdlr in a mdia of a trak, or null for a trak
+ * with no hdlr or an hdlr too short for the field.
+ *
+ * The field is read at its fixed offset: version(1) + flags(3) +
+ * pre_defined(4) + handler_type(4). CML's `readHdlr` also reads the
+ * reserved fields and the name, so it rejects a short hdlr that has the
+ * handler_type.
  */
 function trakHandlerType(trak: BoxCursor): string | null {
   const hdlr = seekIsoBox(trak, ['mdia', 'hdlr']);
-  return hdlr ? readHdlr(hdlr).handlerType : null;
+  if (!hdlr || hdlr.end - hdlr.pos < 12) return null;
+  hdlr.pos += 8;
+  return readFourCc(hdlr);
 }
 
-/** Get track_id from the first tkhd inside a trak. */
+/**
+ * The track_ID of the first tkhd in a trak, or null for a trak with no tkhd or
+ * a tkhd too short for the field.
+ *
+ * The field is read at its fixed offset: version(1) + flags(3) +
+ * creation_time and modification_time (4 bytes each for version 0, 8 for
+ * version 1) + track_ID(4). CML's `readTkhd` needs the whole 92-byte or
+ * 104-byte box.
+ */
 function trakTrackId(trak: BoxCursor): number | null {
   const tkhd = seekIsoBox(trak, ['tkhd']);
-  return tkhd ? readTkhd(tkhd).trackId : null;
+  if (!tkhd || tkhd.pos === tkhd.end) return null;
+  const version = readUint8(tkhd);
+  const fields = 3 + (version === 1 ? 16 : 8);
+  if (tkhd.end - tkhd.pos < fields + 4) return null;
+  tkhd.pos += fields;
+  return readUint32(tkhd);
+}
+
+/**
+ * The track_ID of a trex, or null for a trex too short for the field:
+ * version(1) + flags(3) + track_ID(4).
+ */
+function trexTrackId(trex: BoxCursor): number | null {
+  if (trex.end - trex.pos < 8) return null;
+  trex.pos += 4;
+  return readUint32(trex);
 }
 
 /** Build a box from a type string and the parts of its body. Only tests call it. */
@@ -303,41 +368,41 @@ export function buildBox(type: string, children: Uint8Array[]): Uint8Array {
  * the given handler type. MSE rejects moovs with non-matching traks.
  *
  * The moov and its mvex are rebuilt with CML's writer: the other traks and
- * their trex boxes are dropped and every other child is copied unchanged.
+ * their trex boxes are dropped and every other child is copied unchanged. A
+ * trak with no readable handler_type is dropped, and so is a trex with no
+ * readable track_ID.
  *
- * Returns the input unchanged when it has no moov, a single trak, no trak of
- * the handler, or an hdlr, tkhd or trex too short for its fields.
+ * Returns the input unchanged when it has no moov, a single trak, or no trak
+ * of the handler with a readable track_ID.
  */
 export function filterInitSegment(initData: Uint8Array, keepHandler: 'vide' | 'soun'): Uint8Array {
-  try {
-    const moov = seekIsoBox(cursorOver(initData), ['moov']);
-    if (!moov) return initData;
+  const moov = seekIsoBox(cursorOver(initData), ['moov']);
+  if (!moov) return initData;
 
-    const traks = seekIsoBoxes(moov, ['trak']);
-    const kept = traks.filter((trak) => trakHandlerType(trak) === keepHandler);
-    let keepTrackId: number | null = null;
-    for (const trak of kept) keepTrackId = trakTrackId(trak);
-    if (traks.length <= 1 || keepTrackId === null) return initData;
+  // The field reads check the size of each box first, so a short hdlr, tkhd
+  // or trex gives null and does not stop the filter.
+  const traks = seekIsoBoxes(moov, ['trak']);
+  const kept = traks.filter((trak) => trakHandlerType(trak) === keepHandler);
+  let keepTrackId: number | null = null;
+  for (const trak of kept) keepTrackId = trakTrackId(trak);
+  if (traks.length <= 1 || keepTrackId === null) return initData;
 
-    const keptStarts = new Set(kept.map((trak) => trak.start));
-    const boxes = editChildBoxes(moov, (type, child) => {
-      if (type === 'trak') return keptStarts.has(child.start) ? undefined : null;
-      if (type !== 'mvex') return undefined;
-      return {
-        type,
-        boxes: editChildBoxes(child, (childType, trex) =>
-          childType === 'trex' && readTrex(trex).trackId !== keepTrackId ? null : undefined),
-      };
-    });
+  const keptStarts = new Set(kept.map((trak) => trak.start));
+  const boxes = editChildBoxes(moov, (type, child) => {
+    if (type === 'trak') return keptStarts.has(child.start) ? undefined : null;
+    if (type !== 'mvex') return undefined;
+    return {
+      type,
+      boxes: editChildBoxes(child, (childType, trex) =>
+        childType === 'trex' && trexTrackId(trex) !== keepTrackId ? null : undefined),
+    };
+  });
 
-    return writeIsoBoxes([
-      initData.subarray(0, moov.start),
-      { type: 'moov', boxes },
-      initData.subarray(moov.end),
-    ]);
-  } catch {
-    return initData;
-  }
+  return writeIsoBoxes([
+    initData.subarray(0, moov.start),
+    { type: 'moov', boxes },
+    initData.subarray(moov.end),
+  ]);
 }
 
 /** Debug: list top-level box types and sizes. */
@@ -359,7 +424,8 @@ export function describeBoxes(data: Uint8Array): string {
 // ─── tfdt helpers (for CMAF segment assembler) ──────────────────────
 
 /**
- * Parse a whole moof (header included) and locate the tfdt of its first traf.
+ * Parse a whole moof (header included) and locate the first tfdt of the first
+ * traf that has one.
  *
  * The top-level moof must itself be fully present: a moof declaring more bytes
  * than the buffer holds is truncated and is rejected here rather than parsed
@@ -371,15 +437,16 @@ function locateTfdt(moof: Uint8Array): Located<TfdtBox> | null {
   if (moof.byteLength < 8 || boxType(moof, 0) !== 'moof') return null;
   const moofSize = boxSize(moof, 0);
   if (moofSize < 8 || moofSize > moof.byteLength) return null;
-  // Seek straight to the tfdt of the first traf. No other box is read, so the
-  // cost does not grow with the number of samples in the trun.
+  // Seek straight to the tfdt. seekIsoBox moves on to the next traf when a
+  // traf has no tfdt. No other box is read, so the cost does not grow with
+  // the number of samples in the trun.
   const moofBody = cursorOver(moof.subarray(0, moofSize));
   moofBody.pos = 8;
   try {
-    const traf = seekIsoBox(moofBody, ['traf']);
-    const tfdt = traf && seekIsoBox(traf, ['tfdt']);
+    const tfdt = seekIsoBox(moofBody, ['traf', 'tfdt']);
     return tfdt ? locate(tfdt, readTfdtChecked) : null;
-  } catch {
+  } catch (error) {
+    rethrowUnlessRangeError(error);
     return null;
   }
 }
@@ -416,24 +483,24 @@ function hasSize32(box: BoxCursor): boolean {
 }
 
 /**
- * The single child box of `type` in a child list that ends exactly at the end
- * of `parent`. Returns null when there is no such child or more than one, when
- * any child has a `size == 0` or `size == 1` header, and when the children do
- * not cover the parent. CML's walk stops before a box that overruns its
- * parent, a size below the header size, or a partial header, so in each of
- * those cases the last child ends before the parent does.
+ * The single child box of `type` in the child list of `parent`. Returns null
+ * when there is no such child or more than one, and when any child has a
+ * `size == 0` or `size == 1` header.
+ *
+ * `parent` must have the `truncated: 'throw'` option. The walk then throws
+ * when the children do not end exactly at the end of `parent`: a box that
+ * overruns `parent`, a size below the header size, or 1 to 7 bytes after the
+ * last child.
  */
 function onlyChild(parent: BoxCursor, type: string): BoxCursor | null {
   let found: BoxCursor | null = null;
-  let end = parent.pos;
   for (const [childType, child] of iterateChildBoxes(parent)) {
     if (!hasSize32(child)) return null;
-    end = child.end;
     if (childType !== type) continue;
     if (found) return null;
     found = child;
   }
-  return end === parent.end ? found : null;
+  return found;
 }
 
 /**
@@ -444,24 +511,24 @@ function onlyChild(parent: BoxCursor, type: string): BoxCursor | null {
  *
  * This is an exact-layout validator on CML's read cursor. The cursor bounds
  * every box to its parent, and the tfhd and tfdt fields come from CML's
- * readers. The strict rules are checks on what the cursor and the readers
- * return: {@link onlyChild} and {@link hasSize32} for the box structure, the
- * version and flags of each box, and `pos === end` after a reader, which holds
- * only when the box has exactly the size its version and flags imply.
+ * readers. With the `truncated: 'throw'` option, every walk throws unless the
+ * children of a box end exactly at the end of the box. The other strict rules
+ * are checks on what the cursor and the readers return: {@link onlyChild} and
+ * {@link hasSize32} for the box structure, the version and flags of each box,
+ * and `pos === end` after a reader, which holds only when the box has exactly
+ * the size its version and flags imply.
  */
 export function readFirstSamplePresentationTime(moof: Uint8Array): bigint | null {
   try {
-    const root = onlyChild(cursorOver(moof), 'moof');
+    const root = onlyChild(cursorOver(moof, 'throw'), 'moof');
     const traf = root && onlyChild(root, 'traf');
     if (!traf) return null;
 
     let decodeTime: bigint | null = null;
     let firstOffset: bigint | undefined;
     let hasHeader = false;
-    let end = traf.pos;
     for (const [type, box] of iterateChildBoxes(traf)) {
       if (!hasSize32(box)) return null;
-      end = box.end;
       if (type === 'tfhd') {
         if (hasHeader) return null;
         const { version, flags, trackId } = readTfhd(box);
@@ -498,10 +565,12 @@ export function readFirstSamplePresentationTime(moof: Uint8Array): bigint | null
         }
       }
     }
-    if (end !== traf.end || !hasHeader || decodeTime === null || firstOffset === undefined) return null;
+    if (!hasHeader || decodeTime === null || firstOffset === undefined) return null;
     return decodeTime + firstOffset;
-  } catch {
-    // A CML reader throws a RangeError for a field that passes the end of its box.
+  } catch (error) {
+    // A CML reader throws a RangeError for a field that passes the end of its
+    // box, and a walk throws one for a truncated box.
+    rethrowUnlessRangeError(error);
     return null;
   }
 }
@@ -624,24 +693,9 @@ const TRUN_KNOWN_FLAGS = TRUN_FLAG_DATA_OFFSET | TRUN_FLAG_FIRST_SAMPLE_FLAGS | 
  * trun leave it 0, so a trun whose only source is that 0 is unscored instead
  * of being scored as zero-length.
  *
- * @returns `{ totalDuration, sampleCount, scored }` — `scored: false`
- *          means no duration source was usable for this trun.
+ * @returns `{ totalDuration, sampleCount, scored }`. With `scored: false`, no
+ *          duration source was usable for this trun.
  */
-/**
- * Read the sample count and the summed per-sample durations of a trun with
- * CML's `readTrunTotals`, which creates no object per sample.
- * `readSegmentTimeRanges` runs on every appended fragment and needs nothing
- * else from the trun. CML rejects sample records that exceed the box, and
- * this reader applies the same count cap as {@link readTrunGuarded}.
- */
-function readTrunTotalsCapped(cursor: BoxCursor): TrackRunTotals {
-  const totals = readTrunTotals(cursor);
-  if (totals.sampleCount > MAX_TRUN_SAMPLE_COUNT) {
-    throw new RangeError(`trun sample_count ${totals.sampleCount} exceeds ${MAX_TRUN_SAMPLE_COUNT}`);
-  }
-  return totals;
-}
-
 function computeTrunDuration(
   trun: TrackRunTotals,
   tfhdDefault: number | undefined,
@@ -673,7 +727,11 @@ function computeTrunDuration(
  *
  * The top-level walk is local and tolerant: a moof whose declared size
  * overruns the payload is clamped to the bytes present (the conformance
- * corpus pins this). Its children are read with CML.
+ * corpus pins this). Its children are read with CML and the
+ * `truncated: 'throw'` option, so a truncated box in the moof or in a traf
+ * is `malformed-moof`: a size below the header size, a size past the end of
+ * the parent, or 1 to 7 bytes after the last child. A walk that stopped
+ * there would score only the truns before the truncated box.
  *
  * @param segment Payload bytes (may start with styp/sidx prefix).
  * @param trex Track's trex defaults from the init segment, if known.
@@ -709,9 +767,15 @@ export function readSegmentTimeRanges(
     const moof = segment.subarray(pos, pos + size);
     pos += size;
 
-    const trafs = readTrafs(moof, readTrunTotalsCapped);
-    if (!trafs) {
-      emit('malformed-moof', `moof at ${moofStart}: a child box is too short for its fields`);
+    let trafs: TrafBoxes<TrackRunTotals>[];
+    try {
+      // CML's readTrunTotals reads the sample count and the summed durations
+      // and creates no object per sample, so it needs no sample_count cap.
+      trafs = readTrafs(moof, readTrunTotals, 'throw');
+    } catch (error) {
+      rethrowUnlessRangeError(error);
+      // Positions in the message count from the first byte of the moof.
+      emit('malformed-moof', `moof at ${moofStart}: ${error.message}`);
       continue;
     }
 
@@ -776,26 +840,29 @@ export function readSegmentTimeRanges(
  * Read trex defaults for every track declared in an init segment's
  * moov → mvex → trex chain.
  *
- * @returns Map keyed by track_id. Empty if no mvex present, or if the init is
- *          malformed (a box too short for its fields, or a trex declaring a
- *          size past its mvex, is never read from a following sibling).
+ * A trex too short for its fields is skipped, and the other trex boxes are
+ * kept. A trex declaring a size past its mvex ends the walk of that mvex, so
+ * its fields are never read from a following sibling.
+ *
+ * @returns Map keyed by track_id. Empty if no mvex is present.
  */
 export function readTrexDefaults(initSegment: Uint8Array): Map<number, TrexDefaults> {
   const result = new Map<number, TrexDefaults>();
-  try {
-    for (const trexBox of seekIsoBoxes(cursorOver(initSegment), ['moov', 'mvex', 'trex'])) {
-      const trex = readTrex(trexBox);
-      result.set(trex.trackId, {
-        trackId: trex.trackId,
-        defaultSampleDuration: trex.defaultSampleDuration,
-        defaultSampleSize: trex.defaultSampleSize,
-        defaultSampleFlags: trex.defaultSampleFlags,
-      });
+  for (const trexBox of seekIsoBoxes(cursorOver(initSegment), ['moov', 'mvex', 'trex'])) {
+    let trex: ReturnType<typeof readTrex>;
+    try {
+      trex = readTrex(trexBox);
+    } catch (error) {
+      rethrowUnlessRangeError(error);
+      continue;
     }
-  } catch {
-    return new Map();
+    result.set(trex.trackId, {
+      trackId: trex.trackId,
+      defaultSampleDuration: trex.defaultSampleDuration,
+      defaultSampleSize: trex.defaultSampleSize,
+      defaultSampleFlags: trex.defaultSampleFlags,
+    });
   }
-
   return result;
 }
 
@@ -817,10 +884,10 @@ export function readMdhdTimescale(initSegment: Uint8Array): number | null {
     const mdhd = readMdhd(mdhdBox);
     if (mdhd.version !== 0 && mdhd.version !== 1) return null;
     return mdhd.timescale === 0 ? null : mdhd.timescale;
-  } catch {
+  } catch (error) {
+    rethrowUnlessRangeError(error);
     return null;
   }
-  return null;
 }
 
 /**
@@ -966,7 +1033,8 @@ function readSingleBox<B>(box: Uint8Array, type: string, reader: (cursor: BoxCur
   if (first?.[0] !== type) return undefined;
   try {
     return reader(first[1]);
-  } catch {
+  } catch (error) {
+    rethrowUnlessRangeError(error);
     return undefined;
   }
 }
@@ -1124,8 +1192,16 @@ function locateTrafBoxes(moof: Uint8Array): {
   trun: TrunBox; trunOffset: number; trunSize: number;
 } | null {
   if (moof.byteLength < 8) return null;
-  const trafs = readTrafs(moof, readTrunGuarded);
-  if (!trafs || trafs.length !== 1) return null;
+  // The rewriter copies bytes that are not a complete box, so a truncated box
+  // ends the walk with no error.
+  let trafs: TrafBoxes<TrunBox>[];
+  try {
+    trafs = readTrafs(moof, readTrunGuarded, 'stop');
+  } catch (error) {
+    rethrowUnlessRangeError(error);
+    return null;
+  }
+  if (trafs.length !== 1) return null;
   const traf = trafs[0]!;
 
   const { tfhd, truns } = traf;
@@ -1265,8 +1341,9 @@ export function rewriteFragmentDropSamples(
     // The buffer has the exact output size. A different size would mean that
     // the rebuild did not reproduce the moof, so no fragment is returned.
     return cursor.pos === size ? cursor.bytes : null;
-  } catch {
+  } catch (error) {
     // A value does not fit its field, such as a duration above 2^32 - 1.
+    rethrowUnlessRangeError(error);
     return null;
   }
 }
