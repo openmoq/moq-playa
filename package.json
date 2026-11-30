@@ -36,8 +36,6 @@
   },
   "pnpm": {
     "overrides": {
-      "@svta/cml-iso-bmff": "link:../common-media-library/libs/iso-bmff",
-      "@svta/cml-utils": "link:../common-media-library/libs/utils",
       "esbuild": "0.28.1",
       "fast-uri": "3.1.6",
       "nanoid": "3.3.18",

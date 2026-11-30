@@ -11,18 +11,8 @@ every dependency `noExternal`, so the CML code is bundled into `dist/browser`.
 The root `NOTICE` file carries the attribution that the Apache-2.0 license
 requires.
 
-Versions adopted: `cml-iso-bmff` 2.0.0 and `cml-utils` 1.8.0. `cml-iso-bmff`
-comes from the `feat/iso-bmff-v2` branch at commit `86acdb3`.
-
-`cml-iso-bmff` 2.0.0 is not published yet. Until it is, the root
-`package.json` has `pnpm.overrides` that link `@svta/cml-iso-bmff` and
-`@svta/cml-utils` to a checkout of the `feat/iso-bmff-v2` branch of
-`common-media-library`, cloned next to this repository
-(`../common-media-library`) and built there with `npm ci` and
-`npm run build`. `cml-utils` is linked too because a linked package resolves
-its own peers inside the checkout, and a second copy of `cml-utils` next to
-the registry copy breaks module loading in vitest. Once 2.0.0 is published,
-remove the overrides and regenerate the lockfile.
+Versions adopted: `cml-iso-bmff` 2.0.0 and `cml-utils` 1.8.0, both from the
+npm registry.
 
 ---
 
