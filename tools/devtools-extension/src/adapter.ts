@@ -113,7 +113,7 @@ function reportFields(entry: F<'stats_report'>['entries'][number]): StatsEntryVi
     const key = field.split('.').at(-1)!;
     const epoch = ['timestamp', 'connectionStatsReadMs', 'lastObjectReceivedMs'].includes(key);
     const ms = key.endsWith('Ms') || ['smoothedRtt', 'minRtt', 'rttVariation'].includes(key);
-    const seconds = key === 'videoBufferDepth' || (entry.type === 'audio-context' && key !== 'underrunEvents' && typeof value === 'number' && !epoch);
+    const seconds = ['videoBufferDepth', 'totalFreezesDuration', 'totalPausesDuration'].includes(key) || (entry.type === 'audio-context' && key !== 'underrunEvents' && typeof value === 'number' && !epoch);
     const identity = /^(draft|code|requestId|trackAlias|groupId|objectId|errorCode|terminationCode)$/.test(key);
     const count = typeof value === 'number' && !identity || key === 'groupsBehind';
     const breakdown = /^(requests|datagrams|subgroupStreamResetsByCode|qualitySwitchCountByDirection|qualitySwitchCountByReason)\./.test(field);

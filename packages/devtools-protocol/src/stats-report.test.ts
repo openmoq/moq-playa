@@ -38,3 +38,11 @@ describe('stats report facts', () => {
     }
   });
 });
+
+it('accepts display counts and fractional seconds while omitting invalid values', () => {
+  const base = { id: 'video', type: 'video-playout', timestamp: 1 };
+  const valid = { ...base, freezeCount: 2, totalFreezesDuration: .25, pauseCount: 1, totalPausesDuration: 5.1 };
+  expect(projectObservation(observation([valid]))).toEqual(observation([valid]));
+  expect(projectObservation(observation([{ ...base, freezeCount: 1.5, totalFreezesDuration: -1,
+    pauseCount: -1, totalPausesDuration: Infinity }])).fact).toEqual({ kind: 'stats_report', entries: [base], omitted: 4 });
+});

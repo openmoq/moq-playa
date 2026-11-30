@@ -171,3 +171,12 @@ it('rounds the displayed bitrate window without rounding the rate interval', () 
   expect(spark?.definition).toContain('(1000 ms window)');
   expect(spark?.definition).toContain(`exact ${16000000 / (2000.4 - 1000)} bps`);
 });
+
+it('shows display interruption counts and durations in seconds', () => {
+  const vm = apply(new ProtocolSource(() => {}), [{ id: 'video', type: 'video-playout', timestamp: 1,
+    freezeCount: 2, totalFreezesDuration: .25, pauseCount: 1, totalPausesDuration: 5.1 }]);
+  for (const [field, value, unit] of [['freezeCount', '2', 'count'], ['totalFreezesDuration', '0.25', 's'],
+    ['pauseCount', '1', 'count'], ['totalPausesDuration', '5.1', 's']]) {
+    expect(vm.stats[0]?.fields).toContainEqual({ field, value, unit });
+  }
+});
