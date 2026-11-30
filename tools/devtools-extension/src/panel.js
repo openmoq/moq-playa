@@ -239,6 +239,23 @@ function renderList(parent, nextNodes) {
   });
   listNodes.set(parent, nodes);
 }
+function renderStats(entries) {
+  const nodes = entries.map(entry => {
+    const section = el('section', 'statsEntry');
+    section.append(el('h4', '', `${entry.type} · ${entry.id}`));
+    const table = el('table', 'mono');
+    const header = el('tr');
+    for (const name of ['field', 'value', 'unit']) header.append(el('th', '', name));
+    table.append(header);
+    for (const field of entry.fields) {
+      const row = el('tr');
+      for (const value of [field.field, field.value, field.unit]) row.append(el('td', '', value));
+      table.append(row);
+    }
+    section.append(table); return section;
+  });
+  $('statsReport').replaceChildren(...(nodes.length ? nodes : [el('span', 'na', 'No stats report received.')]));
+}
 function render() {
   // Keep applying and acknowledging observations while hidden; the next shown host state paints the latest VM.
   // Losing the owner must still clear the live indicator, since that port can no longer send a shown state.
@@ -444,6 +461,8 @@ function render() {
     if (openKeys.has(d.dataset.key)) d.open = true;
     if (focusedKey === d.dataset.key) d.querySelector('summary')?.focus({ preventScroll: true });   // keep focus, never scroll the reader back
   }
+
+  renderStats(vm.stats ?? []);
 
   // coalesced events
   $('events').replaceChildren(...vm.events.map(e => {

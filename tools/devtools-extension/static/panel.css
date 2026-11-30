@@ -190,3 +190,11 @@ h4 { margin: 0; font: 500 11px var(--sans); color: var(--dim); text-transform: u
   .right { order: 3; }
   .selected { grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); column-gap: 16px; }
 }
+
+.report { padding: 12px; border-top: 1px solid var(--line2); }
+.statsEntry { margin: 12px 0; overflow-wrap: anywhere; }
+.statsEntry table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.statsEntry th, .statsEntry td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--line2); vertical-align: top; }
+.statsEntry th:last-child, .statsEntry td:last-child { width: 70px; }
+
+.statsEntry h4 { text-transform: none; }
