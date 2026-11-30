@@ -1,3 +1,4 @@
+import { VideoFrameIntervals } from './video-frame-intervals.js';
 /**
  * MseMediaSource — native MSE append scheduling for CMAF playback.
  *
@@ -994,6 +995,47 @@ export class MseMediaSource implements MediaSourceLike {
     if (this.debug) console.warn(msg, ...args);
   }
 
+  private frameIntervals: VideoFrameIntervals | undefined;
+  private frameCallback: number | undefined;
+  private presentedFrames: number | undefined;
+  get freezeCount(): number | undefined { return this.frameIntervals?.freezeCount; }
+  get totalFreezesDuration(): number | undefined { return this.frameIntervals?.totalFreezesDuration; }
+  get pauseCount(): number | undefined { return this.frameIntervals?.pauseCount; }
+  get totalPausesDuration(): number | undefined { return this.frameIntervals?.totalPausesDuration; }
+
+  breakVideoContinuity(): void {
+    this.frameIntervals?.breakContinuity();
+    this.presentedFrames = undefined;
+  }
+
+  private readonly updateFrameCallback = (): void => {
+    if (!this.frameIntervals) return;
+    if (this.destroyed || this.video.paused || globalThis.document?.hidden) {
+      if (this.frameCallback !== undefined) this.video.cancelVideoFrameCallback(this.frameCallback);
+      this.frameCallback = undefined;
+    } else if (this.frameCallback === undefined) {
+      this.frameCallback = this.video.requestVideoFrameCallback(this.observeVideoFrame);
+    }
+  };
+
+  private readonly observeVideoFrame: VideoFrameRequestCallback = (_now, metadata) => {
+    this.frameCallback = undefined;
+    if (this.destroyed || this.video.paused || globalThis.document?.hidden) return;
+    const previous = this.presentedFrames;
+    if (previous !== undefined && metadata.presentedFrames < previous) this.breakVideoContinuity();
+    if (previous !== metadata.presentedFrames) {
+      this.frameIntervals?.observe(metadata.presentationTime,
+        previous === undefined || metadata.presentedFrames < previous ? 1 : metadata.presentedFrames - previous);
+      this.presentedFrames = metadata.presentedFrames;
+    }
+    this.updateFrameCallback();
+  };
+
+  private readonly frameVisibilityChanged = (): void => {
+    this.breakVideoContinuity();
+    this.updateFrameCallback();
+  };
+
   constructor(videoElement: HTMLVideoElement, options: MseMediaSourceOptions = {}) {
     this.video = videoElement;
     const boundedInteger = (name: string, value: number, minimum: number): number => {
@@ -1073,6 +1115,13 @@ export class MseMediaSource implements MediaSourceLike {
     this.video.addEventListener('pause', this.handleCoveredPositionPause);
     this.video.addEventListener('timeupdate', this.handleTimeUpdate);
     this.video.addEventListener('error', this.handleVideoError);
+    if (typeof this.video.requestVideoFrameCallback === 'function') {
+      this.frameIntervals = new VideoFrameIntervals();
+      this.video.addEventListener('playing', this.updateFrameCallback);
+      this.video.addEventListener('pause', this.updateFrameCallback);
+      globalThis.document?.addEventListener('visibilitychange', this.frameVisibilityChanged);
+      this.updateFrameCallback();
+    }
 
     // ── EME / DRM setup ─────────────────────────────────────────────
     const drm = options.drmConfig;
@@ -2330,6 +2379,11 @@ export class MseMediaSource implements MediaSourceLike {
     this.diag('destroy');
     this.sampleFrameQuality();
     this.destroyed = true;
+    this.breakVideoContinuity();
+    this.updateFrameCallback();
+    this.video.removeEventListener('playing', this.updateFrameCallback);
+    this.video.removeEventListener('pause', this.updateFrameCallback);
+    globalThis.document?.removeEventListener('visibilitychange', this.frameVisibilityChanged);
     this.revokeSwitchRecovery();
     this.cancelStartup();
     if (this.wedgeTimer !== null) {
