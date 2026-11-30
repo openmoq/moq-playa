@@ -183,7 +183,18 @@ export interface VideoFrameObservation {
 }
 export type VideoFrameObserver = (event: VideoFrameObservation) => void | Promise<void>;
 
-export interface VideoRendererLike {
+/** Optional lifetime display counters. Durations use seconds; omitted means unmeasured. */
+export interface VideoPlayoutCounters {
+  readonly freezeCount?: number | undefined;
+  readonly totalFreezesDuration?: number | undefined;
+  readonly pauseCount?: number | undefined;
+  readonly totalPausesDuration?: number | undefined;
+}
+
+export interface VideoRendererLike extends VideoPlayoutCounters {
+  /** Drop display history and restart warm-up for a viewer pause or seek; preserve totals.
+   * Omit when display intervals are not measured. Flush is not a continuity break. */
+  breakVideoContinuity?(): void;
   /** Instance lifetime frames discarded as late at display time with a newer frame waiting.
    * Survives flush; omitted members contribute zero to player drop stats. */
   readonly lateFramesDiscarded?: number;
@@ -451,7 +462,10 @@ export interface MediaSeekResource {
  * @see draft-ietf-moq-cmsf-00 §3.3 (Object Packaging — moof+mdat)
  * @see draft-ietf-moq-cmsf-00 §3.5.1 (packaging: "cmaf" in catalog)
  */
-export interface MediaSourceLike {
+export interface MediaSourceLike extends VideoPlayoutCounters {
+  /** Drop display history for a viewer pause or seek; preserve totals. Recovery is not a break.
+   * Omit when display intervals are not measured. */
+  breakVideoContinuity?(): void;
   /** Instance lifetime native dropped video frames across owned element loads.
    * Absent until a quality read succeeds; unavailable values do not add to player totals. */
   readonly cumulativeDroppedVideoFrames?: number | undefined;
