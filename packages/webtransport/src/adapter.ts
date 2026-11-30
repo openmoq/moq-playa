@@ -1181,6 +1181,9 @@ export class MoqtConnection {
    * Called when a SUBSCRIBE arrives from a remote subscriber.
    * The publisher should respond via acceptSubscribe() or rejectSubscribe().
    * @see draft-ietf-moq-transport-16 §9.5
+   * If unset, an unanswered request is refused with NOT_SUPPORTED when delivered.
+   * To answer later, set this hook (even just to record the request), then use
+   * the accept or reject calls above.
    */
   onSubscribe?: (
     requestId: bigint,
@@ -1206,12 +1209,18 @@ export class MoqtConnection {
    * Called when a PUBLISH arrives on a new inbound bidi stream (draft-18 §10.10).
    * Set `publish.onObject` to receive the track's objects, then respond via
    * acceptSubscribe(publish.requestId, publish.trackAlias) / rejectSubscribe().
+   * If unset, an unanswered request is refused with NOT_SUPPORTED when delivered.
+   * To answer later, set this hook (even just to record the request), then use
+   * the accept or reject calls above.
    */
   onPublish?: (publish: IncomingPublish) => void;
 
   /**
    * Called when a FETCH arrives on a new inbound bidi stream (draft-18 §10.12).
    * Inspect the Fetch and respond via acceptFetch(requestId, …) / rejectFetch().
+   * If unset, an unanswered request is refused with NOT_SUPPORTED when delivered.
+   * To answer later, set this hook (even just to record the request), then use
+   * the accept or reject calls above.
    */
   onFetch?: (requestId: bigint, fetch: Fetch) => void;
 
@@ -1219,6 +1228,9 @@ export class MoqtConnection {
    * Called when a TRACK_STATUS arrives on a new inbound bidi stream (draft-18
    * §10.14). One-shot: respond via acceptTrackStatus(requestId, params?) /
    * rejectTrackStatus(requestId, errorCode, reason); the stream then FINs.
+   * If unset, an unanswered request is refused with NOT_SUPPORTED when delivered.
+   * To answer later, set this hook (even just to record the request), then use
+   * the accept or reject calls above.
    */
   onTrackStatus?: (requestId: bigint, msg: TrackStatus) => void;
 
@@ -1240,6 +1252,9 @@ export class MoqtConnection {
    * (draft-18 §10.18) after validation. We are the publisher — answer via
    * acceptSubscribeNamespace / rejectSubscribeNamespace, then announce matching
    * namespaces with sendNamespace / sendNamespaceDone on the same stream.
+   * If unset, an unanswered request is refused with NOT_SUPPORTED when delivered.
+   * To answer later, set this hook (even just to record the request), then use
+   * the accept or reject calls above.
    */
   onSubscribeNamespace?: (requestId: bigint, msg: SubscribeNamespace) => void;
 
@@ -1254,6 +1269,9 @@ export class MoqtConnection {
    * (draft-18 §10.19) after validation. We are the publisher — answer via
    * acceptSubscribeTracks / rejectSubscribeTracks, then optionally report
    * unservable tracks with sendPublishBlocked on the same stream.
+   * If unset, an unanswered request is refused with NOT_SUPPORTED when delivered.
+   * To answer later, set this hook (even just to record the request), then use
+   * the accept or reject calls above.
    */
   onSubscribeTracks?: (requestId: bigint, msg: SubscribeTracks) => void;
 
@@ -5639,6 +5657,7 @@ export class MoqtConnection {
     if (pubAlias !== undefined) this.removePublishAliasMember(pubAlias, requestId);
     if (ownsRoute) this.armTerminatedAlias(pubAlias, null, /* strict */ false);
     const actions = this.session.rejectSubscribe(requestId, errorCode, reason);
+    this.inboundPublishTimeouts.delete(requestId);
     if (await this.writeInboundRequestResponse(requestId, actions)) {
       // §10.8: REQUEST_ERROR is the subscription's first AND terminal response
       // — flush deferred update acknowledgements behind it, then close BOTH
@@ -7617,18 +7636,18 @@ export class MoqtConnection {
           // Fire AFTER session processing so incomingSubscriptions is populated
           // when acceptSubscribe is called (§5.1: admission = a NEW SM identity,
           // and the session did not close on this message).
-          if (message.type === 'SUBSCRIBE' && this.onSubscribe) {
+          if (message.type === 'SUBSCRIBE') {
             const sub = message as Subscribe;
             const subAfter = this.session.getIncomingSubscription(sub.requestId);
             if (subAfter !== undefined && subAfter !== subBefore
                 && this.session.state !== SessionState.CLOSED) {
-              this.onSubscribe(sub.requestId, sub.trackNamespace, sub.trackName, sub.parameters as Map<bigint, any>);
+              await this.deliverRequest(this.onSubscribe, [sub.requestId, sub.trackNamespace, sub.trackName, sub.parameters as Map<bigint, unknown>], sub.requestId, this.rejectSubscribe);
             }
           }
           // draft-14/16: an inbound PUBLISH rides the CONTROL stream — surface
           // it to the application when the session admitted it, with the same
           // alias-routed IncomingPublish handle the draft-18 path builds.
-          if (message.type === 'PUBLISH' && this.onPublish) {
+          if (message.type === 'PUBLISH') {
             const pub = message as Publish;
             if (this.session.getIncomingSubscription(pub.requestId as bigint) !== undefined
                 && this.session.state !== SessionState.CLOSED) {
@@ -7641,7 +7660,7 @@ export class MoqtConnection {
                 onSubgroupClosed: null,
               });
               this.bindPublishAlias(incoming);
-              this.onPublish(incoming);
+              await this.deliverRequest(this.onPublish, [incoming], incoming.requestId, this.rejectSubscribe);
             }
           }
           // draft-14/16: an inbound FETCH rides the CONTROL stream — surface
@@ -7678,7 +7697,7 @@ export class MoqtConnection {
                   parkedJoin = true;
                 }
               }
-              if (!parkedJoin) this.onFetch?.(fReqId, f);
+              if (!parkedJoin) await this.deliverRequest(this.onFetch, [fReqId, f], fReqId, this.rejectFetch);
             }
           }
           // §5.1.1 (draft-14/16): an inbound UNSUBSCRIBE cancels the
@@ -8354,6 +8373,29 @@ export class MoqtConnection {
     this.terminate(Number(closeAction.error), closeAction.reason ?? fallbackReason);
   }
 
+  private deliverRequest<Args extends unknown[]>(
+    handler: ((...args: Args) => void) | undefined,
+    args: Args,
+    requestId: bigint,
+    reject: (requestId: bigint, errorCode: bigint, reason: string) => Promise<void>,
+  ): void | Promise<void> {
+    if (handler) {
+      handler.apply(this, args);
+      return;
+    }
+    // An observer may already have answered or cancelled before hook delivery.
+    const pending = this.session.getIncomingSubscription(requestId)?.isPending
+      || this.session.getIncomingFetch(requestId)?.isPending
+      || this.session.getIncomingTrackStatus(requestId) !== undefined
+      || this.session.getIncomingNamespaceSubscription(requestId)?.isPending
+      || this.session.getIncomingTrackSubscription(requestId)?.state === 'pending';
+    if (!pending) return;
+    // d14/16/18 §4; d22/23 §1.6: unsupported requests get NOT_SUPPORTED (0x3).
+    // Existing rejectors select the wire response and release state; request
+    // streams also FIN (d18 §3.3.2; d22/23 §6.4.2.3), without app processing.
+    return reject.call(this, requestId, 0x3n, 'Request is not supported');
+  }
+
   /** Validate + bind an inbound PUBLISH (§10.10). */
   private async bindInboundPublish(pub: Publish, ctx: InboundRequestStreamContext): Promise<void> {
     const requestId = pub.requestId as bigint;
@@ -8399,6 +8441,7 @@ export class MoqtConnection {
     // revoke the context before publishing mutable application callbacks.
     await Promise.resolve();
     if (ctx.cancelled) return;
+    if (!this.onPublish && !this.session.getIncomingSubscription(requestId)) return;
     // §11.1: refuse an inbound PUBLISH that reuses a Track Alias still guarded by
     // a terminating prior generation — binding it would risk misdelivering an old
     // late stream to this new track. Reject with REQUEST_ERROR (not a session
@@ -8434,11 +8477,11 @@ export class MoqtConnection {
     const props = this.trackPropsOf(pub);
     const pubObj = this.trackPropMs(props, 0x02n) ?? 0;
     const pubSub = this.trackPropMs(props, 0x06n) ?? 0;
-    this.inboundPublishTimeouts.set(requestId, { obj: pubObj, sub: pubSub });
+    if (this.session.getIncomingSubscription(requestId)?.isPending) this.inboundPublishTimeouts.set(requestId, { obj: pubObj, sub: pubSub });
     this.aliasPublisherTimeout.set(pubAlias, { obj: pubObj, sub: pubSub });
     const provisional = this.combineDeliveryTimeoutMs(pubObj, pubSub, 0, 0);
     if (provisional > 0) this.aliasDeliveryTimeoutMs.set(pubAlias, provisional);
-    this.onPublish?.(incoming);
+    await this.deliverRequest(this.onPublish, [incoming], requestId, this.rejectSubscribe);
   }
 
   /**
@@ -8494,7 +8537,7 @@ export class MoqtConnection {
     if (isDraft22(this.session.draftVersion) && sub.parameters.has(FILL_PARAMETERS)) {
       if (!this.rememberInboundFill(requestId, requestId, sub.parameters)) return;
     }
-    this.onSubscribe?.(requestId, sub.trackNamespace, sub.trackName, sub.parameters as Map<bigint, unknown>);
+    await this.deliverRequest(this.onSubscribe, [requestId, sub.trackNamespace, sub.trackName, sub.parameters as Map<bigint, unknown>], requestId, this.rejectSubscribe);
   }
 
   /**
@@ -8543,7 +8586,7 @@ export class MoqtConnection {
         return;
       }
     }
-    this.onFetch?.(requestId, fetch);
+    await this.deliverRequest(this.onFetch, [requestId, fetch], requestId, this.rejectFetch);
   }
 
   /** Timeout for a parked Joining Fetch (§10.12.2 "or the request times out"). */
@@ -8596,7 +8639,13 @@ export class MoqtConnection {
           continue;
         }
       }
-      this.onFetch?.(entry.requestId, entry.fetch);
+      const handler = this.onFetch;
+      try {
+        await this.deliverRequest(handler, [entry.requestId, entry.fetch], entry.requestId, this.rejectFetch);
+      } catch (error) {
+        if (handler) throw error;
+        // The default refusal must not strand other joins if this stream is gone.
+      }
     }
   }
 
@@ -8623,7 +8672,7 @@ export class MoqtConnection {
     this.inboundRequestContexts.set(requestId, ctx);
     await this.executeActions(actions);
     if (ctx.cancelled) return;
-    this.onTrackStatus?.(requestId, ts);
+    await this.deliverRequest(this.onTrackStatus, [requestId, ts], requestId, this.rejectTrackStatus);
   }
 
   /**
@@ -8694,7 +8743,7 @@ export class MoqtConnection {
     this.inboundRequestContexts.set(requestId, ctx);
     await this.executeActions(actions); // replenish only
     if (ctx.cancelled) return;
-    this.onSubscribeNamespace?.(requestId, sn);
+    await this.deliverRequest(this.onSubscribeNamespace, [requestId, sn], requestId, this.rejectSubscribeNamespace);
   }
 
   /**
@@ -8734,7 +8783,7 @@ export class MoqtConnection {
     this.inboundRequestContexts.set(requestId, ctx);
     await this.executeActions(actions); // replenish only
     if (ctx.cancelled) return;
-    this.onSubscribeTracks?.(requestId, st);
+    await this.deliverRequest(this.onSubscribeTracks, [requestId, st], requestId, this.rejectSubscribeTracks);
   }
 
   /**
