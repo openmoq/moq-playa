@@ -23,6 +23,7 @@ const commands = {
 } as const satisfies { [K in Message['kind']]: Extract<Message, { kind: K }> };
 
 const facts = {
+  stats_report: { kind: 'stats_report', entries: [{ id: 'playback', type: 'playback', timestamp: 1, state: 'playing' }] },
   session: snapshotFixture.facts[0].fact,
   track: snapshotFixture.facts[1].fact,
   request: snapshotFixture.facts[2].fact,
