@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { chromium } from 'playwright';
+import { createNativeClick } from './native-click.mjs';
 
 const html = await readFile(new URL('../static/panel.html', import.meta.url), 'utf8');
 const css = await readFile(new URL('../static/panel.css', import.meta.url), 'utf8');
@@ -17,6 +18,21 @@ assert.ok(start >= 0 && end > start, 'instance renderer exists');
 const browser = await chromium.launch({ headless: true });
 try {
   const page = await browser.newPage();
+  // A download can click its hidden anchor both before and after native click delivery.
+  await page.setContent('<button id="button">Save</button><a id="download" download hidden></a>');
+  await page.evaluate(() => {
+    const download = () => document.getElementById('download').click();
+    document.getElementById('button').addEventListener('mousedown', download);
+    document.getElementById('button').addEventListener('click', download);
+  });
+  const session = await page.context().newCDPSession(page);
+  const click = createNativeClick({ session, evaluate: (_, expression) => page.evaluate(expression),
+    rpc: (session, method, params) => session.send(method, params) });
+  const received = (await click('#button')).received;
+  assert.equal(received.isTrusted, true);
+  assert.equal(received.targetId, 'button');
+  assert.equal(await page.evaluate(() => window.__gateClicks.length), 1);
+  await session.detach();
   for (const width of [1200, 800, 550, 320]) {
     for (const height of [900, 450]) {
       await page.setViewportSize({ width, height });

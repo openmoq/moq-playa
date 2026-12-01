@@ -5,7 +5,7 @@
 //   at dispatch — a capture-phase DOCUMENT listener (installed once per panel document) sees the click before any
 //     handler can rebuild the DOM, resolves the selector the helper announced for this click, and records a scalar
 //     `match` (event target is that element or inside it) with the target's id/tag, the mode and the coordinates;
-//   after dispatch — exactly one new click must have been recorded and its `match` must be true.
+//   after dispatch — exactly one new trusted click must have been recorded and its `match` must be true.
 // Any mismatch fails loudly naming what was hit: a click that landed on another control is a harness interaction
 // failure, never a silent retry. No DOM node is retained for later comparison.
 //
@@ -17,6 +17,7 @@ export function createNativeClick({ evaluate, rpc, session: getSession }) {
   const install = session => evaluate(session, `(() => { if (window.__gateClicks) return true;
     const rec = window.__gateClicks = []; window.__gateClickExpect = null;
     document.addEventListener('click', e => {
+      if (!e.isTrusted && e.target?.tagName === 'A' && e.target.hasAttribute('download')) return;   // Downloads synthesize anchor clicks; they must not consume the pending target.
       const expected = window.__gateClickExpect; window.__gateClickExpect = null;
       const intended = expected ? document.querySelector(expected) : null;
       const t = e.target;
@@ -58,6 +59,7 @@ export function createNativeClick({ evaluate, rpc, session: getSession }) {
     if (seen !== 1) throw new Error(`click ${selector}: expected exactly one new click event, got ${seen} (dispatched at ${x},${y}; last click ${JSON.stringify(after.last)})`);
     const l = after.last;
     const hitName = l.targetId ? `#${l.targetId}` : `${l.targetTag}${l.targetClass ? '.' + l.targetClass.split(' ').join('.') : ''}`;
+    if (!l.isTrusted) throw new Error(`click ${selector}: recorded click was not trusted`);
     if (l.expected !== selector) throw new Error(`click ${selector}: the recorded click was expected for ${JSON.stringify(l.expected)} (hit ${hitName}) — harness bookkeeping failure`);
     if (!l.match) throw new Error(`click ${selector}: landed on ${hitName} (mode ${l.mode}), not the target — harness interaction failure`);
     return { selector, x, y, frames: m.frames, hit: m.hit, received: l };
