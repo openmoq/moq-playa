@@ -217,10 +217,41 @@ buffer from 1024 bytes and returns a copy, and with both the rewrite of a
 The output is identical to a hand-written splice for well-formed input, and
 the rewrite of a 55 KB fragment takes 17.5 µs where the splice took 26 µs.
 Bytes of the moof or the traf that are not a complete box are copied too, as
-before. Three differences from upstream on unusual input: a box between the
-moof and the mdat is kept (it was dropped), mdat bytes after the last declared
-sample are kept (they were zeroed), and a duration above 2^32 - 1 returns null
-(it was written modulo 2^32).
+before.
+
+The rewriter keeps the rules of the hand-written rewriter where CML differs.
+A null after `shouldDrop` leaves the RASL samples in the fragment, so each
+rule below keeps a fragment that upstream rewrote from failing, or keeps a
+fragment that upstream did not rewrite from being rewritten:
+- A box of the moof or the traf with a size field below 8 gives null before
+  `shouldDrop`, as upstream's walk did. CML reads `size == 0` and largesize,
+  and a largesize traf then failed the size check after `shouldDrop`.
+- The rebased `data_offset` and the extended duration of the last kept
+  sample are written modulo 2^32. CML's writer throws for a value outside the
+  field.
+- The tfhd defaults that fit the box are used. CML's `readTfhd` throws for a
+  tfhd that stops inside a default. `parseTfhdDefaults` has the same rule.
+- The tfdt is not read. Upstream's rewriter did not read it.
+
+A differential test compared the two rewriters on 120,000 generated
+fragments. A third of them have random byte mutations, and in a third each
+box can have a `size == 0` or largesize header. The two rewriters return the same bytes and
+call `shouldDrop` for the same samples, with three exceptions:
+- A box between the moof and the mdat is kept. Upstream dropped it, and
+  `data_offset` then pointed at the wrong bytes.
+- Mdat bytes after the last declared sample are kept. Upstream replaced
+  them with zeros.
+- A trun that overruns its traf, or a traf that overruns its moof, gives
+  null before `shouldDrop`. Upstream read the trun past the end of its traf,
+  or threw.
+
+Upstream's rewriter also threw for some mutated fragments where this
+rewriter returns null, and it ran out of memory on a trun with no
+per-sample fields and a `sample_count` in the billions. This rewriter caps
+the count at 100,000.
+
+The test is not in the repository, because it needs upstream's
+`mp4-box.ts`.
 
 **What version 2 resolved.** Version 1 lacked these, and each was a reason to
 keep code local: a `bigint` option for 64-bit fields (`int64:

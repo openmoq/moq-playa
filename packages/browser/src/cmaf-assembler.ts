@@ -809,8 +809,9 @@ export class CmafAssembler {
       segment, shouldDrop, this.videoTrex ?? undefined,
     );
     // The rewriter found RASL samples to drop but could not write the new
-    // fragment, for example because a duration does not fit its field. The
-    // original fragment goes through with the RASL samples, so warn once.
+    // fragment. Its checks after shouldDrop (the size of the rebuilt segment,
+    // and CML's writer) are not expected to fail. If one does, the original
+    // fragment goes through with the RASL samples, so warn once.
     if (rewritten === null && sawRasl && !this.raslStripFailedWarned) {
       this.raslStripFailedWarned = true;
       console.warn('[CMAF] could not strip RASL samples from a video fragment; '

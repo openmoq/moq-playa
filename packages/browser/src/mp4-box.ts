@@ -270,20 +270,18 @@ interface TrafBoxes<T> {
  * size is not consulted: its children are read from byte 8 to the end of
  * `moof`, so the caller passes a moof it has already bounded.
  *
- * With `truncated: 'stop'`, a truncated child of the moof or of a traf ends
- * the walk of that list without an error. With `'throw'`, it is an error.
+ * The walk uses `truncated: 'throw'`, so a truncated child of the moof or of
+ * a traf is an error.
  *
  * @throws RangeError when one of those boxes is too short for its fields, a
- *   tfdt has an unsupported version, a trun fails the guard, or (with
- *   `'throw'`) the moof or a traf has a truncated child. The message names
- *   the cause.
+ *   tfdt has an unsupported version, a trun fails the guard, or the moof or a
+ *   traf has a truncated child. The message names the cause.
  */
 function readTrafs<T>(
   moof: Uint8Array,
   readTrunBox: (cursor: BoxCursor) => T,
-  truncated: Truncated,
 ): TrafBoxes<T>[] {
-  const moofBody = cursorOver(moof, truncated);
+  const moofBody = cursorOver(moof, 'throw');
   moofBody.pos = 8;
   return seekIsoBoxes(moofBody, ['traf']).map((traf) => {
     const tfhd = seekIsoBox(traf, ['tfhd']);
@@ -293,7 +291,7 @@ function readTrafs<T>(
       end: traf.end,
       tfhd: tfhd ? locate(tfhd, readTfhd) : undefined,
       tfdt: tfdt ? locate(tfdt, readTfdtChecked) : undefined,
-      // seekIsoBoxes reads every child of the traf, so with 'throw' it checks
+      // seekIsoBoxes reads every child of the traf, so it checks
       // the whole list. seekIsoBox above stops at the first match.
       truns: seekIsoBoxes(traf, ['trun']).map((trun) => locate(trun, readTrunBox)),
     };
@@ -771,7 +769,7 @@ export function readSegmentTimeRanges(
     try {
       // CML's readTrunTotals reads the sample count and the summed durations
       // and creates no object per sample, so it needs no sample_count cap.
-      trafs = readTrafs(moof, readTrunTotals, 'throw');
+      trafs = readTrafs(moof, readTrunTotals);
     } catch (error) {
       rethrowUnlessRangeError(error);
       // Positions in the message count from the first byte of the moof.
@@ -1039,13 +1037,42 @@ function readSingleBox<B>(box: Uint8Array, type: string, reader: (cursor: BoxCur
   }
 }
 
-/** The flags-gated defaults of a parsed tfhd, with only the present keys set. */
-function tfhdDefaults(tfhd: TfhdBox): TfhdDefaults {
-  const out: { defaultSampleDuration?: number; defaultSampleSize?: number; defaultSampleFlags?: number } = {};
-  if (tfhd.defaultSampleDuration !== undefined) out.defaultSampleDuration = tfhd.defaultSampleDuration;
-  if (tfhd.defaultSampleSize !== undefined) out.defaultSampleSize = tfhd.defaultSampleSize;
-  if (tfhd.defaultSampleFlags !== undefined) out.defaultSampleFlags = tfhd.defaultSampleFlags;
-  return out;
+/** The flags of a tfhd and its flags-gated defaults, with only the present keys set. */
+interface TfhdHeader {
+  readonly flags: number;
+  readonly defaults: TfhdDefaults;
+}
+
+/**
+ * Read the flags and the flags-gated defaults of the tfhd at the cursor, as
+ * the hand-written parser read them. A default whose field passes the end of
+ * the box ends the read, and the defaults before it are kept. A tfhd with no
+ * room for track_ID has no defaults. CML's `readTfhd` throws for both boxes.
+ *
+ * @throws RangeError for a tfhd too short for its version and flags.
+ */
+function readTfhdHeader(tfhd: BoxCursor): TfhdHeader {
+  readUint8(tfhd); // version
+  const flags = readUint24(tfhd);
+  const defaults: { defaultSampleDuration?: number; defaultSampleSize?: number; defaultSampleFlags?: number } = {};
+  if (tfhd.end - tfhd.pos < 4) return { flags, defaults };
+  tfhd.pos += 4; // track_ID
+  if (flags & TFHD_FLAG_BASE_DATA_OFFSET) tfhd.pos += 8;
+  if (flags & TFHD_FLAG_SAMPLE_DESCRIPTION_INDEX) tfhd.pos += 4;
+  const fits = () => tfhd.end - tfhd.pos >= 4;
+  if (flags & TFHD_FLAG_DEFAULT_SAMPLE_DURATION) {
+    if (!fits()) return { flags, defaults };
+    defaults.defaultSampleDuration = readUint32(tfhd);
+  }
+  if (flags & TFHD_FLAG_DEFAULT_SAMPLE_SIZE) {
+    if (!fits()) return { flags, defaults };
+    defaults.defaultSampleSize = readUint32(tfhd);
+  }
+  if (flags & TFHD_FLAG_DEFAULT_SAMPLE_FLAGS) {
+    if (!fits()) return { flags, defaults };
+    defaults.defaultSampleFlags = readUint32(tfhd);
+  }
+  return { flags, defaults };
 }
 
 /**
@@ -1057,11 +1084,11 @@ function tfhdDefaults(tfhd: TfhdBox): TfhdDefaults {
  *   [default_sample_size(4)         if 0x000010] +
  *   [default_sample_flags(4)        if 0x000020]
  *
- * Returns `{}` for a tfhd too short for the fields its flags announce.
+ * A default whose field passes the end of the box is left out, with the
+ * defaults after it. Returns `{}` for a tfhd with no room for track_ID.
  */
 export function parseTfhdDefaults(box: Uint8Array): TfhdDefaults {
-  const tfhd = readSingleBox(box, 'tfhd', readTfhd);
-  return tfhd ? tfhdDefaults(tfhd) : {};
+  return readSingleBox(box, 'tfhd', readTfhdHeader)?.defaults ?? {};
 }
 
 /** One sample's metadata as resolved from trun + tfhd + trex. */
@@ -1180,6 +1207,24 @@ function locateMoofMdat(segment: Uint8Array): {
 }
 
 /**
+ * True when every box header of a list has a size field of 8 or more. The
+ * list is walked as the hand-written rewriter walked it: from `start`, by the
+ * size field of each box, while 8 bytes are left before `end`. A size of 0
+ * (to the end) or 1 (largesize) fails, and so do 8 or more bytes after the
+ * last box with a size field below 8. CML reads the first two forms, but the
+ * rewriter keeps the rule of the hand-written code: it did not rewrite such a
+ * fragment.
+ */
+function hasHeadersOf8(view: DataView, start: number, end: number): boolean {
+  for (let pos = start; pos + 8 <= end;) {
+    const size = view.getUint32(pos);
+    if (size < 8) return false;
+    pos += size;
+  }
+  return true;
+}
+
+/**
  * Locate the single traf inside a moof, plus its tfhd and trun. Returns
  * `null` for shapes the rewriter doesn't handle (multi-traf, multi-trun,
  * malformed). Caller falls back to leaving the fragment untouched.
@@ -1188,30 +1233,36 @@ function locateMoofMdat(segment: Uint8Array): {
  */
 function locateTrafBoxes(moof: Uint8Array): {
   trafOffset: number; trafSize: number;
-  tfhd: TfhdBox;
+  tfhd: TfhdHeader;
   trun: TrunBox; trunOffset: number; trunSize: number;
 } | null {
   if (moof.byteLength < 8) return null;
   // The rewriter copies bytes that are not a complete box, so a truncated box
-  // ends the walk with no error.
-  let trafs: TrafBoxes<TrunBox>[];
+  // ends the walk with no error. It reads only the tfhd and the trun, as the
+  // hand-written rewriter did.
+  const moofBody = cursorOver(moof);
+  moofBody.pos = 8;
+  const trafs = seekIsoBoxes(moofBody, ['traf']);
+  if (trafs.length !== 1) return null;
+  const traf = trafs[0]!;
+  const view = new DataView(moof.buffer, moof.byteOffset, moof.byteLength);
+  if (!hasHeadersOf8(view, 8, moof.byteLength) || !hasHeadersOf8(view, traf.start + 8, traf.end)) return null;
+
+  const tfhdBox = seekIsoBox(traf, ['tfhd']);
+  const truns = seekIsoBoxes(traf, ['trun']);
+  if (!tfhdBox || truns.length !== 1) return null;
+  const trunBox = truns[0]!;
+  const { start: trunOffset, end: trunEnd } = trunBox;
   try {
-    trafs = readTrafs(moof, readTrunGuarded, 'stop');
+    return {
+      trafOffset: traf.start, trafSize: traf.end - traf.start,
+      tfhd: readTfhdHeader(tfhdBox),
+      trun: readTrunGuarded(trunBox), trunOffset, trunSize: trunEnd - trunOffset,
+    };
   } catch (error) {
     rethrowUnlessRangeError(error);
     return null;
   }
-  if (trafs.length !== 1) return null;
-  const traf = trafs[0]!;
-
-  const { tfhd, truns } = traf;
-  if (!tfhd || truns.length !== 1) return null;
-  const trun = truns[0]!;
-  return {
-    trafOffset: traf.start, trafSize: traf.end - traf.start,
-    tfhd: tfhd.box,
-    trun: trun.box, trunOffset: trun.start, trunSize: trun.end - trun.start,
-  };
 }
 
 /** The CML writers that `rewriteFragmentDropSamples` needs beyond raw boxes and containers. */
@@ -1224,10 +1275,19 @@ const REWRITE_CONFIG = { writers: { trun: writeTrun } };
  * `null` if:
  *   - the segment has no moof/mdat,
  *   - the moof has multi-traf or multi-trun,
- *   - the trun is malformed,
+ *   - a box of the moof or the traf has a size field below 8 (this includes
+ *     `size == 0` and largesize), or overruns its parent,
+ *   - the tfhd is too short for its version and flags, or the trun is
+ *     malformed,
  *   - mdat is too small to contain the declared samples,
- *   - a value of the new trun does not fit its field,
  *   - no samples would be dropped (caller can short-circuit on null).
+ * Each of these is found before `shouldDrop` runs. The rebuilt segment must
+ * also have the planned size, but no input is known to fail that check.
+ *
+ * The rules follow the hand-written rewriter that this function replaced.
+ * The tfhd defaults that fit the box are used, the tfdt is not read, and the
+ * extended duration of the last kept sample and the rebased `data_offset` are
+ * written modulo 2^32.
  *
  * Pure: does not mutate the input.
  *
@@ -1273,7 +1333,7 @@ export function rewriteFragmentDropSamples(
   // out of scope for this rewriter.
   if ((traf.tfhd.flags & TFHD_FLAG_BASE_DATA_OFFSET) !== 0) return null;
 
-  const samples = resolveTrunSamples(traf.trun, tfhdDefaults(traf.tfhd), trex);
+  const samples = resolveTrunSamples(traf.trun, traf.tfhd.defaults, trex);
 
   // Validate mdat is large enough for the declared samples
   let totalSampleBytes = 0;
@@ -1302,7 +1362,10 @@ export function rewriteFragmentDropSamples(
   }
   if (keptRecords.length === samples.length) return null;
   const lastKept = keptRecords[keptRecords.length - 1];
-  if (lastKept) lastKept.sampleDuration = (lastKept.sampleDuration ?? 0) + droppedDuration;
+  // The duration field has 32 bits, and the sum is written modulo 2^32, as
+  // the hand-written rewriter did. CML's writer throws for a value above
+  // 2^32 - 1, and a null here would leave the RASL samples in the fragment.
+  if (lastKept) lastKept.sampleDuration = ((lastKept.sampleDuration ?? 0) + droppedDuration) >>> 0;
 
   try {
     const trun: TrunBox = {
@@ -1312,7 +1375,10 @@ export function rewriteFragmentDropSamples(
     };
     // Write the trun once on its own to learn its size change.
     const trunDelta = writeIsoBox(trun, REWRITE_CONFIG).byteLength - traf.trunSize;
-    if (trun.dataOffset !== undefined) trun.dataOffset += trunDelta;
+    // data_offset is a signed 32-bit field, and the sum is written modulo
+    // 2^32, as the hand-written rewriter did. CML's writer throws for a value
+    // outside the field.
+    if (trun.dataOffset !== undefined) trun.dataOffset = (trun.dataOffset + trunDelta) | 0;
 
     const moofBody = cursorOver(moof);
     moofBody.pos = 8;
@@ -1342,7 +1408,8 @@ export function rewriteFragmentDropSamples(
     // the rebuild did not reproduce the moof, so no fragment is returned.
     return cursor.pos === size ? cursor.bytes : null;
   } catch (error) {
-    // A value does not fit its field, such as a duration above 2^32 - 1.
+    // Every value of the new trun comes from the parsed boxes or is written
+    // modulo 2^32, so CML's writer is not expected to throw here.
     rethrowUnlessRangeError(error);
     return null;
   }
