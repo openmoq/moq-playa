@@ -89,7 +89,7 @@ the truns before it. The diagnostic detail is the message of the
 `RangeError`, so it names the cause (a truncated box, a short tfdt, an
 unsupported tfdt version).
 
-**Lines.** mp4-box.ts 1423 → 1349 lines against upstream main; track-context.ts 198 → 232.
+**Lines.** mp4-box.ts 1423 → 1416 lines against upstream main; track-context.ts 198 → 232.
 
 **Per-fragment cost.** Four functions run on every fragment:
 `readSegmentTimeRanges`, `peekSegmentMetadata`, `readBaseMediaDecodeTime` and
