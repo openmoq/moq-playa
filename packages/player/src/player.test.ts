@@ -8742,7 +8742,7 @@ describe('MoqtPlayer', () => {
     });
 
     /** Helper: load player with multi-track catalog. */
-    async function loadMultitrack(adapter: ReturnType<typeof createMockAdapter>) {
+    async function loadMultitrack(adapter: ReturnType<typeof createMockAdapter>, catalog = MULTITRACK_CATALOG_JSON) {
       const player = new MoqtPlayer(createConfig(adapter));
       const loadPromise = player.load();
       await resolveConnect(adapter);
@@ -8756,7 +8756,7 @@ describe('MoqtPlayer', () => {
         groupId: varint(0),
         subgroupId: varint(0),
         objectId: varint(0),
-        payload: new TextEncoder().encode(MULTITRACK_CATALOG_JSON),
+        payload: new TextEncoder().encode(catalog),
       } as MoqtObject);
 
       await new Promise(r => setTimeout(r, 0));
@@ -8927,6 +8927,34 @@ describe('MoqtPlayer', () => {
       expect(switchedFn).not.toHaveBeenCalled();
 
       await player.destroy();
+    });
+
+    it.each([
+      {
+        packaging: 'x-custom',
+        locmafVersion: undefined,
+        message: 'unsupported packaging "x-custom" (MSF-00 §5.1.12; MSF-01/02 §5.2.4)',
+      },
+      {
+        packaging: 'locmaf',
+        locmafVersion: '99.0',
+        message: 'unsupported locmafVersion "99.0" (LOCMAF §5)',
+      },
+    ])('selectVideoTrack() reports the unsupported $packaging reason', async ({ packaging, locmafVersion, message }) => {
+      // Exercise public selection with a parsed catalog and the transport double.
+      const catalog = JSON.parse(MULTITRACK_CATALOG_JSON);
+      catalog.tracks.push({ ...catalog.tracks[0], name: 'unsupported', packaging, locmafVersion });
+      const adapter = createMockAdapter();
+      const player = await loadMultitrack(adapter, JSON.stringify(catalog));
+      try {
+        const subscriptions = adapter.subscribe.mock.calls.length;
+        await expect(player.selectVideoTrack('unsupported')).rejects.toThrow(
+          `Cannot switch to "unsupported": ${message}`,
+        );
+        expect(adapter.subscribe.mock.calls).toHaveLength(subscriptions);
+      } finally {
+        await player.destroy();
+      }
     });
 
     it('selectVideoTrack() throws for unknown track name', async () => {

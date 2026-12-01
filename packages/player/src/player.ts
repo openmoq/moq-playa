@@ -3918,11 +3918,13 @@ export class MoqtPlayer {
     if (!targetTrack) {
       throw new Error(`Unknown video track: "${trackName}"`);
     }
-    // LOCMAF §5: a receiver MUST NOT subscribe to a locmafVersion it does not support.
+    // Packaging: draft-ietf-moq-msf-00 §5.1.12; draft-ietf-moq-msf-01/02 §5.2.4.
+    // draft-einarsson-moq-locmaf-01 §5: MUST NOT subscribe to an unsupported locmafVersion.
     if (!isTrackPackagingSupported(targetTrack)) {
-      throw new Error(
-        `Cannot switch to "${trackName}": unsupported locmafVersion "${targetTrack.locmafVersion ?? ''}" (LOCMAF §5)`,
-      );
+      const reason = targetTrack.packaging === 'locmaf'
+        ? `unsupported locmafVersion "${targetTrack.locmafVersion ?? ''}" (LOCMAF §5)`
+        : `unsupported packaging "${targetTrack.packaging}" (MSF-00 §5.1.12; MSF-01/02 §5.2.4)`;
+      throw new Error(`Cannot switch to "${trackName}": ${reason}`);
     }
 
     const historical = this.historicalMseOutput();
