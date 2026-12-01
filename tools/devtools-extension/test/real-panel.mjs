@@ -210,6 +210,28 @@ if (evidence.fatal === null) {
       evidence.after = await evaluate(panelSession, observe);
     } catch (e) { evidence.rendererError = String(e && e.message || e); }
 
+    // Compare the first usable grid with the settled host state before other layout work.
+    const gridTop = `document.querySelector('.cols').getBoundingClientRect().top`;
+    const searching = await evaluate(panelSession, `(() => {
+      const button = document.getElementById('btnDev'), line = document.getElementById('hostLine');
+      return { disabled: button.classList.contains('disabled'), text: button.textContent, line: line.textContent,
+        shown: line.getBoundingClientRect().height > 0, top: ${gridTop} };
+    })()`);
+    if (!searching.disabled || searching.text !== 'Attaching…' || !searching.shown || searching.line !== 'looking for page origin…') {
+      throw new Error(`origin search was not observed before measuring the grid: ${JSON.stringify(searching)}`);
+    }
+    const firstGridTop = searching.top;
+    // Wait for origin discovery and its visible host line so it cannot shift the grid during a layout click.
+    let hostState;
+    for (let i = 0; i < 80; i++) {
+      hostState = await evaluate(panelSession, `({ host: window.__playaPanel?.host ?? null, shown: document.getElementById('hostLine').getBoundingClientRect().height > 0, line: document.getElementById('hostLine').textContent })`);
+      if (hostState.host?.outer?.stage === 'unsupported-origin' && hostState.shown && hostState.line === `attach unavailable · ${hostState.host.outer.detail}`) break;
+      if (i === 79) throw new Error(`timeout waiting for origin discovery (unsupported-origin) and its visible host line: ${JSON.stringify(hostState)}`); await pause(100);
+    }
+    const settledGridTop = await evaluate(panelSession, gridTop);
+    report.originLayout = { firstGridTop, settledGridTop };
+    if (firstGridTop !== settledGridTop) throw new Error(`origin discovery moved the grid: ${JSON.stringify(report.originLayout)}`);
+
     if (evidence.rendererError === null) {
       const meaning = await evaluate(panelSession, `(() => {
         const row = [...document.querySelectorAll('#sparks .spark')].find(s => s.querySelector('h4')?.textContent === 'receive bitrate');
@@ -335,13 +357,6 @@ if (evidence.fatal === null) {
       report.layout = { dock, passes: [] };
       let inset = null;   // window chrome: outer width − panel CSS width, derived once from the first pass
       let passIndex = 0;
-      // Wait for origin discovery and its visible host line so it cannot shift the grid during a layout click.
-      let hostState;
-      for (let i = 0; i < 80; i++) {
-        hostState = await evaluate(panelSession, `({ host: window.__playaPanel?.host ?? null, shown: document.getElementById('hostLine').getBoundingClientRect().height > 0, line: document.getElementById('hostLine').textContent })`);
-        if (hostState.host?.outer?.stage === 'unsupported-origin' && hostState.shown && hostState.line === `attach unavailable · ${hostState.host.outer.detail}`) break;
-        if (i === 79) throw new Error(`timeout waiting for origin discovery (unsupported-origin) and its visible host line: ${JSON.stringify(hostState)}`); await pause(100);
-      }
       for (const target of [1200, 800, 550]) {
         const requested = inset === null ? target : target + inset;
         const before = await evaluate(panelSession, 'innerWidth');

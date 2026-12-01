@@ -130,10 +130,11 @@ function hostLabel() {
   const detail = o.detail ? ` · ${o.detail}` : '';
   const deniedLine = denied && denied === o.origin ? `not attached · access to ${denied} was not granted` : null;
   const historical = vm?.exposed ? ' · last observed data shown' : '';
+  if (o.searching) return { ...BUSY, live: false, line: 'looking for page origin…' };
   switch (o.stage) {
     case 'idle': case 'ready': {
       if (deniedLine) return { ...ATTACH, live: false, line: deniedLine };
-      if (!o.origin) return { ...ATTACH, live: false, line: null };
+      if (!o.origin) return { ...BUSY, live: false, line: 'looking for page origin…' };
       // Worded by what is actually known: the user detached (automatic attach is off for this origin), the origin is
       // granted (the owner attaches by itself; the detail says what it is waiting for), not granted (Attach asks
       // Chrome), or not yet checked.

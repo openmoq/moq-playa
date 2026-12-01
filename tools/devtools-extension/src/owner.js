@@ -38,7 +38,7 @@ const tabId = chrome.devtools.inspectedWindow.tabId;
 const views = new Map();
 /** Everything before the carrier exists: capability, origin, permission, injection, connection. */
 /** `granted`: whether the origin's host permission is known to be held (null until checked), so the panel can word the idle state truthfully. */
-let outer = { stage: 'idle', detail: null, origin: null, pattern: null, missing: [], granted: null };
+let outer = { searching: false, stage: 'idle', detail: null, origin: null, pattern: null, missing: [], granted: null };
 let core = null;
 let tabPort = null;
 let relayReady = false;
@@ -95,11 +95,11 @@ function cancelAutoOp(releaseReservation, only = null) {
 function clearAutoDetail() { if (outer.detail === AUTO_DETAIL_LOADING || outer.detail === AUTO_DETAIL_ATTACHING) outer = { ...outer, detail: null }; }
 function autoCurrent(op) {
   return autoOp === op && op.epoch === originEpoch && !destroyed && !attempt && !tabPort && views.size > 0
-    && outer.stage === 'ready' && outer.origin === op.origin && !detachedOrigins.has(op.origin);
+    && !outer.searching && outer.stage === 'ready' && outer.origin === op.origin && !detachedOrigins.has(op.origin);
 }
 async function maybeAutoAttach() {
   if (autoOp || destroyed || attempt || tabPort || views.size === 0) return;
-  if (outer.stage !== 'ready' || !outer.origin || !outer.pattern) return;
+  if (outer.searching || outer.stage !== 'ready' || !outer.origin || !outer.pattern) return;
   if (detachedOrigins.has(outer.origin) || autoEpoch === originEpoch) return;
   const op = { epoch: originEpoch, origin: outer.origin, pattern: outer.pattern, timer: null };
   autoOp = op; autoEpoch = op.epoch; publish();   // this document's one automatic attempt is reserved from here
@@ -198,6 +198,8 @@ function discoverOrigin() {
 async function refreshOrigin(retries = 5) {
   const missing = missingApis();
   if (missing.length) { setOuter({ stage: 'unsupported', missing, detail: `this browser does not expose ${missing.join(', ')} to DevTools` }); return null; }
+  // Search presentation must not discard the last settled identity or permission.
+  setOuter({ searching: true });
   const epoch = originEpoch;
   let origin = await discoverOrigin();
   if (epoch !== originEpoch || destroyed) return null;     // a navigation happened: this read is about an older document
@@ -209,11 +211,11 @@ async function refreshOrigin(retries = 5) {
     if (epoch !== originEpoch) return null;
   }
   if (destroyed) return null;
-  if (origin === null) { setOuter({ stage: 'unsupported-origin', origin: null, pattern: null, detail: 'the inspected document has no canonical http(s) origin' }); return null; }
+  if (origin === null) { setOuter({ searching: false, stage: 'unsupported-origin', origin: null, pattern: null, granted: null, detail: 'the inspected document has no canonical http(s) origin' }); return null; }
   const settled = ['idle', 'unsupported', 'unsupported-origin', 'origin-mismatch'].includes(outer.stage) ? 'ready' : outer.stage;
   // A navigation's transitional detail does not describe the settled new document; the grant is re-checked per origin.
   const detail = settled === 'ready' && outer.detail === 'the page navigated' ? null : outer.detail;
-  setOuter({ stage: settled, origin, pattern: `${origin}/*`, missing: [], detail, granted: origin === outer.origin ? outer.granted : null });
+  setOuter({ searching: false, stage: settled, origin, pattern: `${origin}/*`, missing: [], detail, granted: origin === outer.origin ? outer.granted : null });
   void maybeAutoAttach();
   return origin;
 }
@@ -238,6 +240,7 @@ function current(a) { return attempt === a && !a.cancelled && !destroyed; }
  *   origin this owner currently believes it is inspecting, or nothing happens.
  */
 async function attach(requestedOrigin, automatic = false) {
+  if (outer.searching) return;
   if (attempt) { setOuter({ detail: 'an attach attempt is already in progress' }); return; }
   if (tabPort && relayReady) { rebootstrap(); return; }
   const a = { id: ++attemptSerial, origin: null, pattern: null, cancelled: null, port: null, automatic };
@@ -264,7 +267,7 @@ async function attach(requestedOrigin, automatic = false) {
   let actual = null;
   try { actual = tab?.url ? new URL(tab.url).origin : null; } catch { actual = null; }
   if (actual === null) { attempt = null; setOuter({ stage: 'origin-unverified', detail: 'the tab URL is not readable even after the grant; attach refused' }); return; }
-  if (actual !== a.origin) { attempt = null; setOuter({ stage: 'origin-mismatch', detail: `the page is now ${actual}; discovery restarted`, origin: null, pattern: null }); void refreshOrigin(); return; }
+  if (actual !== a.origin) { attempt = null; setOuter({ stage: 'origin-mismatch', detail: `the page is now ${actual}; discovery restarted` }); void refreshOrigin(); return; }
   setOuter({ stage: 'injecting', detail: null });
   if (!current(a)) return;   // publishing may have dropped the last view and, for an automatic attempt, cancelled it
   let documentId;
@@ -422,8 +425,8 @@ chrome.runtime.onConnect.addListener(port => {
       }
       // A manual Attach/Reconnect is an explicit re-arm: it lifts a Detach for that origin, lets the single source be
       // selected again, and supersedes any automatic preparation (the document's one automatic attempt stays spent).
-      case 'attach': if (typeof m.origin === 'string') detachedOrigins.delete(m.origin); autoChoiceHello = -1; cancelAutoOp(false); void attach(m.origin); break;
-      case 'reconnect': if (typeof m.origin === 'string') detachedOrigins.delete(m.origin); autoChoiceHello = -1; cancelAutoOp(false); if (tabPort && relayReady) rebootstrap(); else void attach(m.origin); break;
+      case 'attach': if (outer.searching) break; if (typeof m.origin === 'string') detachedOrigins.delete(m.origin); autoChoiceHello = -1; cancelAutoOp(false); void attach(m.origin); break;
+      case 'reconnect': if (outer.searching) break; if (typeof m.origin === 'string') detachedOrigins.delete(m.origin); autoChoiceHello = -1; cancelAutoOp(false); if (tabPort && relayReady) rebootstrap(); else void attach(m.origin); break;
       case 'disconnect': if (outer.origin) detachedOrigins.add(outer.origin); cancelAutoOp(false); disconnect('detached by the user'); break;
       case 'select': core?.attach(String(m.sourceId), String(m.runId)); break;
       case 'switch':
