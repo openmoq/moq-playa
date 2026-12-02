@@ -87,14 +87,16 @@ export class Player {
   /** Player version (set at build time). */
   static readonly version = '0.7.0';
 
-  /** Check if the current browser supports MoQ playback. */
+  /** Check if the current browser supports MoQ playback: WebTransport in a secure context and a decoder. */
   static isSupported(): boolean {
-    return checkSupport().supported;
+    return Player.checkSupport().supported;
   }
 
-  /** Detailed capability report. */
+  /** Detailed capability report. This player connects only over WebTransport. */
   static checkSupport(): SupportReport {
-    return checkSupport();
+    const report = checkSupport();
+    if (report.transport === 'webtransport') return report;
+    return { ...report, supported: false, reason: 'WebTransport in a secure context is required' };
   }
 
   // ─── Internals ───────────────────────────────────────────────────

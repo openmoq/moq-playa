@@ -116,8 +116,10 @@ player.play();
 
 ## Browser & Codec Support
 
-Browser playback requires WebTransport in a secure context. The selected media
-path also needs these APIs:
+Browser playback requires WebTransport in a secure context, and
+`Player.isSupported()` and `Player.checkSupport()` report this requirement.
+`MoqtPlayer.checkSupport()` also counts WebSocket, for integrators that supply
+their own `createTransport`. The selected media path also needs these APIs:
 
 | Path | Required browser APIs |
 |------|-----------------------|
