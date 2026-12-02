@@ -488,7 +488,10 @@ it.each(['stall', 'frames', 'hidden', 'continuous', 'wide', 'creeping'] as Advan
   'an advancing clock with flat video frames after a crossed narrow hole: %s', async mode => {
     const f = await ready(), rungs: number[] = [];
     f.adapter.onWedge = info => { rungs.push(info.rung); };
-    if (mode === 'hidden') vi.stubGlobal('document', { visibilityState: 'hidden' });
+    // A whole stand-in document: the adapter also registers document listeners.
+    if (mode === 'hidden') {
+      vi.stubGlobal('document', { visibilityState: 'hidden', hidden: true, addEventListener() {}, removeEventListener() {} });
+    }
     const lowerEnd = mode === 'continuous' ? 2 : 1, upperStart = mode === 'wide' ? 3.5 : 2;
     source.videoBuffer.buffered = makeTimeRanges(mode === 'continuous' ? [[0, 14]] : [[0, lowerEnd], [upperStart, 14]]);
     source.audioBuffer.buffered = makeTimeRanges([[0, 14]]);
