@@ -190,7 +190,9 @@ for (const pkg of ['webtransport', 'player', 'playa']) {
   ].join(' '));
 }
 testImport('checkSupport',       `import { checkSupport } from '@openmoq/player'; if (!checkSupport) throw 1;`);
-testImport('PlayerErrorCode',    `import { PlayerErrorCode } from '@openmoq/player'; if (!PlayerErrorCode) throw 1;`);
+for (const pkg of ['player', 'playa']) {
+  testImport(`PlayerErrorCode from @openmoq/${pkg}`, `import { PlayerErrorCode } from '@openmoq/${pkg}'; if (PlayerErrorCode.LOAD_FAILED !== 0x1301) throw 1;`);
+}
 testImport('varint',             `import { varint } from '@openmoq/transport'; if (!varint) throw 1;`);
 testImport('Session',            `import { Session } from '@openmoq/transport'; if (!Session) throw 1;`);
 testImport('parseCatalog',       `import { parseCatalog } from '@openmoq/msf'; if (!parseCatalog) throw 1;`);
