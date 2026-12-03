@@ -15,6 +15,7 @@ for (const draft of [14, 16, 18, 22, 23] as const) {
       expect(initial.publications).toEqual([{
         requestId: id, trackAlias: 41n, trackNamespace: [[108, 105, 118, 101]], trackName: [118, 105, 100, 101, 111],
         initiatedBy: 'subscribe', objectsSent: 0, payloadBytesSent: 0, subgroupStreamsOpened: 0, subgroupStreamsClosed: 0,
+        subgroupStreamResetsSentByCode: {}, subgroupStreamResetsSentOverflow: 0,
         ...(draft >= 18 ? { datagramsSent: 0 } : {}),
       }]);
       const stream = await f.server.openSubgroup(41n, 0n, 0n, { hasExtensions: true });
@@ -26,7 +27,8 @@ for (const draft of [14, 16, 18, 22, 23] as const) {
       const reset = await f.server.openSubgroup(41n, 1n, 0n);
       await f.server.resetSubgroup(reset); await flush(128);
       const stats = f.server.getStats!();
-      expect(stats.sendTotals).toMatchObject({ objectsSent: 2, payloadBytesSent: 5, subgroupStreamsOpened: 2, subgroupStreamsClosed: 1 });
+      expect(stats.sendTotals).toMatchObject({ objectsSent: 2, payloadBytesSent: 5, subgroupStreamsOpened: 2, subgroupStreamsClosed: 1,
+        subgroupStreamResetsSentByCode: { 1: 1 }, subgroupStreamResetsSentOverflow: 0 });
       expect(stats.publications[0]).toMatchObject(stats.sendTotals);
       if (draft < 18) {
         expect(stats.sendTotals).not.toHaveProperty('datagramsSent');

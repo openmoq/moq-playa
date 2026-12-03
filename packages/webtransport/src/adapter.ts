@@ -981,7 +981,7 @@ export class MoqtConnection {
     // Outgoing data-stream / fetch / namespace writers — abort each, then drop.
     for (const st of this.outgoingStreams.values()) {
       st.cancelDeliveryTimer?.();
-      this.swallow(() => st.writer.abort(reason));
+      this.swallow(() => st.writer.abort(reason).then(() => this.recordPublisherReset(st, reason)));
     }
     this.outgoingStreams.clear();
     for (const st of this.fetchOutgoingStreams.values()) this.swallow(() => st.writer.abort(reason));
@@ -1478,6 +1478,17 @@ export class MoqtConnection {
     cancelDeliveryTimer?: () => void;
     deliveryFailure?: MoqtConnectionError;
   }>();
+
+  private readonly countedPublisherResets = new WeakSet<WritableStreamDefaultWriter<Uint8Array>>();
+
+  private recordPublisherReset(state: { writer: WritableStreamDefaultWriter<Uint8Array>; sendOwner?: SubscriptionStateMachine; finFulfilled?: boolean }, reason: unknown): void {
+    if (!state.sendOwner || state.finFulfilled || this.countedPublisherResets.has(state.writer)) return;
+    this.countedPublisherResets.add(state.writer);
+    // W3C WebTransport uses 0 when the abort reason has no stream error code.
+    const code = reason && typeof reason === 'object' && 'streamErrorCode' in reason
+      && typeof reason.streamErrorCode === 'number' ? reason.streamErrorCode : 0;
+    this.session.recordSubgroupResetSent(state.sendOwner, code);
+  }
 
   private readonly publisherSubgroupTimeouts = new WeakMap<SubscriptionStateMachine, number>();
 
@@ -6560,7 +6571,7 @@ export class MoqtConnection {
               (this.transport?.resetSendStream
                 ? this.transport.resetSendStream(st.writer, reason, 'fin' in st ? st.fin : st.closing)
                 : st.writer.abort(reason))
-                .then(() => true, () => Boolean('finFulfilled' in st && st.finFulfilled)),
+                .then(() => { this.recordPublisherReset(st, reason); return true; }, () => Boolean('finFulfilled' in st && st.finFulfilled)),
             );
           } catch {
             aborts.push(Promise.resolve(false));
@@ -6662,6 +6673,7 @@ export class MoqtConnection {
         const reason = this.publisherResetReasons.get(assoc.requestId) ?? new Error('subgroup open no longer permitted before header (§5.1)');
         try {
           await (this.transport.resetSendStream ? this.transport.resetSendStream(writer, reason) : writer.abort(reason));
+          this.recordPublisherReset({ writer, sendOwner: assoc.sub }, reason);
         } catch {
           if (this.failedUpdateTerminations.has(assoc.requestId) || this.malformedTerminations.has(assoc.requestId)) {
             this.closeSessionInternalError('Late publisher allocation could not be reset');
@@ -6703,8 +6715,10 @@ export class MoqtConnection {
         open.add(streamId);
       }
 
-      const dropStreamKeepingCount = async (err: unknown): Promise<void> => {
-        try { await writer.abort(err instanceof Error ? err : new Error(String(err))); } catch { /* already gone */ }
+      const state = this.outgoingStreams.get(streamId)!;
+      const dropStreamKeepingCount = async (err: unknown, headerWritten = false): Promise<void> => {
+        const reason = err instanceof Error ? err : new Error(String(err));
+        try { await writer.abort(reason); if (headerWritten) this.recordPublisherReset(state, reason); } catch { /* already gone */ }
         if (assoc) {
           const open = this.openSubgroupsByRequest.get(assoc.requestId);
           if (open) {
@@ -6748,7 +6762,7 @@ export class MoqtConnection {
         // abort and reject (the Stream Count remains retained).
         if (assoc && !this.publisherOpCurrent(assoc.requestId, assoc.generation)) {
           const paused = this.publisherSubscriptionForRequest(assoc.requestId)?.forwardState === ForwardState.PAUSED;
-          await dropStreamKeepingCount(new Error('subgroup open no longer permitted during header write (§5.1)'));
+          await dropStreamKeepingCount(new Error('subgroup open no longer permitted during header write (§5.1)'), true);
           throw new MoqtConnectionError(
             paused
               ? `openSubgroup: subscription for track alias ${trackAlias} changed to Forward State 0 while writing the header (§5.1)`
@@ -6955,7 +6969,7 @@ export class MoqtConnection {
     state.resetting = Promise.resolve().then(async () => {
       const reset = Promise.resolve().then(() => this.transport?.resetSendStream
         ? this.transport.resetSendStream(state.writer, reason, state.fin)
-        : state.writer.abort(reason)).then(() => true, () => false);
+        : state.writer.abort(reason)).then(() => { this.recordPublisherReset(state, reason); return true; }, () => false);
       if (!await this.allFulfilledWithin([reset], MoqtConnection.PUBLISHER_ABORT_DEADLINE_MS)) {
         // d18 §8, d22/d23 §5.2: a fulfilled FIN already proves commitment.
         if (!state.finFulfilled) this.closeSessionInternalError('Could not prove subgroup reset');

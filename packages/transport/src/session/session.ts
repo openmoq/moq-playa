@@ -698,6 +698,12 @@ export class Session {
     this.sent[key]++;
   }
 
+  /** @internal Proven subgroup reset against its captured publication owner. */
+  recordSubgroupResetSent(owner: SubscriptionStateMachine, code: number): void {
+    owner.sent.reset(code);
+    this.sent.reset(code);
+  }
+
   /** @internal A peer update crossed our terminal response and is discarded by the binding. */
   recordDiscardedRequestUpdate(requestId: bigint, existingRequestId: bigint): void {
     this.requests.message({ type: 'REQUEST_UPDATE', requestId, existingRequestId, parameters: new Map() }, 'received', this._draftVersion);

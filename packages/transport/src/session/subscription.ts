@@ -75,6 +75,10 @@ export interface SendStats {
   readonly subgroupStreamsOpened: number;
   /** Subgroup streams whose FIN fulfilled; resets do not count. */
   readonly subgroupStreamsClosed: number;
+  /** Proven subgroup resets sent, by wire code (0 for uncoded reasons); absent codes count as zero. */
+  readonly subgroupStreamResetsSentByCode: Readonly<Record<number, number>>;
+  /** Resets beyond the first 16 distinct sent codes; initially zero. */
+  readonly subgroupStreamResetsSentOverflow: number;
   /** Datagram writes that fulfilled; absent on drafts 14 and 16. */
   readonly datagramsSent?: number;
   /** Last fulfilled Object write in performance.now() milliseconds; absent before sending. */
@@ -104,6 +108,8 @@ export class SendCounters {
   payloadBytesSent = 0;
   subgroupStreamsOpened = 0;
   subgroupStreamsClosed = 0;
+  subgroupStreamResetsSentByCode: Record<number, number> = {};
+  subgroupStreamResetsSentOverflow = 0;
   datagramsSent = 0;
   lastObjectSentMs: number | undefined;
 
@@ -113,9 +119,16 @@ export class SendCounters {
     this.lastObjectSentMs = Math.max(this.lastObjectSentMs ?? atMs, atMs);
   }
 
+  reset(code: number): void {
+    const prior = this.subgroupStreamResetsSentByCode[code];
+    if (prior === undefined && Object.keys(this.subgroupStreamResetsSentByCode).length >= 16) {
+      this.subgroupStreamResetsSentOverflow++;
+    } else this.subgroupStreamResetsSentByCode[code] = (prior ?? 0) + 1;
+  }
+
   snapshot(datagrams: boolean): SendStats {
     const { datagramsSent, lastObjectSentMs, ...counts } = this;
-    return { ...counts, ...(datagrams ? { datagramsSent } : {}),
+    return { ...counts, subgroupStreamResetsSentByCode: { ...this.subgroupStreamResetsSentByCode }, ...(datagrams ? { datagramsSent } : {}),
       ...(lastObjectSentMs !== undefined ? { lastObjectSentMs } : {}) };
   }
 }

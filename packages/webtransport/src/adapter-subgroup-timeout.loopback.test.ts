@@ -106,6 +106,8 @@ async function expires(f: Awaited<ReturnType<typeof serving>>, id: bigint, ms: n
   await vi.advanceTimersByTimeAsync(1); await flush(128);
   expect(f.terminals).toEqual([{ kind: 'reset', code: 2 }]);
   expect(f.server.getStats!().sendTotals.subgroupStreamsClosed).toBe(0);
+  expect(f.server.getStats!().sendTotals.subgroupStreamResetsSentByCode).toEqual({ 2: 1 });
+  expect(f.server.getStats!().publications[0]!.subgroupStreamResetsSentByCode).toEqual({ 2: 1 });
   const error = await outcome;
   expect(error).toBeInstanceOf(MoqtConnectionError);
   expect(error).toMatchObject({ errorSource: 'data', protocolCode: 2, streamId: id, isFatal: false });
@@ -327,6 +329,7 @@ for (const draft of [18, 22, 23] as const) {
       gate.release(); await flush(128); await closing;
       expect(f.server.session.state).toBe(SessionState.ESTABLISHED);
       expect(f.server.getStats!().sendTotals.subgroupStreamsClosed).toBe(1);
+      expect(f.server.getStats!().sendTotals.subgroupStreamResetsSentByCode).toEqual({});
       expect(beforeResetSettles).toEqual(['closed']);
       expect(results).toEqual(['closed']);
       expect(done).toBe('sent');
