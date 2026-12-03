@@ -366,6 +366,7 @@
     "packages/locmaf/src/frame-reader-committed.test.ts",
     "packages/playa/src/player-destroy.test.ts",
     "packages/playa/src/player-position.test.ts",
+    "packages/playa/src/player.support.test.ts",
     "packages/playa/src/presentation.test.ts",
     "packages/playback/src/pipeline-sample-recovery.test.ts",
     "packages/player/src/emitter.test.ts",
