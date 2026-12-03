@@ -369,6 +369,41 @@ an intervening program lacks that language. Exact track pins stay local to the
 program. `audioConstraints.lang` is an exact startup filter and does not override
 a later viewer choice.
 
+### Errors
+
+Each `error` event carries a `severity`, a numeric `code` and a `message`.
+`fatal` means playback cannot continue: `state` becomes `'error'`. `recoverable`
+covers the engine's transient and degraded errors, and playback continues. The
+severity belongs to each event, not to the code: some codes are fatal in one
+situation and recoverable in another.
+
+`@openmoq/playa` exports `PlayerErrorCode`, to compare `code` by name, and its
+`PlayerErrorCodeValue` type.
+
+| Code | Value | Meaning |
+|------|-------|---------|
+| `CONTROL_STREAM_LOST` | `0x1000` | The MOQT control stream was lost; the session is over |
+| `DATA_STREAM_RESET` | `0x1001` | The publisher reset a data stream |
+| `DATAGRAM_DECODE_ERROR` | `0x1002` | A datagram could not be decoded |
+| `CONNECTION_LOST` | `0x1003` | The WebTransport connection was lost |
+| `REQUEST_UPDATE_FAILED` | `0x1004` | A REQUEST_UPDATE that changes forward state could not be sent |
+| `MEDIA_STARVED` | `0x1005` | Media stopped arriving and every restart attempt failed |
+| `VIDEO_DECODE_ERROR` | `0x1100` | The WebCodecs video decoder failed |
+| `AUDIO_DECODE_ERROR` | `0x1101` | The WebCodecs audio decoder failed |
+| `MEDIA_ELEMENT_WEDGED` | `0x1102` | The MSE video element stopped advancing and its recovery steps were exhausted |
+| `CODEC_UNSUPPORTED` | `0x1103` | MSE rejected a selected track's codec string |
+| `MEDIA_GAP_UNRECOVERABLE` | `0x1104` | A buffered gap could not be skipped, or playback did not resume after a skip |
+| `CATALOG_PARSE_ERROR` | `0x1200` | A catalog could not be parsed |
+| `CATALOG_DELTA_ERROR` | `0x1201` | A catalog delta update could not be applied |
+| `CMAF_INIT_INVALID` | `0x1202` | A selected CMAF track's codec string or inline init data is missing or invalid |
+| `CMAF_INIT_TIMEOUT` | `0x1203` | A CMAF track produced no init segment, or no frame rendered, before the bootstrap deadline |
+| `CATALOG_WAIT_TIMEOUT` | `0x1204` | The catalog has not arrived by the diagnostic deadline; the player keeps waiting |
+| `SEEK_FAILED` | `0x1300` | A seek failed |
+| `LOAD_FAILED` | `0x1301` | Startup could not subscribe to the catalog or to the media tracks |
+| `SUBSCRIPTION_REFUSED` | `0x1302` | The relay refused a subscription |
+| `ALL_TRACKS_REFUSED` | `0x1303` | The relay refused every media track; nothing is playable |
+| `SELECTION_FAILED` | `0x1304` | An explicit selection, such as an audio track, could not be adopted |
+
 ---
 
 ## `@openmoq/player` MoqtPlayer API
