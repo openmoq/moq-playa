@@ -84,7 +84,7 @@ import { RequestIdAllocator, RequestIdError, RequestIdTrackingLimitError } from 
 import { getProtocolProfile, type ProtocolProfile } from '../profile.js';
 import type { RequestEndpoint } from './request-endpoint.js';
 import { RequestCounters } from './request-stats.js';
-import { ReceiveCounters, SubscriptionStateMachine, type SubscriptionReceiveStats, type SessionReceiveStats, type SubscriptionEndedBy } from './subscription.js';
+import { SendCounters, type SessionStats, ReceiveCounters, SubscriptionStateMachine, type SubscriptionReceiveStats, type SessionReceiveStats, type SubscriptionEndedBy } from './subscription.js';
 import { FetchStateMachine } from './fetch.js';
 import { supportedPropertyFault } from '../control/property-semantics.js';
 import type { GroupOrder } from '../data/types.js';
@@ -653,6 +653,7 @@ export class Session {
   private readonly trackAliases = new TrackAliasManager();
 
   private readonly requests = new RequestCounters();
+  private readonly sent = new SendCounters();
   private readonly received = new ReceiveCounters();
   private readonly endedSubscriptions: SubscriptionReceiveStats[] = [];
   private readonly retainedSubscriptions = new WeakSet<SubscriptionStateMachine>();
@@ -667,6 +668,34 @@ export class Session {
           .filter(sub => this.isReceiveSubscription(sub)).map(sub => this.subscriptionReceiveStats(sub, null)),
       endedSubscriptions: structuredClone(this.endedSubscriptions),
     };
+  }
+
+  /** @internal Detached send values; no folding or eviction on read or termination. */
+  getSendStats(): Pick<SessionStats, 'sendTotals' | 'publications'> {
+    const datagrams = isRequestStreamDraft(this._draftVersion);
+    return { sendTotals: this.sent.snapshot(datagrams),
+      publications: this._state === SessionState.CLOSED ? [] :
+        [...this.incomingSubscriptions.values(), ...this.outgoingPublishes.values()]
+          .filter(sub => !sub.isTerminated && (this.outgoingPublishes.get(sub.requestId) === sub
+            || (!sub.isPublishInitiated && !sub.isPending)))
+          .map(sub => ({ ...sub.sent.snapshot(datagrams), requestId: sub.requestId, trackAlias: sub.trackAlias,
+            trackNamespace: sub.trackNamespace?.map(segment => Array.from(segment)), trackName: sub.trackName && Array.from(sub.trackName),
+            initiatedBy: sub.isPublishInitiated ? 'publish' : 'subscribe' })),
+    };
+  }
+
+  /** @internal Count fulfilled writes against the captured owner, even if it has since ended. */
+  recordObjectSent(owner: SubscriptionStateMachine, bytes: number, atMs: number, datagram = false): void {
+    owner.sent.object(bytes, atMs);
+    this.sent.object(bytes, atMs);
+    if (datagram) { owner.sent.datagramsSent++; this.sent.datagramsSent++; }
+  }
+
+  /** @internal Successful subgroup header or FIN, independent of PUBLISH_DONE streamCount. */
+  recordSubgroupSent(owner: SubscriptionStateMachine, closed: boolean): void {
+    const key = closed ? 'subgroupStreamsClosed' : 'subgroupStreamsOpened';
+    owner.sent[key]++;
+    this.sent[key]++;
   }
 
   /** @internal A peer update crossed our terminal response and is discarded by the binding. */

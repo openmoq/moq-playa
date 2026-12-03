@@ -86,7 +86,7 @@ import type {
   TrackProperties,
   TrackPropertyValue,
   SubscriptionStateMachine,
-  SessionReceiveStats,
+  SessionStats,
 } from '@openmoq/transport';
 import type { SetupOptions, AuthorizationOptions, SubscribeOptions, RequestUpdateOptions, FetchOptions, JoiningFetchOptions, FetchAcceptOptions, TrackStatusAcceptOptions } from '@openmoq/transport';
 import { AuthorizationSession, AuthorizationError, type ConnectionAuthorization, type AuthorizationContext } from './authorization.js';
@@ -483,16 +483,19 @@ export class MoqtConnection {
   readonly getConnectionStats?: WebTransportLike['getConnectionStats'];
 
   /**
-   * @experimental Detached receive snapshot, built only on call; omission means unavailable.
+   * @experimental Detached receive and send snapshot, built only on call; omission means unavailable.
    * Totals count every decoded object (subgroup, datagram, standalone/joining FETCH and fill),
    * including receipts without a live owner, and peer-reset subgroup streams once.
    * Subscriptions count only their delivered subgroup objects and datagrams; FETCH/fill stay in totals.
    * Ended summaries retain the latest 32 removals; totals never lose their contributions.
    * Requests count constructed sends and received requests, with at most one outcome each;
    * refusal and PUBLISH_DONE code maps retain 16 names per direction plus overflow.
+   * Send totals include ended publications; live publications count fulfilled writes (handed to
+   * transport, not delivered), payload bytes, header writes and FINs. FETCH/fill are excluded.
+   * Send totals can still grow after close as writes started before close settle.
    * Close is null until the final report, or local close; reads never change state.
    */
-  readonly getStats?: () => SessionReceiveStats = () => ({ ...this.session.getReceiveStats(),
+  readonly getStats?: () => SessionStats = () => ({ ...this.session.getReceiveStats(), ...this.session.getSendStats(),
     close: this._closeEmitted && this._terminalReport
       ? { code: this._terminalReport.code, reason: this._terminalReport.reason } : null });
 
@@ -1457,6 +1460,8 @@ export class MoqtConnection {
     hasExtensions: boolean;
     previousObjectId: bigint;
     isFirstObject: boolean;
+    /** Captured owner survives removal while a write or FIN is pending. */
+    sendOwner?: SubscriptionStateMachine;
     /** The subscription this stream serves, when its alias is associated. */
     subscriptionRequestId?: bigint;
     /** The in-flight FIN, if one has been initiated. While set, the stream
@@ -6686,7 +6691,7 @@ export class MoqtConnection {
         hasExtensions: opts?.hasExtensions ?? false,
         previousObjectId: 0n,
         isFirstObject: true,
-        ...(assoc ? { subscriptionRequestId: assoc.requestId } : {}),
+        ...(assoc ? { subscriptionRequestId: assoc.requestId, sendOwner: assoc.sub } : {}),
       });
       if (assoc?.sub) {
         assoc.sub.incrementStreamCount();
@@ -6736,6 +6741,7 @@ export class MoqtConnection {
 
         const headerBytes = d18 ? encodeSubgroupHeader18(header) : encodeSubgroupHeader(header);
         await writer.write(headerBytes);
+        if (assoc) this.session.recordSubgroupSent(assoc.sub, false);
 
         // A cancellation or pause racing the header write must not leave a live
         // stream authorized to carry Objects. Recheck AFTER the write; if stale,
@@ -6828,6 +6834,7 @@ export class MoqtConnection {
     }
 
     this.assertLocalObjectProperties(extensions);
+    const payloadBytes = payload.byteLength;
     const obj = { objectId, extensions, payload, status: undefined };
     const objectBytes = isRequestStreamDraft(this.session.draftVersion)
       ? encodeSubgroupObject18(obj, state.hasExtensions, state.previousObjectId, state.isFirstObject)
@@ -6846,6 +6853,7 @@ export class MoqtConnection {
     // d18 §8, d22/d23 §5.2: Object age cannot accumulate here; hand-off to
     // the transport is synchronous with application hand-off (no SDK queue).
     await state.writer.write(objectBytes);
+    if (state.sendOwner) this.session.recordObjectSent(state.sendOwner, payloadBytes, performance.now());
 
     state.previousObjectId = objectId as bigint;
     state.isFirstObject = false;
@@ -6881,6 +6889,7 @@ export class MoqtConnection {
     const assoc = this.beginPublishOp(trackAlias, 'sendDatagram', opts?.requestId);
     try {
       if (assoc?.sub) this.assertPublisherLocation(assoc.sub, groupId, objectId);
+      const payloadBytes = payload.byteLength;
       const bytes = encodeObjectDatagram18({
         typeByte: 0x00, // plain OBJECT_DATAGRAM: priority present, no flags
         trackAlias,
@@ -6900,6 +6909,7 @@ export class MoqtConnection {
         // d18 §8, d22/d23 §5.2: synchronous hand-off leaves no SDK queue
         // in which the Object could age before it reaches the transport.
         await writer.write(bytes);
+        if (assoc) this.session.recordObjectSent(assoc.sub, payloadBytes, performance.now(), true);
       } finally {
         writer.releaseLock();
       }
@@ -7008,7 +7018,10 @@ export class MoqtConnection {
               .then(() => reject(state.deliveryFailure), reject);
           });
         }) : undefined;
-        state.fin = state.writer.close().then(() => { state.finFulfilled = true; });
+        state.fin = state.writer.close().then(() => {
+          state.finFulfilled = true;
+          if (state.sendOwner) this.session.recordSubgroupSent(state.sendOwner, true);
+        });
         await (deadline ? Promise.race([state.fin, deadline]) : state.fin);
         closed = true;
       } catch (error) {

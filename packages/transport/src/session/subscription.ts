@@ -64,6 +64,62 @@ export interface SessionReceiveStats {
   readonly endedSubscriptions: readonly SubscriptionReceiveStats[];
 }
 
+/** @experimental Detached send counts. Sent means handed to the transport, not delivered.
+ * Counters start at zero and include subgroup and datagram Objects, excluding FETCH/fill. */
+export interface SendStats {
+  /** Objects whose write fulfilled; failed writes do not count. */
+  readonly objectsSent: number;
+  /** Payload bytes of those Objects, excluding headers and properties. */
+  readonly payloadBytesSent: number;
+  /** Subgroup streams whose header write fulfilled. */
+  readonly subgroupStreamsOpened: number;
+  /** Subgroup streams whose FIN fulfilled; resets do not count. */
+  readonly subgroupStreamsClosed: number;
+  /** Datagram writes that fulfilled; absent on drafts 14 and 16. */
+  readonly datagramsSent?: number;
+  /** Last fulfilled Object write in performance.now() milliseconds; absent before sending. */
+  readonly lastObjectSentMs?: number;
+}
+
+/** @experimental Detached identity and counts for a live served subscription. */
+export interface PublicationSendStats extends SendStats {
+  readonly requestId: bigint;
+  readonly trackAlias: bigint | undefined;
+  readonly trackNamespace: readonly (readonly number[])[] | undefined;
+  readonly trackName: readonly number[] | undefined;
+  readonly initiatedBy: 'subscribe' | 'publish';
+}
+
+/** @experimental On-demand snapshot; reads change nothing and retain no owner references. */
+export interface SessionStats extends SessionReceiveStats {
+  /** Counts across all publications, including ended publications, accumulated at each send. */
+  readonly sendTotals: SendStats;
+  /** Accepted inbound SUBSCRIBEs and our outbound PUBLISHes; ended publications are absent. */
+  readonly publications: readonly PublicationSendStats[];
+}
+
+/** @internal Mutable storage owned by a publication or its session. */
+export class SendCounters {
+  objectsSent = 0;
+  payloadBytesSent = 0;
+  subgroupStreamsOpened = 0;
+  subgroupStreamsClosed = 0;
+  datagramsSent = 0;
+  lastObjectSentMs: number | undefined;
+
+  object(bytes: number, atMs: number): void {
+    this.objectsSent++;
+    this.payloadBytesSent += bytes;
+    this.lastObjectSentMs = Math.max(this.lastObjectSentMs ?? atMs, atMs);
+  }
+
+  snapshot(datagrams: boolean): SendStats {
+    const { datagramsSent, lastObjectSentMs, ...counts } = this;
+    return { ...counts, ...(datagrams ? { datagramsSent } : {}),
+      ...(lastObjectSentMs !== undefined ? { lastObjectSentMs } : {}) };
+  }
+}
+
 /** Experimental detached subscription identity, receive counts, and known end cause. */
 export interface SubscriptionReceiveStats extends ReceiveStats {
   readonly requestId: bigint;
@@ -112,6 +168,8 @@ export class ReceiveCounters {
  * updates apply inline. These values do not prove remote scheduling or a data cutoff.
  */
 export class SubscriptionStateMachine {
+  /** @internal Send accounting by the binding; independent of protocol streamCount. */
+  readonly sent = new SendCounters();
   private readonly received = new ReceiveCounters();
   private receiveEnded = false;
   /** @experimental Counts delivered subgroup objects and datagrams only; FETCH and fill objects belong to session totals. */
