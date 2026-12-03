@@ -183,6 +183,7 @@ await player.load();        // connect, subscribe to catalog, subscribe to track
 player.play();              // start rendering
 player.pause();             // pause rendering
 await player.seek(30_000);  // request a seek; see completion semantics below
+player.jumpToLive();        // live: move to the newest received media; false if nothing newer
 await player.destroy();     // tear down connection and clean up
 
 // State
@@ -250,6 +251,16 @@ optimistically, before output is proven. Historical frame quality selection is
 limited to paused, video-only draft-18/22 playback in the same declared alternate
 set, configuration, shape and common index; historical MSE quality requires matching
 codec and initialization. These limits do not expand ordinary live selection.
+
+`jumpToLive()` needs no timeline. While live playback is playing, MSE playback seeks
+to 2 s before the end of the newest buffered range, crossing a buffered hole if there
+is one, and LOC playback skips received backlog down to a 500 ms cushion when that
+moves it by at least the live buffer floor (the larger of the catalog's minimum and
+target buffers, 500 ms by default). It emits `seeking`, then `seeked` once the video element lands (at once for
+LOC, whose `currentTime` does not move). It returns `false`, with no other effect,
+while paused (resuming LOC already lands at live), when nothing newer is buffered or
+received, when a LOC jump would be shorter than that floor, during a seek or media
+switch, and for output that mixes MSE and LOC.
 
 ### Options
 
@@ -411,7 +422,7 @@ object; the higher-level `Player` instead emits `severity`, `code` and `message`
 | `knownTracks` | object | — | Pre-known codec metadata for TTFF optimization |
 | `catalog` | `{tracks}` | — | Inject catalog externally, skip catalog subscription |
 | `targetLatencyMs` | number | — | Live catch-up target |
-| `liveJumpThresholdMs` | number | 3000 | Live LOC jumps toward received media after 1 s of excess above this threshold; 0 disables |
+| `liveJumpThresholdMs` | number | 3000 | Live LOC jumps toward received media after 1 s of excess above this threshold; 0 disables; `jumpToLive()` works regardless |
 | `maxCatchUpRate` | number | 1.0 | Max playback rate for catch-up |
 | `authority` | string | — | CLIENT_SETUP AUTHORITY for tenant-routed relays (interop override; spec prohibits it over WebTransport) |
 | `warmStartCurrentGroup` | boolean | false | Join live LOC/CMAF/LOCMAF tracks mid-group via Joining FETCH on drafts 14/16/18, or a fill on drafts 22/23; non-fatal if refused |

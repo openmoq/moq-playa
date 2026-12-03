@@ -162,6 +162,7 @@
     "packages/playa/src/player.audio.test.ts",
     "packages/playa/src/player.audio-selection.test.ts",
     "packages/playa/src/player.program-selection.test.ts",
+    "packages/playa/src/player.live-jump.test.ts",
     "packages/playa/src/level-mapper.test.ts",
     "packages/playa/src/selection-menu.test.ts",
     "packages/playa/src/program-menu.test.ts",

@@ -423,6 +423,20 @@ export class Player {
   }
 
   /**
+   * Move live playback to the newest received media; no timeline is needed.
+   * False when not playing live or nothing newer is available. A move emits
+   * seeking, then seeked once the video element lands.
+   */
+  jumpToLive(): boolean {
+    if (this.presentationRetired || this._state !== 'playing' || !this.engine.jumpToLive()) return false;
+    this.emitter.emit('seeking', { targetTime: this.currentTime });
+    const seeked = () => { if (!this.presentationRetired) this.emitter.emit('seeked', { currentTime: this.currentTime }); };
+    if (this.videoElement?.seeking) this.videoElement.addEventListener('seeked', seeked, { once: true });
+    else seeked();
+    return true;
+  }
+
+  /**
    * Set quality level by index, or 'auto' for ABR.
    *
    * When a number is passed, ABR is disabled and the engine switches
