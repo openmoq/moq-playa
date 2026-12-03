@@ -644,6 +644,13 @@ export interface MediaSourceLike extends VideoPlayoutCounters {
    */
   tryRecoverBufferedGap?(error: Error): boolean;
 
+  /**
+   * Seek playing live media into the newest buffered range, crossing any hole,
+   * without flushing. False when paused, not yet started, or already within the
+   * adapter's live-edge target of that range's end.
+   */
+  seekToLiveEdge?(): boolean;
+
   /** Per-source replay state; display names remain unchanged when an opaque key is supplied. */
   getCommittedGroupFloor?(mediaType: 'video' | 'audio', trackName: string, sourceKey?: string): bigint | undefined;
   clearTimeline?(mediaType: 'video' | 'audio', trackName: string, sourceKey?: string): void;

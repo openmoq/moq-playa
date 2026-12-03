@@ -755,13 +755,13 @@ export class MseMediaSource implements MediaSourceLike {
    */
   onStallRecovered: ((durationMs: number) => void) | null = null;
   /** Fired after the adapter repositioned playback toward the live edge —
-   *  'behind-live' (buffered-ahead cap) or 'quota' (flush + rejoin after
-   *  QuotaExceededError). INFORMATIONAL, concrete-class only: it is NOT part of
-   *  MediaSourceLike and MoqtPlayer does not wire it yet — an app holding the
-   *  concrete adapter may use it for logging, or (future work) the player could
-   *  consume it to request fresh keyframe-led media when the publisher doesn't
-   *  keyframe-align chunks. */
-  onLiveEdgeResync: ((reason: 'quota' | 'behind-live') => void) | null = null;
+   *  'behind-live' (buffered-ahead cap), 'quota' (flush + rejoin after
+   *  QuotaExceededError) or 'request' ({@link seekToLiveEdge}). INFORMATIONAL,
+   *  concrete-class only: it is NOT part of MediaSourceLike and MoqtPlayer
+   *  does not wire it yet — an app holding the concrete adapter may use it for
+   *  logging, or (future work) the player could consume it to request fresh
+   *  keyframe-led media when the publisher doesn't keyframe-align chunks. */
+  onLiveEdgeResync: ((reason: 'quota' | 'behind-live' | 'request') => void) | null = null;
 
   /**
    * Fired when the playhead-wedge watchdog detects or escalates a wedge
@@ -4049,13 +4049,34 @@ export class MseMediaSource implements MediaSourceLike {
         const target = Math.max(start, end - this.targetAheadSec);
         if (target > ct) {
           this.logWarn('[MSE] behind live by %ss — jumping %s -> %s', ahead.toFixed(1), ct.toFixed(2), target.toFixed(2));
-          v.currentTime = target;
-          this.noteSelfSeek();
-          this.onLiveEdgeResync?.('behind-live');
+          this.resyncToLiveEdge(target, 'behind-live');
         }
       }
       return; // containing range handled (or within cap) — done either way
     }
+  }
+
+  /** See {@link MediaSourceLike.seekToLiveEdge}. */
+  seekToLiveEdge(): boolean {
+    const v = this.video;
+    if (this.destroyed || !this.playTriggered || v.paused || v.error !== null) return false;
+    let start: number, end: number;
+    try {
+      const buffered = v.buffered;
+      if (buffered.length === 0) return false;
+      start = buffered.start(buffered.length - 1);
+      end = buffered.end(buffered.length - 1);
+    } catch { return false; }
+    const target = Math.max(start, end - this.targetAheadSec);
+    if (!(target > v.currentTime + MseMediaSource.GAP_MOVE_TOLERANCE_SEC)) return false;
+    this.resyncToLiveEdge(target, 'request');
+    return true;
+  }
+
+  private resyncToLiveEdge(target: number, reason: 'quota' | 'behind-live' | 'request'): void {
+    this.video.currentTime = target;
+    this.noteSelfSeek();
+    this.onLiveEdgeResync?.(reason);
   }
 
   /**
@@ -4411,9 +4432,7 @@ export class MseMediaSource implements MediaSourceLike {
             this.quotaFlushInFlight = false;
             const target = buffered.start(buffered.length - 1);
             this.logWarn('[MSE] quota flush recovery: rejoining playback at %ss', target.toFixed(2));
-            this.video.currentTime = target;
-            this.noteSelfSeek();
-            this.onLiveEdgeResync?.('quota');
+            this.resyncToLiveEdge(target, 'quota');
           }
         }
       }

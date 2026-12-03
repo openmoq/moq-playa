@@ -1622,6 +1622,83 @@ describe('MseMediaSource — live-buffer management', () => {
         expect(resyncs).toContain('behind-live');
     });
 
+    it('seekToLiveEdge lands targetAheadSec before the end of the newest range', async () => {
+        const { adapter, video } = await makePlayingAdapter();
+        video.currentTime = 10;
+        video.buffered = makeTimeRanges([[0, 30]]);
+        const resyncs: string[] = [];
+        adapter.onLiveEdgeResync = (r) => resyncs.push(r);
+
+        expect(adapter.seekToLiveEdge()).toBe(true);
+        expect(video.currentTime).toBe(28);
+        expect(resyncs).toEqual(['request']);
+    });
+
+    it('seekToLiveEdge crosses a buffered hole into the newest range', async () => {
+        const { adapter, video } = await makePlayingAdapter();
+        video.currentTime = 16.55;
+        video.buffered = makeTimeRanges([[6.8, 16.6], [21.6, 33.2]]);
+
+        expect(adapter.seekToLiveEdge()).toBe(true);
+        expect(video.currentTime).toBeCloseTo(31.2, 5);
+    });
+
+    it('seekToLiveEdge lands at the start of a newest range shorter than targetAheadSec', async () => {
+        const { adapter, video } = await makePlayingAdapter();
+        video.currentTime = 10;
+        video.buffered = makeTimeRanges([[0, 20], [25, 26]]);
+
+        expect(adapter.seekToLiveEdge()).toBe(true);
+        expect(video.currentTime).toBe(25);
+    });
+
+    it('seekToLiveEdge declines at the live edge and with nothing buffered', async () => {
+        const { adapter, video } = await makePlayingAdapter();
+        video.buffered = makeTimeRanges([[0, 30]]);
+        video.currentTime = 27.97;
+        expect(adapter.seekToLiveEdge()).toBe(false);
+        video.currentTime = 29;
+        expect(adapter.seekToLiveEdge()).toBe(false);
+        video.buffered = makeTimeRanges([]);
+        video.currentTime = 10;
+        expect(adapter.seekToLiveEdge()).toBe(false);
+        expect(video.currentTime).toBe(10);
+    });
+
+    it('seekToLiveEdge declines while paused or failed, before startup and after destroy', async () => {
+        const ready = await makeReadyAdapter();
+        ready.video.rejectPlay = true;
+        ready.video.currentTime = 1;
+        ready.video.buffered = makeTimeRanges([[0, 30]]);
+        expect(ready.adapter.seekToLiveEdge()).toBe(false);
+
+        const { adapter, video } = await makePlayingAdapter();
+        video.currentTime = 10;
+        video.buffered = makeTimeRanges([[0, 30]]);
+        video.paused = true;
+        expect(adapter.seekToLiveEdge()).toBe(false);
+        video.paused = false;
+        adapter.setPlaybackIntent(false);
+        expect(adapter.seekToLiveEdge()).toBe(false);
+        adapter.setPlaybackIntent(true);
+        video.error = { code: 3, message: 'decode' };
+        expect(adapter.seekToLiveEdge()).toBe(false);
+        video.error = null;
+        adapter.destroy();
+        expect(adapter.seekToLiveEdge()).toBe(false);
+        expect(video.currentTime).toBe(10);
+        expect(ready.video.currentTime).toBe(1);
+    });
+
+    it('the behind-live chase still ignores newer ranges', async () => {
+        const { adapter, video } = await makePlayingAdapter();
+        video.currentTime = 2;
+        video.buffered = makeTimeRanges([[0, 10], [12, 40]]);
+
+        (adapter as any).maybeChaseLiveEdge();
+        expect(video.currentTime).toBe(2);
+    });
+
     it('QuotaExceededError with played-out media: evicts, retries the SAME chunk once, no error events', async () => {
         const { adapter, video, vsb } = await makePlayingAdapter();
         const errors: Error[] = [];
@@ -3462,6 +3539,19 @@ describe('buffered-hole gap-jump', () => {
         expect(stalls).toHaveLength(1);
         expect(stalls[0]!.cause).toBe('media-gap');
         expect(stalls[0]!.durationMs).toBeGreaterThanOrEqual(2_000);
+    });
+
+    it('a requested live-edge seek disarms a waiting candidate through its seeking event', () => {
+        const { adapter, video, jumps, check } = gapSetup();
+        check(0);
+        expect(adapter.seekToLiveEdge()).toBe(true);
+        expect(video.currentTime).toBe(23);
+        video.fire('seeking');
+        video.currentTime = 19.25;
+        video.seekCount = 0;
+        check(2_100);
+        expect(video.seekCount).toBe(0);
+        expect(jumps).toHaveLength(0);
     });
 
     it('commit-before-publish: a throwing onStall listener does not prevent the seek or onGapJump', () => {
