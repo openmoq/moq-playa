@@ -981,7 +981,7 @@ export class MoqtConnection {
     // Outgoing data-stream / fetch / namespace writers — abort each, then drop.
     for (const st of this.outgoingStreams.values()) {
       st.cancelDeliveryTimer?.();
-      this.swallow(() => st.writer.abort(reason).then(() => this.recordPublisherReset(st, reason)));
+      this.swallow(() => this.observePublisherReset(st, reason, () => st.writer.abort(reason)));
     }
     this.outgoingStreams.clear();
     for (const st of this.fetchOutgoingStreams.values()) this.swallow(() => st.writer.abort(reason));
@@ -1479,15 +1479,22 @@ export class MoqtConnection {
     deliveryFailure?: MoqtConnectionError;
   }>();
 
-  private readonly countedPublisherResets = new WeakSet<WritableStreamDefaultWriter<Uint8Array>>();
+  private readonly publisherResetProofs = new WeakSet<WritableStreamDefaultWriter<Uint8Array>>();
 
-  private recordPublisherReset(state: { writer: WritableStreamDefaultWriter<Uint8Array>; sendOwner?: SubscriptionStateMachine; finFulfilled?: boolean }, reason: unknown): void {
-    if (!state.sendOwner || state.finFulfilled || this.countedPublisherResets.has(state.writer)) return;
-    this.countedPublisherResets.add(state.writer);
+  private observePublisherReset(state: { writer: WritableStreamDefaultWriter<Uint8Array>; sendOwner?: SubscriptionStateMachine; finFulfilled?: boolean }, reason: unknown, reset: () => Promise<void>): Promise<void> {
+    // Errored/erroring writers and released locks cannot prove a new reset.
+    let healthy = false;
+    try { healthy = state.writer.desiredSize !== null; } catch { /* released lock */ }
+    if (!healthy || this.publisherResetProofs.has(state.writer)) return reset();
     // W3C WebTransport uses 0 when the abort reason has no stream error code.
     const code = reason && typeof reason === 'object' && 'streamErrorCode' in reason
       && typeof reason.streamErrorCode === 'number' ? reason.streamErrorCode : 0;
-    this.session.recordSubgroupResetSent(state.sendOwner, code);
+    this.publisherResetProofs.add(state.writer);
+    const proof = reset();
+    void proof.then(() => {
+      if (state.sendOwner && !state.finFulfilled) this.session.recordSubgroupResetSent(state.sendOwner, code);
+    }, () => {});
+    return proof;
   }
 
   private readonly publisherSubgroupTimeouts = new WeakMap<SubscriptionStateMachine, number>();
@@ -6568,10 +6575,10 @@ export class MoqtConnection {
           const reason = this.publisherResetReasons.get(requestId) ?? new Error('subscription cancelled — RESET_STREAM (§5.1.1)');
           try {
             aborts.push(
-              (this.transport?.resetSendStream
+              this.observePublisherReset(st, reason, () => this.transport?.resetSendStream
                 ? this.transport.resetSendStream(st.writer, reason, 'fin' in st ? st.fin : st.closing)
                 : st.writer.abort(reason))
-                .then(() => { this.recordPublisherReset(st, reason); return true; }, () => Boolean('finFulfilled' in st && st.finFulfilled)),
+                .then(() => true, () => Boolean('finFulfilled' in st && st.finFulfilled)),
             );
           } catch {
             aborts.push(Promise.resolve(false));
@@ -6667,13 +6674,13 @@ export class MoqtConnection {
 
       // A cancellation or Forward=0 transition while the transport open was
       // pending makes this operation stale. Abort the fresh writer and reject
-      // WITHOUT writing a header, registering the stream, or counting it.
+      // WITHOUT writing a header, registering the stream, or counting it as opened.
       if (assoc && !this.publisherOpCurrent(assoc.requestId, assoc.generation)) {
         const paused = this.publisherSubscriptionForRequest(assoc.requestId)?.forwardState === ForwardState.PAUSED;
         const reason = this.publisherResetReasons.get(assoc.requestId) ?? new Error('subgroup open no longer permitted before header (§5.1)');
         try {
-          await (this.transport.resetSendStream ? this.transport.resetSendStream(writer, reason) : writer.abort(reason));
-          this.recordPublisherReset({ writer, sendOwner: assoc.sub }, reason);
+          await this.observePublisherReset({ writer, sendOwner: assoc.sub }, reason,
+            () => this.transport!.resetSendStream ? this.transport!.resetSendStream(writer, reason) : writer.abort(reason));
         } catch {
           if (this.failedUpdateTerminations.has(assoc.requestId) || this.malformedTerminations.has(assoc.requestId)) {
             this.closeSessionInternalError('Late publisher allocation could not be reset');
@@ -6716,9 +6723,9 @@ export class MoqtConnection {
       }
 
       const state = this.outgoingStreams.get(streamId)!;
-      const dropStreamKeepingCount = async (err: unknown, headerWritten = false): Promise<void> => {
+      const dropStreamKeepingCount = async (err: unknown): Promise<void> => {
         const reason = err instanceof Error ? err : new Error(String(err));
-        try { await writer.abort(reason); if (headerWritten) this.recordPublisherReset(state, reason); } catch { /* already gone */ }
+        try { await this.observePublisherReset(state, reason, () => writer.abort(reason)); } catch { /* already gone */ }
         if (assoc) {
           const open = this.openSubgroupsByRequest.get(assoc.requestId);
           if (open) {
@@ -6762,7 +6769,7 @@ export class MoqtConnection {
         // abort and reject (the Stream Count remains retained).
         if (assoc && !this.publisherOpCurrent(assoc.requestId, assoc.generation)) {
           const paused = this.publisherSubscriptionForRequest(assoc.requestId)?.forwardState === ForwardState.PAUSED;
-          await dropStreamKeepingCount(new Error('subgroup open no longer permitted during header write (§5.1)'), true);
+          await dropStreamKeepingCount(new Error('subgroup open no longer permitted during header write (§5.1)'));
           throw new MoqtConnectionError(
             paused
               ? `openSubgroup: subscription for track alias ${trackAlias} changed to Forward State 0 while writing the header (§5.1)`
@@ -6967,9 +6974,9 @@ export class MoqtConnection {
     } catch (error) { return Promise.reject(error); }
     state.cancelDeliveryTimer?.();
     state.resetting = Promise.resolve().then(async () => {
-      const reset = Promise.resolve().then(() => this.transport?.resetSendStream
+      const reset = Promise.resolve().then(() => this.observePublisherReset(state, reason, () => this.transport?.resetSendStream
         ? this.transport.resetSendStream(state.writer, reason, state.fin)
-        : state.writer.abort(reason)).then(() => { this.recordPublisherReset(state, reason); return true; }, () => false);
+        : state.writer.abort(reason))).then(() => true, () => false);
       if (!await this.allFulfilledWithin([reset], MoqtConnection.PUBLISHER_ABORT_DEADLINE_MS)) {
         // d18 §8, d22/d23 §5.2: a fulfilled FIN already proves commitment.
         if (!state.finFulfilled) this.closeSessionInternalError('Could not prove subgroup reset');

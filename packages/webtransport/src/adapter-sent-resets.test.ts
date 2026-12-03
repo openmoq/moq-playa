@@ -50,3 +50,20 @@ it('counts session teardown resets only once', async () => {
     expect(f.server.getStats!().sendTotals.subgroupStreamResetsSentByCode).toEqual({ 0: 1 });
   } finally { await f.client.close(); await f.server.close(); }
 });
+
+it('keeps the wire code when teardown overlaps a reset awaiting proof', async () => {
+  const f = await connectedPair(23);
+  f.b.createStreamError = code => Object.assign(new Error('reset'), { streamErrorCode: code });
+  f.server.onSubscribe = id => { void f.server.acceptSubscribe(id, 41n); };
+  let release!: () => void;
+  try {
+    await f.client.subscribe(ns('live'), nm('video')); await flush(128);
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    f.b.resetSendStream = async (writer, reason) => { await writer.abort(reason); await gate; };
+    const stream = await f.server.openSubgroup(41n, 0n, 0n);
+    const resetting = f.server.resetSubgroup(stream); await flush(128);
+    await f.server.close(); await flush(128);
+    release(); await resetting;
+    expect(f.server.getStats!().sendTotals.subgroupStreamResetsSentByCode).toEqual({ 1: 1 });
+  } finally { release?.(); await f.client.close(); await f.server.close(); }
+});
