@@ -375,7 +375,9 @@ a later viewer choice.
 
 Each `error` event carries a `severity`, a numeric `code` and a `message`.
 `fatal` means playback cannot continue: `state` becomes `'error'`. `recoverable`
-covers the engine's transient and degraded errors, and playback continues. The
+covers the engine's transient and degraded errors: `state` does not change, and
+the player carries on or keeps trying. Some arrive before playback has started,
+such as `CATALOG_WAIT_TIMEOUT` while the catalog is still awaited. The
 severity belongs to each event, not to the code: some codes are fatal in one
 situation and recoverable in another.
 
