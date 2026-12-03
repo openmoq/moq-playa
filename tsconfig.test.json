@@ -67,6 +67,7 @@
     "packages/player/src/player-loc-catch-up.test.ts",
     "packages/player/src/live-catch-up.test.ts",
     "packages/player/src/player-late-audio.loopback.test.ts",
+    "packages/player/src/player-jump-to-live.loopback.test.ts",
     "examples/node-relay/src/wt-adapter.test.ts",
     "packages/transport/src/session/session-update-staging.test.ts",
     "packages/player/src/abr-source-paced.sim.test.ts",
