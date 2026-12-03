@@ -85,13 +85,21 @@ export interface SendStats {
   readonly lastObjectSentMs?: number;
 }
 
-/** @experimental Detached identity and counts for a live served subscription. */
+/** @experimental Detached identity, counts and end cause for a served subscription. */
 export interface PublicationSendStats extends SendStats {
   readonly requestId: bigint;
   readonly trackAlias: bigint | undefined;
   readonly trackNamespace: readonly (readonly number[])[] | undefined;
   readonly trackName: readonly number[] | undefined;
   readonly initiatedBy: 'subscribe' | 'publish';
+  /** Null while live; otherwise the protocol cause or local removal cause. */
+  readonly endedBy: SubscriptionEndedBy | null;
+  /** PUBLISH_DONE status; present with undefined unless ended by PUBLISH_DONE. */
+  readonly terminationCode: bigint | undefined;
+  /** Refusal code; present with undefined unless ended by REQUEST_ERROR. */
+  readonly errorCode: bigint | undefined;
+  /** Terminal message reason; present with undefined without a terminal message. */
+  readonly errorReason: string | undefined;
 }
 
 /** @experimental On-demand snapshot; reads change nothing and retain no owner references. */
@@ -100,6 +108,9 @@ export interface SessionStats extends SessionReceiveStats {
   readonly sendTotals: SendStats;
   /** Accepted inbound SUBSCRIBEs and our outbound PUBLISHes; ended publications are absent. */
   readonly publications: readonly PublicationSendStats[];
+  /** Most recent 32 ended publications, oldest first; retained at removal, independently of receive history.
+   * Includes writes and resets proven after removal; reads never change retention. */
+  readonly endedPublications: readonly PublicationSendStats[];
 }
 
 /** @internal Mutable storage owned by a publication or its session. */

@@ -84,7 +84,7 @@ import { RequestIdAllocator, RequestIdError, RequestIdTrackingLimitError } from 
 import { getProtocolProfile, type ProtocolProfile } from '../profile.js';
 import type { RequestEndpoint } from './request-endpoint.js';
 import { RequestCounters } from './request-stats.js';
-import { SendCounters, type SessionStats, ReceiveCounters, SubscriptionStateMachine, type SubscriptionReceiveStats, type SessionReceiveStats, type SubscriptionEndedBy } from './subscription.js';
+import { SendCounters, type SessionStats, type PublicationSendStats, ReceiveCounters, SubscriptionStateMachine, type SubscriptionReceiveStats, type SessionReceiveStats, type SubscriptionEndedBy } from './subscription.js';
 import { FetchStateMachine } from './fetch.js';
 import { supportedPropertyFault } from '../control/property-semantics.js';
 import type { GroupOrder } from '../data/types.js';
@@ -656,6 +656,7 @@ export class Session {
   private readonly sent = new SendCounters();
   private readonly received = new ReceiveCounters();
   private readonly endedSubscriptions: SubscriptionReceiveStats[] = [];
+  private readonly endedPublications: { sub: SubscriptionStateMachine; endedBy: SubscriptionEndedBy; refusal: Pick<PublicationSendStats, 'errorCode' | 'errorReason'> | undefined }[] = [];
   private readonly retainedSubscriptions = new WeakSet<SubscriptionStateMachine>();
 
   /** @internal Detached on-demand values for the binding's experimental snapshot. */
@@ -670,17 +671,16 @@ export class Session {
     };
   }
 
-  /** @internal Detached send values; no folding or eviction on read or termination. */
-  getSendStats(): Pick<SessionStats, 'sendTotals' | 'publications'> {
+  /** @internal Detached send values; no folding, and no eviction on read. */
+  getSendStats(): Pick<SessionStats, 'sendTotals' | 'publications' | 'endedPublications'> {
     const datagrams = isRequestStreamDraft(this._draftVersion);
     return { sendTotals: this.sent.snapshot(datagrams),
       publications: this._state === SessionState.CLOSED ? [] :
         [...this.incomingSubscriptions.values(), ...this.outgoingPublishes.values()]
           .filter(sub => !sub.isTerminated && (this.outgoingPublishes.get(sub.requestId) === sub
             || (!sub.isPublishInitiated && !sub.isPending)))
-          .map(sub => ({ ...sub.sent.snapshot(datagrams), requestId: sub.requestId, trackAlias: sub.trackAlias,
-            trackNamespace: sub.trackNamespace?.map(segment => Array.from(segment)), trackName: sub.trackName && Array.from(sub.trackName),
-            initiatedBy: sub.isPublishInitiated ? 'publish' : 'subscribe' })),
+          .map(sub => this.publicationSendStats(sub, null)),
+      endedPublications: this.endedPublications.map(({ sub, endedBy, refusal }) => ({ ...this.publicationSendStats(sub, endedBy), ...refusal })),
     };
   }
 
@@ -716,18 +716,31 @@ export class Session {
       endedBy, errorCode: sub.errorCode, terminationCode: sub.terminationCode, errorReason: sub.errorReason };
   }
 
-  private retainSubscription(sub: SubscriptionStateMachine, endedBy: SubscriptionEndedBy): void {
-    if (!this.isReceiveSubscription(sub) || this.retainedSubscriptions.has(sub)) return;
-    sub.endReceiveStats();
+  private publicationSendStats(sub: SubscriptionStateMachine, endedBy: SubscriptionEndedBy | null): PublicationSendStats {
+    return { ...sub.sent.snapshot(isRequestStreamDraft(this._draftVersion)), requestId: sub.requestId, trackAlias: sub.trackAlias,
+      trackNamespace: sub.trackNamespace?.map(segment => Array.from(segment)), trackName: sub.trackName && Array.from(sub.trackName),
+      initiatedBy: sub.isPublishInitiated ? 'publish' : 'subscribe', endedBy,
+      errorCode: sub.errorCode, terminationCode: sub.terminationCode, errorReason: sub.errorReason };
+  }
+
+  private retainSubscription(sub: SubscriptionStateMachine, endedBy: SubscriptionEndedBy, refusal?: Pick<PublicationSendStats, 'errorCode' | 'errorReason'>): void {
+    if (this.retainedSubscriptions.has(sub)) return;
+    endedBy = sub.terminationCause === 'publisher-unsubscribed' ? 'unsubscribed' : sub.terminationCause ?? endedBy;
     this.retainedSubscriptions.add(sub);
-    this.endedSubscriptions.push(this.subscriptionReceiveStats(sub, sub.terminationCause === 'publisher-unsubscribed' ? 'unsubscribed' : sub.terminationCause ?? endedBy));
+    if (!this.isReceiveSubscription(sub)) {
+      this.endedPublications.push({ sub, endedBy, refusal });
+      if (this.endedPublications.length > 32) this.endedPublications.shift();
+      return;
+    }
+    sub.endReceiveStats();
+    this.endedSubscriptions.push(this.subscriptionReceiveStats(sub, endedBy));
     // Recent churn remains inspectable without retaining an unbounded session history.
     if (this.endedSubscriptions.length > 32) this.endedSubscriptions.shift();
   }
 
-  private removeSubscription(map: Map<bigint, SubscriptionStateMachine>, id: bigint, endedBy: SubscriptionEndedBy): void {
+  private removeSubscription(map: Map<bigint, SubscriptionStateMachine>, id: bigint, endedBy: SubscriptionEndedBy, refusal?: Pick<PublicationSendStats, 'errorCode' | 'errorReason'>): void {
     const sub = map.get(id);
-    if (sub) this.retainSubscription(sub, endedBy);
+    if (sub) this.retainSubscription(sub, endedBy, refusal);
     map.delete(id);
   }
 
@@ -1864,7 +1877,7 @@ export class Session {
     // draft-18 §10.10: our outbound PUBLISH rejected — terminate only that publish.
     const outPubErr = this.outgoingPublishes.get(msg.requestId as bigint);
     if (outPubErr) {
-      this.removeSubscription(this.outgoingPublishes, msg.requestId as bigint, 'request-error');
+      this.removeSubscription(this.outgoingPublishes, msg.requestId as bigint, 'request-error', { errorCode: msg.errorCode, errorReason: msg.errorReason });
     this.incomingJoiningLocations.delete(msg.requestId as bigint);
       return [];
     }

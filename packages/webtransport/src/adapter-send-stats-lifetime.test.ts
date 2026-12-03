@@ -56,6 +56,8 @@ for (const end of ['unsubscribe', 'close'] as const) {
       expect(stats.publications).toEqual([]);
       expect(stats.sendTotals).toMatchObject({ objectsSent: 1, payloadBytesSent: 3,
         subgroupStreamsOpened: 1, subgroupStreamsClosed: 0 });
+      expect(stats.endedPublications[0]).toMatchObject({ requestId: id, objectsSent: 1,
+        payloadBytesSent: 3, subgroupStreamResetsSentByCode: { 0: 1 } });
       expect(f.server.getStats!()).toEqual(stats);
     } finally { release?.(); await f.client.close(); await f.server.close(); }
   });
