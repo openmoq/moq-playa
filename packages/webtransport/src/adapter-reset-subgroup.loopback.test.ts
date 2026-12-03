@@ -52,7 +52,7 @@ it.each([14, 16, 18, 22] as const)('draft%s reset retires exactly one stream, jo
   } finally { release(); await f.cleanup(); }
 });
 
-it('pending FIN reset uses backend proof and concurrent close joins the reset outcome', async () => {
+it('pending FIN reset keeps its result while concurrent closes share the FIN failure', async () => {
   const f = await active();
   try {
     expect(typeof f.server.resetSubgroup).toBe('function');
@@ -72,8 +72,12 @@ it('pending FIN reset uses backend proof and concurrent close joins the reset ou
       }
     });
     Object.assign(f.b, { resetSendStream: reset });
-    await Promise.all([f.server.resetSubgroup(id), f.server.closeSubgroup(id)]);
-    expect(await finOutcome).toBeInstanceOf(Error); expect(reset).toHaveBeenCalledTimes(1);
+    const resetting = f.server.resetSubgroup(id);
+    const joinedClose = f.server.closeSubgroup(id).catch(error => error);
+    await expect(resetting).resolves.toBeUndefined();
+    expect(await joinedClose).toBe(await finOutcome);
+    expect(await finOutcome).toMatchObject({ streamErrorCode: 1 });
+    expect(reset).toHaveBeenCalledTimes(1);
     expect(f.server.session.state).toBe(SessionState.ESTABLISHED);
     await f.server.publishDone(f.sub.requestId, varint(0n), 'done');
   } finally { await f.cleanup(); }

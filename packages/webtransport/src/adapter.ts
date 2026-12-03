@@ -976,7 +976,10 @@ export class MoqtConnection {
     }
     this.dataStreamReaders.clear();
     // Outgoing data-stream / fetch / namespace writers — abort each, then drop.
-    for (const st of this.outgoingStreams.values()) this.swallow(() => st.writer.abort(reason));
+    for (const st of this.outgoingStreams.values()) {
+      st.cancelDeliveryTimer?.();
+      this.swallow(() => st.writer.abort(reason));
+    }
     this.outgoingStreams.clear();
     for (const st of this.fetchOutgoingStreams.values()) this.swallow(() => st.writer.abort(reason));
     this.fetchOutgoingStreams.clear();
@@ -1464,7 +1467,14 @@ export class MoqtConnection {
     closing?: Promise<void>;
     resetting?: Promise<void>;
     fin?: Promise<void>;
+    finFulfilled?: boolean;
+    publisherSubgroupTimeoutMs: number;
+    timeoutPropertiesRead?: boolean;
+    cancelDeliveryTimer?: () => void;
+    deliveryFailure?: MoqtConnectionError;
   }>();
+
+  private readonly publisherSubgroupTimeouts = new WeakMap<SubscriptionStateMachine, number>();
 
   /** Counter for synthetic outgoing stream IDs. */
   private nextOutgoingStreamId = 0n;
@@ -2311,6 +2321,7 @@ export class MoqtConnection {
     // Associate the advertised alias with this publish for §10.11 Stream Count
     // accounting and terminal enforcement on the data-plane APIs.
     this.addPublisherAliasRequest(trackAlias, requestId);
+    this.rememberPublisherSubgroupTimeout(requestId, actions);
     if (isRequestStreamDraft(this.session.draftVersion)) {
       const publishMsg = (actions.find((a) => a.type === 'send_control') as SendControlAction).message;
       // Roll back the publisher-alias authority too (so openSubgroup can't publish
@@ -2485,6 +2496,17 @@ export class MoqtConnection {
       MoqtConnection.minNonzeroMs(pubObj, subObj),
       MoqtConnection.minNonzeroMs(pubSub, subSub),
     );
+  }
+
+  /** d18 §8, d22/d23 §5.2: retain the publisher property in the emitted response/PUBLISH. */
+  private rememberPublisherSubgroupTimeout(requestId: bigint, actions: SessionOutboundAction[]): void {
+    if (!isRequestStreamDraft(this.session.draftVersion)) return;
+    const sub = this.publisherSubscriptionForRequest(requestId);
+    const action = actions.find(a => a.type === 'send_control'
+      && (a.message.type === 'SUBSCRIBE_OK' || a.message.type === 'PUBLISH'));
+    if (sub && action?.type === 'send_control') {
+      this.publisherSubgroupTimeouts.set(sub, this.trackPropMs(this.trackPropsOf(action.message), 0x06n) ?? 0);
+    }
   }
 
   /** Read a varint delivery-timeout Message Parameter (ms) from a Parameters map. */
@@ -5482,7 +5504,10 @@ export class MoqtConnection {
     // §10.11: authorize publisher data-plane ops (openSubgroup / sendObject /
     // sendDatagram) on this alias ONLY for an inbound SUBSCRIBE we serve — never for
     // an inbound PUBLISH, where we are the subscriber.
-    if (!isPublishInitiated) this.addPublisherAliasRequest(trackAlias, requestId);
+    if (!isPublishInitiated) {
+      this.addPublisherAliasRequest(trackAlias, requestId);
+      this.rememberPublisherSubgroupTimeout(requestId, actions);
+    }
     // §8: for an inbound PUBLISH (we are the subscriber), COMPUTE the effective
     // timeout by combining the publisher's Track-Property timeouts (captured at bind)
     // with OUR PUBLISH_OK Message Parameters — but DEFER committing it until the
@@ -6512,8 +6537,10 @@ export class MoqtConnection {
       for (const sid of [...open]) {
         const st = this.outgoingStreams.get(sid) ?? this.fetchOutgoingStreams.get(sid);
         if (st) {
+          if ('cancelDeliveryTimer' in st) st.cancelDeliveryTimer?.();
           if ('resetting' in st && st.resetting) {
-            aborts.push(st.resetting.then(() => true, () => false));
+            // §5.1.1: fulfilled FIN also proves the stream closed.
+            aborts.push(st.resetting.then(() => true, () => Boolean('finFulfilled' in st && st.finFulfilled)));
             continue;
           }
           this.outgoingStreams.delete(sid);
@@ -6528,7 +6555,7 @@ export class MoqtConnection {
               (this.transport?.resetSendStream
                 ? this.transport.resetSendStream(st.writer, reason, 'fin' in st ? st.fin : st.closing)
                 : st.writer.abort(reason))
-                .then(() => true, () => false),
+                .then(() => true, () => Boolean('finFulfilled' in st && st.finFulfilled)),
             );
           } catch {
             aborts.push(Promise.resolve(false));
@@ -6655,6 +6682,7 @@ export class MoqtConnection {
       this.outgoingStreams.set(streamId, {
         orderWritable, writer,
         groupId,
+        publisherSubgroupTimeoutMs: assoc?.sub ? this.publisherSubgroupTimeouts.get(assoc.sub) ?? 0 : 0,
         hasExtensions: opts?.hasExtensions ?? false,
         previousObjectId: 0n,
         isFirstObject: true,
@@ -6805,6 +6833,18 @@ export class MoqtConnection {
       ? encodeSubgroupObject18(obj, state.hasExtensions, state.previousObjectId, state.isFirstObject)
       : encodeSubgroupObject(obj, state.hasExtensions, varint(state.previousObjectId), state.isFirstObject);
 
+    // d22/d23 §5.2: only the first Object overrides the publisher's Track Property.
+    if (isDraft22(this.session.draftVersion) && !state.timeoutPropertiesRead) {
+      state.timeoutPropertiesRead = true;
+      if (extensions && state.hasExtensions) {
+        const { entries } = decodePropertyBlock(extensions, 0, { profile: 'd18-delta-vi64' });
+        const value = entries.find(entry => entry.id === 0x06n)?.value;
+        if (typeof value === 'bigint') state.publisherSubgroupTimeoutMs = Number(value);
+      }
+    }
+
+    // d18 §8, d22/d23 §5.2: Object age cannot accumulate here; hand-off to
+    // the transport is synchronous with application hand-off (no SDK queue).
     await state.writer.write(objectBytes);
 
     state.previousObjectId = objectId as bigint;
@@ -6857,6 +6897,8 @@ export class MoqtConnection {
         throw new MoqtConnectionError('Transport datagrams are not writable', { errorSource: 'transport' });
       }
       try {
+        // d18 §8, d22/d23 §5.2: synchronous hand-off leaves no SDK queue
+        // in which the Object could age before it reaches the transport.
         await writer.write(bytes);
       } finally {
         writer.releaseLock();
@@ -6875,30 +6917,38 @@ export class MoqtConnection {
   /**
    * Reset one open outgoing subgroup with CANCELLED (0x1), on every supported
    * draft (14, 16, 18, 22). Other streams and the subscription remain usable.
-   * Further sends reject; closeSubgroup and repeated resets join the active reset.
+   * Further sends reject; repeated resets join the active reset. closeSubgroup
+   * joins an in-flight close first, otherwise the active reset.
    * Resolves after local reset completion, not peer acknowledgement. The stream
    * still counts in PUBLISH_DONE. An unproven reset closes the session with
-   * INTERNAL_ERROR; an absent or throwing createStreamError rejects before mutation.
+   * INTERNAL_ERROR unless FIN fulfilled; an absent or throwing createStreamError
+   * rejects before mutation.
    * @see draft-ietf-moq-transport-14 §10.4.3
    * @see draft-ietf-moq-transport-16 §10.4.3
    * @see draft-ietf-moq-transport-18 §11.4.3
    * @see draft-ietf-moq-transport-22 §11.3.2
    */
   resetSubgroup(streamId: bigint): Promise<void> {
+    return this.resetSubgroupWithCode(streamId, 1, new Error('Subgroup cancelled'));
+  }
+
+  private resetSubgroupWithCode(streamId: bigint, code: number, cause: Error): Promise<void> {
     const state = this.outgoingStreams.get(streamId);
     if (!state) return Promise.reject(new Error(`Unknown outgoing stream ${streamId}`));
     if (state.resetting) return state.resetting;
     let reason: Error;
     try {
       if (!this.transport?.createStreamError) throw new Error('createStreamError is unavailable');
-      reason = this.transport.createStreamError(1, new Error('Subgroup cancelled'));
+      reason = this.transport.createStreamError(code, cause);
     } catch (error) { return Promise.reject(error); }
+    state.cancelDeliveryTimer?.();
     state.resetting = Promise.resolve().then(async () => {
       const reset = Promise.resolve().then(() => this.transport?.resetSendStream
         ? this.transport.resetSendStream(state.writer, reason, state.fin)
         : state.writer.abort(reason)).then(() => true, () => false);
       if (!await this.allFulfilledWithin([reset], MoqtConnection.PUBLISHER_ABORT_DEADLINE_MS)) {
-        this.closeSessionInternalError('Could not prove subgroup reset');
+        // d18 §8, d22/d23 §5.2: a fulfilled FIN already proves commitment.
+        if (!state.finFulfilled) this.closeSessionInternalError('Could not prove subgroup reset');
         throw new Error('Could not prove subgroup reset');
       }
       this.outgoingStreams.delete(streamId);
@@ -6911,6 +6961,9 @@ export class MoqtConnection {
 
   /**
    * Close an outgoing subgroup stream (sends FIN).
+   * A delivery timeout rejects with MoqtConnectionError, errorSource 'data',
+   * protocolCode 0x2 and this streamId. An unprovable reset closes the session
+   * unless FIN fulfilled; a fulfilled FIN resolves the close instead.
    *
    * @param streamId Stream ID from openSubgroup()
    * @see draft-ietf-moq-transport-16 §10.4.2
@@ -6923,8 +6976,8 @@ export class MoqtConnection {
     // so a second caller stays pending until the FIN settles and observes the
     // same outcome (a caller must not be told the group was delivered while its
     // FIN is still pending, nor miss a later FIN failure).
-    if (state.resetting) return state.resetting;
     if (state.closing) return state.closing;
+    if (state.resetting) return state.resetting;
 
     const fin = (async () => {
       let closed = false;
@@ -6940,16 +6993,40 @@ export class MoqtConnection {
         // caller whose success criterion is "the group was delivered" (catalog
         // publication announcing readiness, for one) MUST be able to observe it.
         // Callers for whom the close is genuinely best-effort contain it locally.
-        await (state.fin = state.writer.close());
+        // d18 §8, d22/d23 §5.2: the application has finished the subgroup.
+        // The drafts are silent on later updates; sample once at application close.
+        const sub = state.subscriptionRequestId === undefined ? undefined
+          : this.publisherSubscriptionForRequest(state.subscriptionRequestId);
+        const timeoutMs = isRequestStreamDraft(this.session.draftVersion)
+          ? MoqtConnection.minNonzeroMs(state.publisherSubgroupTimeoutMs, sub?.requestedSubgroupDeliveryTimeoutMs ?? 0) : 0;
+        const deadline = timeoutMs > 0 ? new Promise<never>((_resolve, reject) => {
+          state.cancelDeliveryTimer = this.armGuardTimer(timeoutMs, () => {
+            state.deliveryFailure = new MoqtConnectionError('Subgroup delivery timeout', {
+              errorSource: 'data', protocolCode: 0x2, streamId,
+            });
+            void this.resetSubgroupWithCode(streamId, 0x2, state.deliveryFailure)
+              .then(() => reject(state.deliveryFailure), reject);
+          });
+        }) : undefined;
+        state.fin = state.writer.close().then(() => { state.finFulfilled = true; });
+        await (deadline ? Promise.race([state.fin, deadline]) : state.fin);
         closed = true;
       } catch (error) {
-        try { if (this.outgoingStreams.has(streamId)) await this.resetSubgroup(streamId); }
-        catch { this.closeSessionInternalError('Could not prove subgroup reset'); }
-        throw error;
+        try {
+          if (state.deliveryFailure) {
+            if (!state.resetting) throw error;
+            await state.resetting;
+          } else if (this.outgoingStreams.has(streamId)) await this.resetSubgroup(streamId);
+        } catch { if (!state.finFulfilled) this.closeSessionInternalError('Could not prove subgroup reset'); }
+        if (state.finFulfilled) { closed = true; return; }
+        throw state.deliveryFailure ?? error;
       } finally {
+        // Precision is limited by transport close; W3C WebTransport §7.4 waits
+        // for all data committed, whereas the native binding awaits writer.end().
+        state.cancelDeliveryTimer?.();
         // Retain failed FIN ownership so a terminal must prove its reset.
-        if (closed && !state.resetting) this.outgoingStreams.delete(streamId);
-        if (closed && !state.resetting && state.subscriptionRequestId !== undefined) {
+        if (closed) this.outgoingStreams.delete(streamId);
+        if (closed && state.subscriptionRequestId !== undefined) {
           const open = this.openSubgroupsByRequest.get(state.subscriptionRequestId);
           if (open) {
             open.delete(streamId);

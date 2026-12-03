@@ -2497,6 +2497,11 @@ export class Session {
     const order = msg.parameters.get(MessageParam.GROUP_ORDER)?.[0];
     if (order !== undefined) sub.requestedGroupOrder = order === 2n ? 'descending' : 'ascending';
 
+    // d18 §10.2.3, d22 §9.20.3, d23 §9.19.3: the subscriber's subgroup limit.
+    const subgroupTimeout = msg.parameters.get(MessageParam.SUBGROUP_DELIVERY_TIMEOUT)?.[0];
+    if (isRequestStreamDraft(this._draftVersion) && typeof subgroupTimeout === 'bigint') {
+      sub.requestedSubgroupDeliveryTimeoutMs = Number(subgroupTimeout);
+    }
     this.incomingSubscriptions.set(msg.requestId as bigint, sub);
     if (sub.isPublishInitiated) {
       const head = this.extractLargestObjectParam(msg.parameters);
@@ -2649,6 +2654,10 @@ export class Session {
   }
 
   private initializePublishPolicy22(sub: SubscriptionStateMachine, parameters: Parameters, properties: TrackProperties | undefined): void {
+    // d22/d23 §9.8: PUBLISH parameters supply the initial subscriber-side value,
+    // including settings inherited from SUBSCRIBE_TRACKS (d23 §3.6.2).
+    const subgroupTimeout = parameters.get(MessageParam.SUBGROUP_DELIVERY_TIMEOUT)?.[0];
+    if (typeof subgroupTimeout === 'bigint') sub.requestedSubgroupDeliveryTimeoutMs = Number(subgroupTimeout);
     sub.currentPriority = parameters.get(MessageParam.SUBSCRIBER_PRIORITY)?.[0] as Varint ?? varint(128n);
     const filter = parameters.get(MessageParam.SUBSCRIPTION_FILTER)?.[0];
     if (filter instanceof Uint8Array) sub.currentFilter = filter;
