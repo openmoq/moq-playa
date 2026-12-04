@@ -15,6 +15,10 @@
     "./player": {
       "types": "./dist/player.d.ts",
       "import": "./dist/player.js"
+    },
+    "./connection": {
+      "types": "./dist/connection.d.ts",
+      "import": "./dist/connection.js"
     }
   },
   "files": [
@@ -42,14 +46,21 @@
     "*": {
       "player": [
         "dist/player.d.ts"
+      ],
+      "connection": [
+        "dist/connection.d.ts"
       ]
     }
   },
   "peerDependencies": {
-    "@openmoq/player": "workspace:*"
+    "@openmoq/player": "workspace:*",
+    "@openmoq/webtransport": "workspace:*"
   },
   "peerDependenciesMeta": {
     "@openmoq/player": {
+      "optional": true
+    },
+    "@openmoq/webtransport": {
       "optional": true
     }
   },

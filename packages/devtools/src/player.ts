@@ -2,12 +2,11 @@ import { createMediaDiagnostics, createStatsSource } from '@openmoq/player/diagn
 import type { MediaStageObservation, PlayerDiagnosticFacade, PlayerDiagnosticSource, PlayerConnectionObservation, PlayerDiagnosticConnection } from '@openmoq/player';
 import type { QlogEvent } from '@openmoq/transport';
 import type { ObjectReceiptObservation, ObjectReceiptDiscard } from '@openmoq/webtransport';
-import { TraceRecorder } from '@openmoq/transport/trace-recorder';
-import { MAX_MESSAGE_BYTES, projectObservation } from '@openmoq/devtools-protocol';
+import { createRecorder, reportFact } from './observation.js';
 import type { Fact, SourceDescriptor } from '@openmoq/devtools-protocol';
 import { DiagnosticCapture } from './capture.js';
 import type { CaptureLimits } from './types.js';
-import type { DiagnosticRegistry, DiagnosticRecorder } from './registry.js';
+import type { DiagnosticRegistry } from './registry.js';
 
 export interface PlayerVideoObservation {
   readonly currentTime: number;
@@ -307,11 +306,7 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
     statsSource ??= createStatsSource(player);
     pendingReport = statsSource.getStats().then(report => {
       if (!active || disposed || currentEpoch !== epoch || (ending && !final)) return;
-      // Error text is untrusted even in development; sanitize before capture and recording.
-      const entries = JSON.parse(JSON.stringify([...report.values()], (key, value: unknown) =>
-        (key === 'reason' || key === 'errorReason') && typeof value === 'string' ? '[redacted]'
-          : typeof value === 'bigint' ? value.toString() : value)) as Extract<Fact, { kind: 'stats_report' }>['entries'];
-      emit(projectObservation({ clockId: clock.id, timeMs: 0, fact: { kind: 'stats_report', entries } }).fact);
+      emit(reportFact(report.values(), clock.id));
     }).catch(() => { observationDrops++; }).finally(() => {
       pendingReport = undefined;
       if (active && !disposed && !ending && currentEpoch !== epoch) readReport();
@@ -368,31 +363,6 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
       reportTimer = setInterval(() => guarded(() => { readReport(); }), 1000);
     }
   };
-  const recorder = (maxBytes: number): DiagnosticRecorder => {
-    const runId = capture.descriptor.runId;
-    const trace = new TraceRecorder({ runId, clock: { clock_id: clock.id, clock_type: 'monotonic', now: () => clock.now() }, eventSchemas: [], title: 'Playa DevTools recording',
-      limits: { maxLogMessageChars: MAX_MESSAGE_BYTES, denseMaxBytes: Math.floor(maxBytes / 2), sparseMaxBytes: Math.floor(maxBytes / 4), metadataMaxBytes: Math.floor(maxBytes / 8) } });
-    const base = { error: noop, warn: noop, info: noop, debug: noop };
-    const sparse = trace.logger(base), dense = trace.logger(base, { lane: 'dense' });
-    const dropped = { dense: 0n, sparse: 0n };
-    const write = (fact: Fact) => {
-      const lane = fact.kind === 'object' || fact.kind === 'stage' || fact.kind === 'control' ? 'dense' : 'sparse';
-      const message = `[devtools_observation:v1] ${JSON.stringify(fact)}`;
-      // Structured observations must never pass through log text truncation.
-      if (utf8.encode(message).byteLength > MAX_MESSAGE_BYTES) {
-        dropped[lane]++;
-        trace.declare('diagnostic_loss', { dense: String(dropped.dense), sparse: String(dropped.sparse) });
-        return;
-      }
-      (lane === 'dense' ? dense : sparse).info(message);
-    };
-    return {
-      start() { trace.start(); trace.declare('trace_capabilities', { source: 'Playa diagnostics', encoding: 'devtools_observation:v1 loglevel text; no media payload or credentials' }); trace.declare('diagnostic_baseline', { facts: [...stateCache.values()].map(entry => JSON.parse(entry.text)) }); writers.add(write); },
-      stop() { writers.delete(write); trace.stop(); },
-      dump: () => trace.dump(),
-      dispose() { writers.delete(write); trace.stop(); trace.clear(); },
-    };
-  };
   const makeCapture = () => {
     deliveries = new WeakMap(); units = new WeakMap(); unitSequence = 0n; unmappedStages = 0;
     sessionIds = new WeakMap(); trackIds.clear(); announcedTracks.clear(); trackIdentityBytes = 0;
@@ -400,7 +370,7 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
       exposure: options.exposure, label: 'Playa', synthetic: false, modules: options.modules ?? [],
       capabilities: ['stats-report', 'session', 'requests', 'objects', 'group-bounds', 'object-policy-discards', ...(player.observeMediaStages ? player.mediaStageCapabilities ?? ['cmaf-append-stages'] : []), 'metrics', ...(options.recording === false ? [] : ['recording'])] },
       clock, ...(options.limits ? { limits: options.limits } : {}), onActiveChange(enabled) { if (enabled) guarded(start); else stop(); } });
-    unregister = options.registry.register(capture, options.recording === false ? undefined : { createRecorder: ({maxBytes}) => recorder(maxBytes) });
+    unregister = options.registry.register(capture, options.recording === false ? undefined : { createRecorder: ({maxBytes}) => createRecorder(capture.descriptor.runId, clock, maxBytes, writers, () => [...stateCache.values()].map(entry => JSON.parse(entry.text))) });
   };
   makeCapture();
   const installation: PlayerDiagnosticsInstallation = {

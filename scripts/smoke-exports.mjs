@@ -162,6 +162,7 @@ testImport('DevTools registry and carrier', `
   registry.dispose();
 `);
 testImport('@openmoq/devtools/player', `import { installPlayerDiagnostics } from '@openmoq/devtools/player'; if (typeof installPlayerDiagnostics !== 'function') throw new Error('Missing optional player adapter');`);
+testImport('@openmoq/devtools/connection', `import { installConnectionDiagnostics } from '@openmoq/devtools/connection'; if (typeof installConnectionDiagnostics !== 'function') throw new Error('Missing optional connection adapter');`);
 
 testImport('@openmoq/player/diagnostics', `import { createMediaDiagnostics } from '@openmoq/player/diagnostics'; void createMediaDiagnostics`);
 testImport('@openmoq/transport/trace-recorder', `import '@openmoq/transport/trace-recorder'`);

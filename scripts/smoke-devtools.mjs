@@ -38,6 +38,9 @@ try {
   assert(optional.inputs.some(file => file.endsWith('/packages/devtools/dist/player.js')), 'optional arm must include the real adapter');
   for (const file of optional.inputs) assert(optionalFiles.includes(file) || !/\/packages\/(player|playa|playback|browser|webtransport|devtools-probe)\//.test(file),
     `optional adapter imported player, rendering or connection factory runtime: ${file}`);
+  const connection = await arm('connection', "export { installConnectionDiagnostics } from '@openmoq/devtools/connection';\n");
+  assert.equal(typeof (await import(pathToFileURL(connection.output).href)).installConnectionDiagnostics, 'function');
+  assert(!connection.inputs.some(file => /\/packages\/(player|playa|playback|browser)\//.test(file)), 'connection capture imported player runtime');
   const adapter = await import(pathToFileURL(optional.output).href);
   assert.equal(typeof adapter.installPlayerDiagnostics, 'function');
   console.log(`DevTools inclusion: ${normal.inputs.length} normal inputs, zero optional devtools packages or media tracker; ${optional.inputs.length} optional inputs, only optional diagnostic modules, no player/rendering/Probe/connection factory runtime; inert import`);

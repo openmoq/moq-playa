@@ -299,3 +299,24 @@ AudioContext values in seconds. Charts are scoped to each report entry ID;
 no overlapping session or subscription is chosen implicitly. Unavailable fields
 remove current values; absence never becomes zero. Chart peaks and bars describe
 retained samples of that same entry. Recording elapsed time is unavailable.
+
+## Connection capture
+
+Import `installConnectionDiagnostics` from `@openmoq/devtools/connection` for
+a bare `MoqtConnection`. It is absent from the package root. Pass `registry`
+and explicit `exposure`; optional `clock`, `recording`, `limits` and `modules`
+have the same meaning as for the player install. Optional `source` accepts a
+`ConnectionStatsSource` made with application entries and publication metadata;
+otherwise the cached connection source is used. No transport behavior changes.
+
+The install observes session and request facts while attached or recording,
+reads reports each second, and probes session/request state every 250 ms. A
+connection close observer runs after terminal cleanup and releases inactive
+installs immediately. While active,
+close emits a final report before ending capture, allowing a one-second drain window.
+An unsettled read cannot extend that window. Detach stops observation and
+sampling; `dispose()` also unregisters the source and suppresses pending results.
+Duplicate installs on the same connection and registry throw; disposing allows
+a fresh run with the same source identity. Closed connections cannot be installed.
+Reports and recordings redact failure reasons and serialize bigint identifiers
+as decimal strings. Endpoint information is unavailable on a bare connection.
