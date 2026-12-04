@@ -220,13 +220,13 @@ describe.each([18, 22, 23] as const)('draft-%i request-scope GOAWAY notice', (ve
     server.onSubscribe = (requestId) => { pendingReqId = requestId; }; // never accepted
     try {
       const pending = client.subscribeTrack(ns('live'), nm('video'));
-      const settled = pending.then(() => 'resolved' as const, () => 'rejected' as const);
+      const settled = pending.then(() => 'resolved' as const, error => error);
       await vi.waitFor(() => expect(pendingReqId).not.toBeNull());
       await peerRequestStream(server, pendingReqId!)
         .writeMessage({ type: 'GOAWAY', newSessionUri: '', timeout: 0n });
       await flush();
 
-      expect(await settled).toBe('rejected');
+      expect(await settled).toMatchObject({ errorSource: 'control', isFatal: false });
       expect(seen.notices).toHaveLength(1);
       const notice = seen.notices[0]!.notice;
       expect(notice.scope === 'request' && notice.requestId).toBe(pendingReqId);

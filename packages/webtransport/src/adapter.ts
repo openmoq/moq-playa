@@ -2451,7 +2451,7 @@ export class MoqtConnection {
     if (raw?.reject) {
       raw.reject(new MoqtConnectionError(
         `Request ${err.requestId} received GOAWAY on its request stream; re-issue is application policy (automatic reissue not implemented)`,
-        { errorSource: 'control' },
+        { errorSource: 'control', isFatal: false },
       ));
       raw.resolve = null;
       raw.reject = null;
@@ -3140,7 +3140,7 @@ export class MoqtConnection {
       // subscribe has resolved/rejected (resolve+reject are nulled out then).
       raw.reject?.(new MoqtConnectionError(
         `Request ${requestId} stream closed before completion`,
-        { errorSource: 'control' },
+        { errorSource: 'control', isFatal: false },
       ));
     }
     this.pendingGenericSubscriptions.delete(requestId);
@@ -3334,7 +3334,7 @@ export class MoqtConnection {
         () => request !== undefined && this.session.getSubscription(reqIdBigint) === request);
       const subscription = this.session.getSubscription(reqIdBigint);
       if (this._terminated || this.rawSubscriptions.get(reqIdBigint) !== raw || !subscription || subscription !== request || subscription.isTerminated) {
-        throw new MoqtConnectionError('Subscription retired before request emission', { errorSource: 'control' });
+        throw new MoqtConnectionError('Subscription retired before request emission', { errorSource: 'control', isFatal: false });
       }
       await this.emitRequestOrRollback(reqIdBigint, () => this.sendSubscribeActions(actions));
     } catch (err) {
@@ -4839,12 +4839,12 @@ export class MoqtConnection {
 
     if (isRequestStreamDraft(this.session.draftVersion)) {
       if (this._role === EndpointRole.CLIENT && newSessionUri.length > 0) {
-        throw new MoqtConnectionError(`sendGoaway (draft-${this.session.draftVersion}): a client MUST send a zero-length New Session URI`, { errorSource: 'control' });
+        throw new MoqtConnectionError(`sendGoaway (draft-${this.session.draftVersion}): a client MUST send a zero-length New Session URI`, { errorSource: 'control', isFatal: false });
       }
       let requestId: bigint | undefined;
       if (!isDraft22(this.session.draftVersion)) {
         if (options.requestId === undefined) {
-          throw new MoqtConnectionError('sendGoaway (draft-18): a control-stream GOAWAY requires a Request ID', { errorSource: 'control' });
+          throw new MoqtConnectionError('sendGoaway (draft-18): a control-stream GOAWAY requires a Request ID', { errorSource: 'control', isFatal: false });
         }
         // Draft 18 refers to the receiver's requests: server-to-client is even,
         // client-to-server is odd. Draft 22 has no Request ID in GOAWAY.
@@ -4852,7 +4852,7 @@ export class MoqtConnection {
         if ((options.requestId & 1n) !== expectedParity) {
           throw new MoqtConnectionError(
             `sendGoaway (draft-18): Request ID ${options.requestId} has the wrong parity for the peer (expected ${expectedParity === 0n ? 'even' : 'odd'})`,
-            { errorSource: 'control' },
+            { errorSource: 'control', isFatal: false },
           );
         }
         requestId = options.requestId;
@@ -4946,7 +4946,8 @@ export class MoqtConnection {
       }
       this.onError?.(new MoqtConnectionError(
         err instanceof Error ? err.message : String(err),
-        { errorSource: 'control', ...(err instanceof Error ? { cause: err } : {}) },
+        { errorSource: 'control', isFatal: false, ...(err instanceof Error ? { cause: err } : {}),
+          ...(err instanceof Error && 'streamErrorCode' in err && typeof err.streamErrorCode === 'number' ? { protocolCode: err.streamErrorCode } : {}) },
       ));
     } finally {
       await this.executeActions(this.session.handleNamespaceStreamClosed(requestId));
@@ -5003,7 +5004,8 @@ export class MoqtConnection {
       }
       this.onError?.(new MoqtConnectionError(
         err instanceof Error ? err.message : String(err),
-        { errorSource: 'control', ...(err instanceof Error ? { cause: err } : {}) },
+        { errorSource: 'control', isFatal: false, ...(err instanceof Error ? { cause: err } : {}),
+          ...(err instanceof Error && 'streamErrorCode' in err && typeof err.streamErrorCode === 'number' ? { protocolCode: err.streamErrorCode } : {}) },
       ));
     }
   }
@@ -5511,7 +5513,7 @@ export class MoqtConnection {
     if (isPublishInitiated && incoming?.trackAlias !== undefined && trackAlias !== incoming.trackAlias) {
       throw new MoqtConnectionError(
         `acceptSubscribe alias ${trackAlias} does not match the PUBLISH's advertised alias ${incoming.trackAlias}`,
-        { errorSource: 'control' },
+        { errorSource: 'control', isFatal: false },
       );
     }
     const actions = this.session.acceptSubscribe(requestId, trackAlias, options);
@@ -6286,7 +6288,7 @@ export class MoqtConnection {
     if ((open && open.size > 0) || inFlight > 0) {
       throw new MoqtConnectionError(
         `publishDone: ${(open?.size ?? 0)} open + ${inFlight} in-flight data operation(s) for request ${requestId} — finish them before PUBLISH_DONE (§10.11)`,
-        { errorSource: 'control' },
+        { errorSource: 'control', isFatal: false },
       );
     }
     const actions = this.session.publishDone(requestId, statusCode, reason);
@@ -7587,7 +7589,7 @@ export class MoqtConnection {
           // Surface as error rather than silently dropping.
           this.onError?.(new MoqtConnectionError(
             `Unhandled session action type: "${action.type}"`,
-            { errorSource: 'control' },
+            { errorSource: 'control', isFatal: false },
           ));
           break;
         }
@@ -7840,7 +7842,7 @@ export class MoqtConnection {
       if (!this._terminated) {
         this.onError?.(new MoqtConnectionError(
           message,
-          { errorSource: 'control', ...(err instanceof Error ? { cause: err } : {}) },
+          { errorSource: 'control', isFatal: true, ...(err instanceof Error ? { cause: err } : {}) },
         ));
       }
       this.terminate(0x2, message, { preliminary: true });
@@ -8268,7 +8270,8 @@ export class MoqtConnection {
     }
     this.onError?.(new MoqtConnectionError(
       err.message,
-      { errorSource: 'control', cause: err },
+      { errorSource: 'control', isFatal: false, cause: err,
+        ...('streamErrorCode' in err && typeof err.streamErrorCode === 'number' ? { protocolCode: err.streamErrorCode } : {}) },
     ));
   }
 
@@ -9896,7 +9899,8 @@ export class MoqtConnection {
     } catch (err) {
       this.onError?.(new MoqtConnectionError(
         err instanceof Error ? err.message : String(err),
-        { errorSource: 'control', ...(err instanceof Error ? { cause: err } : {}) },
+        { errorSource: 'control', isFatal: false, ...(err instanceof Error ? { cause: err } : {}),
+          ...(err instanceof Error && 'streamErrorCode' in err && typeof err.streamErrorCode === 'number' ? { protocolCode: err.streamErrorCode } : {}) },
       ));
     }
   }
@@ -9943,7 +9947,8 @@ export class MoqtConnection {
       if (!(this._terminated || this.session.state === SessionState.CLOSED)) {
         this.onError?.(new MoqtConnectionError(
           err instanceof Error ? err.message : String(err),
-          { errorSource: 'control', ...(err instanceof Error ? { cause: err } : {}) },
+          { errorSource: 'control', isFatal: false, ...(err instanceof Error ? { cause: err } : {}),
+          ...(err instanceof Error && 'streamErrorCode' in err && typeof err.streamErrorCode === 'number' ? { protocolCode: err.streamErrorCode } : {}) },
         ));
       }
     } finally {

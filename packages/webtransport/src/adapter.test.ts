@@ -2397,7 +2397,8 @@ describe('MoqtConnection', () => {
       const err = onError.mock.calls[0]![0];
       expect(err).toBeInstanceOf(MoqtConnectionError);
       expect(err.errorSource).toBe('control');
-      expect(err.isFatal).toBe(true);
+      expect(err.isFatal).toBe(false);
+      expect(adapter.session.state).toBe(SessionState.ESTABLISHED);
     });
   });
 
