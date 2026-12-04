@@ -33,17 +33,28 @@ const directions = object({ sent: codes, received: codes });
 const requests = object({ sent: counts(outcomes, 8), received: counts(outcomes, 8), refusals: directions, publishDone: directions });
 const receive = { ...fields(integer, 'objectsReceived payloadBytesReceived subgroupStreamResetsOverflow'),
   lastObjectReceivedMs: nonnegative, subgroupStreamResetsByCode: counts() };
+const send = { ...fields(integer, 'objectsSent payloadBytesSent subgroupStreamsOpened subgroupStreamsClosed subgroupStreamResetsSentOverflow objectsRefusedOverflow datagramsSent openSubgroupStreams objectsInFlight'),
+  lastObjectSentMs: nonnegative, subgroupStreamResetsSentByCode: counts(), objectsRefusedByReason: counts() };
+const encoder = fields(integer, 'framesSubmitted framesEncoded bytesEncoded encodeErrorCount targetBitrate encodeQueueSize');
 const shapes: Record<string, Record<string, Reader<Data>>> = {
-  'moq-transport': { ...fields(nonnegative, 'connectionStatsReadMs smoothedRtt minRtt rttVariation'),
+  'moq-transport': { ...fields(nonnegative, 'connectionStatsReadMs smoothedRtt minRtt rttVariation estimatedSendRate'),
     kind: oneOf('webtransport', 'quic'), protocol: label,
     connectionStatsStatus: oneOf('available', 'unavailable-in-browser', 'unavailable', 'not-read'),
     datagrams: optional(fields(integer, 'droppedIncoming expiredIncoming expiredOutgoing lostOutgoing')) },
-  'moq-session': { ...receive, transportId: identity, draft: integer, state: label,
+  'moq-session': { ...receive, ...send, ...fields(integer, 'fetchObjectsSent fetchPayloadBytesSent'), transportId: identity, draft: integer, state: label,
     close: optional({ code: integer, reason: label }), requests },
   'moq-subscription': { ...receive, ...fields(identity, 'sessionId codecId playoutId'),
     ...fields(uint64, 'requestId trackAlias errorCode terminationCode groupsBehind'),
     ...fields(label, 'name mediaType state endedBy errorReason'), namespace: array(label, 32),
     largestLocation: object({ groupId: uint64, objectId: uint64 }), ...fields(nonnegative, 'jitterEmaMs jitterVarMs') },
+  'moq-publication': { ...send, ...fields(identity, 'sessionId codecId encoderId'),
+    ...fields(uint64, 'requestId trackAlias subscriberPriority terminationCode errorCode'),
+    ...fields(label, 'name state endedBy errorReason'), namespace: array(label, 32),
+    initiatedBy: oneOf('subscribe', 'publish'), forwardState: integer },
+  'media-source': { ...fields(label, 'kind trackIdentifier'), ...fields(integer, 'width height frames'), totalSamplesDuration: nonnegative },
+  'video-encoder': { ...encoder, ...fields(integer, 'keyFramesEncoded frameWidth frameHeight') },
+  'audio-encoder': encoder,
+  'publish-queue': { kind: label, ...fields(integer, 'objectsQueued objectsDroppedByReasonOverflow queueOverflowCount'), objectsDroppedByReason: counts() },
   'moq-codec': fields(label, 'codec mediaType packaging'),
   'video-playout': { ...fields(integer, 'framesDecoded framesDropped framesRendered keyframesSubmitted freezeCount pauseCount'),
     ...fields(nonnegative, 'totalFreezesDuration totalPausesDuration') },
@@ -58,6 +69,7 @@ const required: Record<string, Record<string, Reader<Data>>> = {
   'moq-transport': { kind: shapes['moq-transport']!.kind! },
   'moq-session': { draft: integer, state: label },
   'moq-subscription': { sessionId: identity, requestId: uint64 },
+  'moq-publication': { sessionId: identity, requestId: uint64 },
   'moq-codec': { codec: label }, playback: { state: label },
 };
 export const statsReport: Reader<{ readonly kind: 'stats_report'; readonly entries: readonly Entry[]; readonly omitted?: number }> = (value, path) => {

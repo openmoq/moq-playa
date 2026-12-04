@@ -258,3 +258,13 @@ The capability advertises availability, not a command or a delivery guarantee.
 Minor-version negotiation still accepts all 1.x sources. Older receivers ignore
 the unknown fact kind and count its sequence position; newer receivers show no
 report until one arrives, including when an older source never offers one.
+
+Minor 3 adds publisher reports: session send totals, bounded reset/refusal maps
+and their overflow counts, FETCH totals, last-send epoch time and backlog gauges;
+transport `estimatedSendRate` (bits/s); `moq-publication` identity, send totals,
+live gauges and end fields; and application `media-source`, `video-encoder`,
+`audio-encoder` and `publish-queue` entries. Publication `sessionId` and
+`requestId` are required. Request IDs, aliases, subscriber priority and end codes
+use uint64 strings. Numeric counters and bounded maps keep their native shapes.
+Older receivers omit the new types/members and count them in `omitted`; the
+existing invalid/unknown-field rules and all 1.x compatibility remain unchanged.
