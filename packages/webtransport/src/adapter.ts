@@ -870,6 +870,7 @@ export class MoqtConnection {
     // Clear every bounded timer + routing map exactly once.
     this.clearTerminalState();
     this._terminalReport = { code, reason, authoritative: opts.authoritative ?? false };
+    this.notifyCloseObservers();
     if (opts.authoritative) {
       this.emitClose(); // the peer's real reason — report immediately
     } else if (opts.preliminary) {
@@ -1429,6 +1430,26 @@ export class MoqtConnection {
       origin: fill ? 'fill' : 'fetch', streamId, trackAlias: null, requestId: header.requestId as bigint,
       groupId: null, subgroupId: null, publisherPriority: null, subgroupFromFirstObject: false,
     };
+  }
+
+  private closeObservers: Set<() => void> | undefined;
+  /** @experimental Notify once, synchronously after terminal cleanup, with the session closed.
+   * Listeners may safely call close(); they never replace onClose, and exceptions are contained.
+   * Unsubscribe releases the listener. Registration after terminal entry is a no-op.
+   */
+  observeClose(listener: () => void): () => void {
+    if (typeof listener !== 'function') throw new TypeError('Expected a close observer');
+    if (this._terminated || this.session.state === SessionState.CLOSED) return () => {};
+    const observers = this.closeObservers ??= new Set();
+    observers.add(listener);
+    return () => { observers.delete(listener); };
+  }
+  private notifyCloseObservers(): void {
+    const observers = this.closeObservers;
+    this.closeObservers = undefined;
+    for (const listener of observers ?? []) {
+      try { listener(); } catch { /* Observers cannot interrupt terminal cleanup. */ }
+    }
   }
 
   /**
@@ -4862,6 +4883,7 @@ export class MoqtConnection {
     const transportClose = this.executeActions(actions);
     // Clean local close leaves control streams to the transport's termination.
     this.clearTerminalState(this.localCloseIsGraceful);
+    this.notifyCloseObservers();
     await transportClose;
   }
 
