@@ -92,6 +92,12 @@ export interface SendStats {
 
 /** @experimental Detached identity, counts and end cause for a served subscription. */
 export interface PublicationSendStats extends SendStats {
+  /** Current subscription state; absent for ended publications. */
+  readonly state?: SubscriptionStateValue;
+  /** Current forwarding state (1 forwarding, 0 paused); absent for ended publications. */
+  readonly forwardState?: ForwardStateValue;
+  /** Current subscriber priority (lower is more urgent); absent when unknown or ended. */
+  readonly subscriberPriority?: Varint;
   readonly requestId: bigint;
   readonly trackAlias: bigint | undefined;
   readonly trackNamespace: readonly (readonly number[])[] | undefined;
@@ -119,7 +125,8 @@ export interface SessionStats extends SessionReceiveStats {
   /** Accepted inbound SUBSCRIBEs and our outbound PUBLISHes; ended publications are absent. */
   readonly publications: readonly PublicationSendStats[];
   /** Most recent 32 ended publications, oldest first; retained at removal, independently of receive history.
-   * Includes writes and resets proven after removal; reads never change retention. */
+   * Includes writes and resets proven after removal; reads never change retention.
+   * Current gauges are omitted because an ended publication no longer has live state. */
   readonly endedPublications: readonly PublicationSendStats[];
 }
 

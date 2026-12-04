@@ -741,6 +741,9 @@ export class Session {
   private publicationSendStats(sub: SubscriptionStateMachine, endedBy: SubscriptionEndedBy | null): PublicationSendStats {
     return { ...sub.sent.snapshot(isRequestStreamDraft(this._draftVersion)), requestId: sub.requestId, trackAlias: sub.trackAlias,
       trackNamespace: sub.trackNamespace?.map(segment => Array.from(segment)), trackName: sub.trackName && Array.from(sub.trackName),
+      ...(endedBy === null ? { state: sub.state, forwardState: sub.forwardState,
+        ...(sub.currentPriority !== undefined && !(sub.isPublishInitiated && sub.isPending && !isDraft22(this._draftVersion))
+          ? { subscriberPriority: sub.currentPriority } : {}) } : {}),
       initiatedBy: sub.isPublishInitiated ? 'publish' : 'subscribe', endedBy,
       errorCode: sub.errorCode, terminationCode: sub.terminationCode, errorReason: sub.errorReason };
   }
