@@ -4589,7 +4589,7 @@ export class MoqtPlayer {
     this.pendingVideoSwitch = null;
     this.switchInProgress = false;
     this.videoSwitchSettled();
-    if (sw.abrAction === 'downshift') this.lastAbrDownshiftCommitUs = this.clock.now();
+    this.lastAbrDownshiftCommitUs = sw.abrAction === 'downshift' ? this.clock.now() : Number.NEGATIVE_INFINITY;
 
     // Switch is now committed — commit controllers, record stat, fire event.
     // All mutation is deferred to this point. ABR/recovery initiation paths
@@ -10955,7 +10955,7 @@ export class MoqtPlayer {
   private lastAbrDownshiftUs = 0;
   /** Timestamp (µs) of the last automatic switch that failed to start. */
   private lastAbrSwitchFailureUs = Number.NEGATIVE_INFINITY;
-  /** When (µs) the last automatic downshift committed; never before the first one. */
+  /** Append grace start (µs) for any committed automatic downshift, bandwidth or recovery; cleared by other commits. */
   private lastAbrDownshiftCommitUs = Number.NEGATIVE_INFINITY;
   /** Timestamp (µs) of last video stall — gates LOC upshift. */
   private lastLocStallUs = 0;

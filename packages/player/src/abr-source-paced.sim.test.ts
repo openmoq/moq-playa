@@ -440,6 +440,8 @@ const PLAYOUT_DELAY_US = 500_000;
 const REBUFFER_US = 500_000;
 
 interface Scenario {
+  /** Application actions triggered by a committed quality switch. */
+  readonly onSwitch?: (player: MoqtPlayer, nowUs: number, reason: string) => void;
   readonly congestedUntilUs?: number;
   /** Public manual selections on an ample link to exercise ladder boundaries. */
   readonly selections?: readonly { atUs: number; track: string }[];
@@ -605,7 +607,10 @@ async function runScenario(s: Scenario): Promise<Run> {
   player.on('error', event => { errors.push(event.error); });
   const lastDeliveryUs = new Map<string, number>();
   const switches: Array<{ atUs: number; from: string; to: string; reason: string }> = [];
-  player.on('quality_switched', e => switches.push({ atUs: clockUs, from: e.fromTrackName, to: e.toTrackName, reason: e.reason }));
+  player.on('quality_switched', e => {
+    switches.push({ atUs: clockUs, from: e.fromTrackName, to: e.toTrackName, reason: e.reason });
+    s.onSwitch?.(player, clockUs, e.reason);
+  });
   const failedSwitches: Array<{ atUs: number; from: string; to: string; error: string }> = [];
   player.on('quality_switch_failed', e => failedSwitches.push({ atUs: clockUs, from: e.fromTrackName, to: e.toTrackName, error: e.error.message }));
 
@@ -954,6 +959,43 @@ describe('after a downshift', () => {
     const downs = run.switches.filter(sw => rungIndex(sw.to) > rungIndex(sw.from));
     expect(downs).toHaveLength(1);
     expect(downs[0]!.atUs).toBeLessThan(SECONDS(10.6));
+    expect(run.stallsAtUs).toEqual([]);
+  });
+
+  it('cmaf: a manual commit clears the previous downshift append grace', async () => {
+    let downshiftUs = 0;
+    let manualUs = 0;
+    const selectionErrors: unknown[] = [];
+    const run = await runScenario({
+      packaging: 'cmaf', capacityBps: AMPLE_BPS, durationUs: SECONDS(12), startLevel: 0,
+      bufferAheadUs: now => {
+        if (manualUs) return 0;
+        if (downshiftUs) return 300_000;
+        return now >= SECONDS(10) ? 0 : 300_000;
+      },
+      onSwitch: (player, now, reason) => {
+        if (!downshiftUs && reason === 'bandwidth') {
+          downshiftUs = now;
+          void player.selectVideoTrack('v6000').catch(error => selectionErrors.push(error));
+        } else if (reason === 'manual') {
+          manualUs = now;
+          player.setAutoQuality(true);
+        }
+      },
+    });
+    expect(selectionErrors).toEqual([]);
+    expect(run.switches.slice(0, 2)).toEqual([
+      { atUs: downshiftUs, from: 'v6000', to: 'v3000', reason: 'bandwidth' },
+      { atUs: manualUs, from: 'v3000', to: 'v6000', reason: 'manual' },
+    ]);
+    expect(downshiftUs).toBeGreaterThan(0);
+    expect(manualUs).toBeGreaterThan(downshiftUs);
+    expect(manualUs - downshiftUs).toBeLessThan(SECONDS(1));
+    const next = run.subscribes.find(request => request.atUs > manualUs && request.trackName === 'v3000');
+    expect(next).toBeDefined();
+    // Empty coverage on the replacement rendition must act on the next tick.
+    expect(next!.atUs - manualUs).toBeLessThanOrEqual(TICK_US);
+    expect(run.failedSwitches).toEqual([]);
     expect(run.stallsAtUs).toEqual([]);
   });
 
