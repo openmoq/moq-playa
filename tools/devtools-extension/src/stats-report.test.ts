@@ -180,3 +180,44 @@ it('shows display interruption counts and durations in seconds', () => {
     expect(vm.stats[0]?.fields).toContainEqual({ field, value, unit });
   }
 });
+
+it('orders publisher entries and charts session sends and publication backlog', () => {
+  const source = new ProtocolSource(() => {});
+  const report: Report['entries'] = [
+    { id: 'queue', type: 'publish-queue', timestamp: 1, objectsQueued: 2 },
+    { id: 'audio', type: 'audio-encoder', timestamp: 1, framesEncoded: 4 },
+    { id: 'video', type: 'video-encoder', timestamp: 1, framesEncoded: 5 },
+    { id: 'camera', type: 'media-source', timestamp: 1, frames: 6, totalSamplesDuration: .5 },
+    { id: 'pub', type: 'moq-publication', timestamp: 1, sessionId: 'session', requestId: '7', openSubgroupStreams: 2, objectsInFlight: 3, lastObjectSentMs: 1700000000000 },
+    { id: 'session', type: 'moq-session', timestamp: 1, draft: 18, state: 'established', objectsSent: 8, payloadBytesSent: 100 },
+    { id: 'transport', type: 'moq-transport', timestamp: 1, kind: 'webtransport', estimatedSendRate: 1000 },
+  ];
+  const vm = apply(source, report);
+  expect(vm.stats.map(e => e.type)).toEqual(['moq-transport', 'moq-session', 'moq-publication', 'media-source', 'video-encoder', 'audio-encoder', 'publish-queue']);
+  for (const [name, now] of [['session objects sent · session', '8 count'], ['session payload bytes sent · session', '100 B'],
+    ['objects in flight · pub', '3 count'], ['open subgroup streams · pub', '2 count']]) {
+    expect(vm.sparks).toContainEqual(expect.objectContaining({ name, now }));
+  }
+  expect(vm.stats.find(e => e.id === 'transport')?.fields).toContainEqual({ field: 'estimatedSendRate', value: '1000', unit: 'bps' });
+  expect(vm.stats.find(e => e.id === 'pub')?.fields).toContainEqual(expect.objectContaining({ field: 'lastObjectSentMs', unit: 'epoch ms' }));
+  source.applySnapshot({ ...snapshotFixture, source: { ...snapshotFixture.source, label: 'Connection' }, facts: [] });
+  expect(source.build().picker.name).toBe('Connection');
+  expect(source.build().instances[0]?.name).toBe('Connection');
+});
+
+it('distinguishes publisher dimensions and flags from counts, including breakdown keys that look like units', () => {
+  const vm = apply(new ProtocolSource(() => {}), [
+    { id: 'source', type: 'media-source', timestamp: 1, width: 640, height: 480 },
+    { id: 'encoder', type: 'video-encoder', timestamp: 1, frameWidth: 640, frameHeight: 480 },
+    { id: 'pub', type: 'moq-publication', timestamp: 1, sessionId: 'session', requestId: '1', forwardState: 1,
+      subgroupStreamResetsSentByCode: { code: 2 }, objectsRefusedByReason: { timeMs: 3 } },
+    { id: 'queue', type: 'publish-queue', timestamp: 1, objectsDroppedByReason: { totalSamplesDuration: 4 } },
+  ]);
+  const fields = vm.stats.flatMap(e => e.fields);
+  for (const field of ['width', 'height', 'frameWidth', 'frameHeight', 'forwardState']) {
+    expect(fields.find(f => f.field === field)?.unit).toBe('');
+  }
+  for (const field of ['subgroupStreamResetsSentByCode.code', 'objectsRefusedByReason.timeMs', 'objectsDroppedByReason.totalSamplesDuration']) {
+    expect(fields.find(f => f.field === field)?.unit).toBe('count');
+  }
+});

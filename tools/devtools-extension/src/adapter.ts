@@ -92,10 +92,11 @@ export function formatMetric(value: number, unit: string): string {
 }
 export interface Spark { readonly name: string; readonly now: string; readonly na?: string; readonly definition?: string; readonly range?: string; readonly bars: readonly { h: number; color: string; op: number }[] }
 interface StatsEntryView { readonly type: string; readonly id: string; readonly fields: readonly { field: string; value: string; unit: string }[] }
-const reportOrder = ['moq-transport', 'moq-session', 'moq-subscription', 'video-playout', 'audio-playout', 'audio-context', 'playback', 'moq-codec'];
+const reportOrder = ['moq-transport', 'moq-session', 'moq-subscription', 'moq-publication', 'media-source', 'video-encoder', 'audio-encoder', 'publish-queue', 'video-playout', 'audio-playout', 'audio-context', 'playback', 'moq-codec'];
 const reportCharts: Record<string, readonly [string, string, F<'metric'>['unit']][]> = {
   'moq-transport': [['smoothedRtt', 'round_trip_time', 'ms']],
-  'moq-session': [['objectsReceived', 'session_objects_received', 'count'], ['payloadBytesReceived', 'session_payload_bytes_received', 'bytes']],
+  'moq-session': [['objectsReceived', 'session_objects_received', 'count'], ['payloadBytesReceived', 'session_payload_bytes_received', 'bytes'], ['objectsSent', 'session_objects_sent', 'count'], ['payloadBytesSent', 'session_payload_bytes_sent', 'bytes']],
+  'moq-publication': [['objectsInFlight', 'objects_in_flight', 'count'], ['openSubgroupStreams', 'open_subgroup_streams', 'count']],
   'moq-subscription': [['jitterEmaMs', 'frame_transit_jitter', 'ms'], ['groupsBehind', 'groups_behind', 'count']],
   'video-playout': [['framesDecoded', 'video_decode_submissions', 'count'], ['framesRendered', 'frames_rendered', 'count'], ['framesDropped', 'frames_dropped', 'count']],
   'audio-playout': [['runDryCount', 'run_dry_count', 'count']],
@@ -111,13 +112,13 @@ function reportFields(entry: F<'stats_report'>['entries'][number]): StatsEntryVi
       return;
     }
     const key = field.split('.').at(-1)!;
-    const epoch = ['timestamp', 'connectionStatsReadMs', 'lastObjectReceivedMs'].includes(key);
+    const epoch = ['timestamp', 'connectionStatsReadMs', 'lastObjectReceivedMs', 'lastObjectSentMs'].includes(key);
     const ms = key.endsWith('Ms') || ['smoothedRtt', 'minRtt', 'rttVariation'].includes(key);
-    const seconds = ['videoBufferDepth', 'totalFreezesDuration', 'totalPausesDuration'].includes(key) || (entry.type === 'audio-context' && key !== 'underrunEvents' && typeof value === 'number' && !epoch);
-    const identity = /^(draft|code|requestId|trackAlias|groupId|objectId|errorCode|terminationCode)$/.test(key);
+    const seconds = ['videoBufferDepth', 'totalFreezesDuration', 'totalPausesDuration', 'totalSamplesDuration'].includes(key) || (entry.type === 'audio-context' && key !== 'underrunEvents' && typeof value === 'number' && !epoch);
+    const identity = /^(draft|code|requestId|trackAlias|groupId|objectId|errorCode|terminationCode|width|height|frameWidth|frameHeight|forwardState)$/.test(key);
     const count = typeof value === 'number' && !identity || key === 'groupsBehind';
-    const breakdown = /^(requests|datagrams|subgroupStreamResetsByCode|qualitySwitchCountByDirection|qualitySwitchCountByReason)\./.test(field);
-    const unit = breakdown ? 'count' : epoch ? 'epoch ms' : ms ? 'ms' : seconds ? 's' : key === 'payloadBytesReceived' ? 'bytes' : count ? 'count' : '';
+    const breakdown = /^(requests|datagrams|subgroupStreamResetsByCode|subgroupStreamResetsSentByCode|objectsRefusedByReason|objectsDroppedByReason|qualitySwitchCountByDirection|qualitySwitchCountByReason)\./.test(field);
+    const unit = breakdown ? 'count' : epoch ? 'epoch ms' : ms ? 'ms' : seconds ? 's' : ['targetBitrate', 'estimatedSendRate'].includes(key) ? 'bps' : ['payloadBytesReceived', 'payloadBytesSent', 'fetchPayloadBytesSent', 'bytesEncoded'].includes(key) ? 'bytes' : count ? 'count' : '';
     const time = epoch && typeof value === 'number' ? new Date(value) : null;
     fields.push({ field, value: time && Number.isFinite(time.getTime()) ? `${time.toISOString()} (${value})` : String(value), unit });
   };
