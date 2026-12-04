@@ -6273,6 +6273,8 @@ describe('terminal drain — review findings (alias reuse, completion race, shut
     await vi.advanceTimersByTimeAsync(20_001);           // nothing fires
 
     // And a THROWING onDrained on a live drain is contained (no unhandled).
+    const errors: Error[] = [];
+    adapter.onError = error => errors.push(error);
     const reqId2 = await adapter.subscribe([enc2('live')], enc2('catalog2'), {
       subscriptionFilter: { type: 'LargestObject' },
       terminalDelivery: 'drain', onDrained: () => { throw new Error('boom'); },
@@ -6288,7 +6290,9 @@ describe('terminal drain — review findings (alias reuse, completion race, shut
     } as ControlMessage));
     await tflush2();
     await vi.advanceTimersByTimeAsync(10_001);
-    await tflush2();                                     // would surface unhandled rejection if not contained
+    await tflush2();
+    expect(errors).toEqual([expect.objectContaining({ message: 'onDrained: boom',
+      errorSource: 'control', isFatal: false, cause: expect.any(Error) })]);
   });
 });
 
@@ -6555,7 +6559,8 @@ describe('outbound PUBLISH forward state (draft-16)', () => {
     } as ControlMessage));
     await deepFlush();
 
-    expect(errors.map((err) => err.message)).toEqual(['async Forward observer failed']);
+    expect(errors).toEqual([expect.objectContaining({ message: 'onPublishForwardStateChange: async Forward observer failed',
+      errorSource: 'control', isFatal: false, cause: expect.any(Error) })]);
     expect(adapter.session.state).toBe(SessionState.ESTABLISHED);
     expect(adapter.getPublishForwardState(requestId)).toBe(false);
   });

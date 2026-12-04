@@ -308,7 +308,9 @@ describe.each([18, 22, 23] as const)('draft-%i request-scope GOAWAY notice', (ve
       // failure is reported rather than silently swallowing protocol work.
       expect(await settled).toBe('rejected');
       expect(notices).toHaveLength(1);
-      expect(errors.map((e) => e.message)).toContain('observer exploded');
+      expect(errors).toContainEqual(expect.objectContaining({
+        message: 'onMessage: observer exploded', errorSource: 'control', isFatal: false, cause: expect.any(Error),
+      }));
     } finally { await client.close(); await server.close(); }
   });
 });

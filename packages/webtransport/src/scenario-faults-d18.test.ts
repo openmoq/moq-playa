@@ -20,6 +20,7 @@
  *     PROTOCOL_VIOLATION (onClose 0x3);
  *   - no unhandled rejections; no post-SETUP uni-control leakage.
  */
+import { MoqtConnectionError } from './adapter-error.js';
 import { describe, it, expect } from 'vitest';
 import { connectedPair, ns, nm } from './testkit/pair.js';
 import { flush } from './testkit/loopback.js';
@@ -99,6 +100,7 @@ describe('draft-18 faults — request-stream RESET mid-response', () => {
     await flush();
     await subP;
 
+    expect(errors[0]).toMatchObject({ protocolCode: 7 });
     expect(rejected).toBe(true);                                  // the request failed
     expect(client.session.state).toBe(SessionState.ESTABLISHED);  // session NOT closed
     expect(client.session.getSubscription(rid)).toBeUndefined();  // local sub state cleaned
@@ -107,7 +109,8 @@ describe('draft-18 faults — request-stream RESET mid-response', () => {
     // uniPair onStreamError hook (same Error instance) — de-duped to exactly ONE
     // onError. A per-request failure, never a session close.
     expect(errors.length).toBe(1);
-    expect(errors[0]).toBeInstanceOf(Error);
+    expect(errors[0]).toBeInstanceOf(MoqtConnectionError);
+    expect(errors[0]).toMatchObject({ errorSource: 'control', isFatal: false, cause: expect.any(Error) });
     // No request/response leaked onto the uni control stream during the failure.
     expect(a.uniOut[0]!.writtenBytes().length).toBe(controlA);
     expect(b.uniOut[0]!.writtenBytes().length).toBe(controlB);
@@ -134,7 +137,8 @@ describe('draft-18 faults — request-stream RESET mid-response', () => {
     await flush();
 
     expect(errors.length).toBe(1); // surfaced once via onStreamError, not suppressed
-    expect(errors[0]).toBeInstanceOf(Error);
+    expect(errors[0]).toBeInstanceOf(MoqtConnectionError);
+    expect(errors[0]).toMatchObject({ errorSource: 'control', isFatal: false, cause: expect.any(Error) });
     expect(client.session.state).toBe(SessionState.ESTABLISHED); // session not closed
   });
 });
@@ -199,7 +203,7 @@ describe('draft-18 faults — protocol violation on a data stream', () => {
     expect(closed?.code).toBe(0x3);                              // PROTOCOL_VIOLATION
     expect(client.session.state).not.toBe(SessionState.ESTABLISHED); // session closed
     // The violation is reported via onClose; any onError is incidental — assert no THROW escaped.
-    expect(errors.every((e) => e instanceof Error)).toBe(true);
+    expect(errors.every((e) => e instanceof MoqtConnectionError)).toBe(true);
   });
 });
 
@@ -228,7 +232,8 @@ describe('draft-18 faults — request-stream truncating FIN mid-response', () =>
     expect(client.session.getSubscription(rid)).toBeUndefined();  // local sub state cleaned
     expect(client.session.getTrackByAlias(9n)).toBeUndefined();   // no alias bound
     expect(errors.length).toBe(1);                                // surfaced once (de-duped)
-    expect(errors[0]).toBeInstanceOf(Error);
+    expect(errors[0]).toBeInstanceOf(MoqtConnectionError);
+    expect(errors[0]).toMatchObject({ errorSource: 'control', isFatal: false, cause: expect.any(Error) });
     expect(a.uniOut[0]!.writtenBytes().length).toBe(controlA);    // no uni-control leak
     expect(b.uniOut[0]!.writtenBytes().length).toBe(controlB);
   });
@@ -268,6 +273,6 @@ describe('draft-18 faults — uni data-stream truncating FIN mid-object', () => 
     expect(recv.length).toBe(1);                                  // truncated object NOT delivered
     expect(closed?.code).toBe(0x3);                              // PROTOCOL_VIOLATION close
     expect(client.session.state).not.toBe(SessionState.ESTABLISHED); // session closed
-    expect(errors.every((e) => e instanceof Error)).toBe(true);  // nothing threw out of band
+    expect(errors.every((e) => e instanceof MoqtConnectionError)).toBe(true);  // nothing threw out of band
   });
 });

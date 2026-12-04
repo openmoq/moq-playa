@@ -1118,17 +1118,19 @@ export class MoqtConnection {
   }
 
   /** Fire `onError` for a request/stream failure at most once per Error instance. */
-  private reportStreamError(error: Error): void {
+  private reportStreamError(error: Error, source: 'control' | 'data' = 'control'): void {
     if (this.reportedStreamErrors.has(error)) return;
     this.reportedStreamErrors.add(error);
-    this.onError?.(error);
-    // A protocol violation on an OUTBOUND request stream (e.g. a message after
-    // the terminal PUBLISH_DONE, §10.11) is session-fatal — via the SAME
-    // centralized cleanup as every other fatal path, so unrelated pending
-    // promises are rejected rather than left hanging.
-    if (error instanceof ProtocolViolationError) {
-      this.closeSessionFatal(error.message, this.violationCode(error.code));
-    }
+    const isFatal = error instanceof ProtocolViolationError;
+    const protocolCode = isFatal ? this.violationCode(error.code)
+      : (error as Error & { streamErrorCode?: number }).streamErrorCode;
+    // Draft 18 §3.3.2 / draft 22 §6.4.2.3: a reset ends only its request.
+    // Commit a violation close before application code can replace it (§3.5).
+    if (isFatal) this.closeSessionFatal(error.message, protocolCode);
+    this.onError?.(new MoqtConnectionError(error.message, {
+      errorSource: isFatal ? 'control' : source, isFatal, cause: error,
+      ...(typeof protocolCode === 'number' ? { protocolCode } : {}),
+    }));
   }
 
   /** Called when a data stream header is decoded (§10.4). */
@@ -1761,11 +1763,11 @@ export class MoqtConnection {
       this.framer = new ControlStreamFramer(this.codec);
       this.dataCodec = createDataCodec(version);
       this.uniPair = createUniPairTopology(this.session);
-      this.uniPair.onSetupCreated = (message, length) => this.containObserver(() => this.observedQlogEvent?.({
+      this.uniPair.onSetupCreated = (message, length) => this.containObserver('onQlogEvent', () => this.observedQlogEvent?.({
         type: 'control_message_created', stream_id: MoqtConnection.CONTROL_STREAM_QLOG_ID,
         message: structuredClone(message), length,
       }));
-      this.uniPair.onSetupParsed = message => this.containObserver(() => this.observedQlogEvent?.({
+      this.uniPair.onSetupParsed = message => this.containObserver('onQlogEvent', () => this.observedQlogEvent?.({
         type: 'control_message_parsed', stream_id: MoqtConnection.CONTROL_STREAM_QLOG_ID,
         message: structuredClone(message) as ControlMessage,
       }));
@@ -2038,7 +2040,7 @@ export class MoqtConnection {
           for (const { message } of frames) {
             // Closed before the observer ran: not an observation-driven close.
             if (this._terminated) throw new Error('Connection closed during setup');
-            this.containObserver(() => this.observedQlogEvent?.({ type: 'control_message_parsed',
+            this.containObserver('onQlogEvent', () => this.observedQlogEvent?.({ type: 'control_message_parsed',
               stream_id: MoqtConnection.CONTROL_STREAM_QLOG_ID, message: structuredClone(message) as ControlMessage }));
             if (this._terminated) throw new Error('Connection closed during setup observation');
             await this.executeActions(this.session.handleControlMessage(message));
@@ -2049,7 +2051,7 @@ export class MoqtConnection {
         await this.executeActions(this.session.completeSetup(cleanOptions));
       } catch (error) {
         if (this.session.draftVersion === 16) {
-          this.containObserver(() => {
+          this.containObserver('setup failure handler', () => {
             if (replying) this.closeSessionInternalError(`SERVER_SETUP failed: ${error instanceof Error ? error.message : String(error)}`);
             else this.closeSessionFatal(`CLIENT_SETUP failed: ${error instanceof Error ? error.message : String(error)}`);
           });
@@ -2073,7 +2075,7 @@ export class MoqtConnection {
         for (const { message } of this.framer.drain()) {
           // Closed before the observer ran: not an observation-driven close.
           if (this._terminated) throw new Error('Connection closed during setup');
-          this.containObserver(() => this.observedQlogEvent?.({ type: 'control_message_parsed',
+          this.containObserver('onQlogEvent', () => this.observedQlogEvent?.({ type: 'control_message_parsed',
             stream_id: MoqtConnection.CONTROL_STREAM_QLOG_ID, message: structuredClone(message) as ControlMessage }));
           if (this._terminated) throw new Error('Connection closed during setup observation');
           await this.executeActions(this.session.handleControlMessage(message));
@@ -2459,7 +2461,7 @@ export class MoqtConnection {
     this.settlePendingAliasOwnership(err.requestId);
     // Surface the GOAWAY to the application (same channel as control-stream
     // GOAWAY), then the scoped notice.
-    this.containObserver(() => this.onMessage?.(err.goaway as ControlMessage));
+    this.containObserver('onMessage', () => this.onMessage?.(err.goaway as ControlMessage));
     this.deliverGoawayNotice(notice);
   }
 
@@ -2652,9 +2654,7 @@ export class MoqtConnection {
 
   /** Report a Forward-State observer failure without letting `onError` escape. */
   private reportPublishForwardObserverError(err: unknown): void {
-    try {
-      this.onError?.(err instanceof Error ? err : new Error(String(err)));
-    } catch { /* application observers cannot interrupt protocol processing */ }
+    this.reportCallbackError('onPublishForwardStateChange', err);
   }
 
   /** Deliver a Forward-State transition without letting observers poison I/O. */
@@ -3187,7 +3187,7 @@ export class MoqtConnection {
       this.notifyClose(closeAction, 'control-stream GOAWAY violation');
       return;
     }
-    this.containObserver(() => this.onMessage?.(message as ControlMessage));
+    this.containObserver('onMessage', () => this.onMessage?.(message as ControlMessage));
     if (notice) this.deliverGoawayNotice(notice);
   }
 
@@ -3198,7 +3198,7 @@ export class MoqtConnection {
    */
   private deliverGoawayNotice(notice: GoawayNotice): void {
     if (this._terminated) return;
-    this.containObserver(() => this.onGoawayNotice?.(notice, this));
+    this.containObserver('onGoawayNotice', () => this.onGoawayNotice?.(notice, this));
   }
 
   /**
@@ -3218,11 +3218,20 @@ export class MoqtConnection {
   private qlogGoaway(goaway: Goaway): void {
     if (!this.observedQlogEvent) return;
     const snapshot: Goaway = { ...goaway };
-    this.containObserver(() => this.observedQlogEvent?.({
+    this.containObserver('onQlogEvent', () => this.observedQlogEvent?.({
       type: 'control_message_parsed',
       stream_id: MoqtConnection.CONTROL_STREAM_QLOG_ID,
       message: snapshot as ControlMessage,
     }));
+  }
+
+  private reportCallbackError(name: string, err: unknown): void {
+    const cause = err instanceof Error ? err : new Error(String(err));
+    try {
+      this.onError?.(new MoqtConnectionError(`${name}: ${cause.message}`, {
+        errorSource: 'control', isFatal: false, cause,
+      }));
+    } catch { /* application observers cannot interrupt protocol processing */ }
   }
 
   /**
@@ -3232,12 +3241,11 @@ export class MoqtConnection {
    * swallow the GOAWAY notice that follows it, and on a request stream the
    * topology's cancellation catch would absorb the exception silently.
    */
-  private containObserver(fn: () => void): void {
+  private containObserver(name: string, fn: () => void): void {
     try {
       fn();
     } catch (err) {
-      try { this.onError?.(err instanceof Error ? err : new Error(String(err))); }
-      catch { /* an onError that throws is the application's own problem */ }
+      this.reportCallbackError(name, err);
     }
   }
 
@@ -3615,7 +3623,7 @@ export class MoqtConnection {
     this.drainConfigs.delete(requestId);
     try { cfg?.onDrained?.(requestId); }
     catch (err) {
-      try { this.onError?.(err instanceof Error ? err : new Error(String(err))); } catch { /* observer failure */ }
+      this.reportCallbackError('onDrained', err);
     }
   }
 
@@ -4078,7 +4086,7 @@ export class MoqtConnection {
       }
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
-      try { this.reportStreamError(error); } catch { /* application error handlers are isolated from the replay task */ }
+      try { this.reportStreamError(error, 'data'); } catch { /* application error handlers are isolated from the replay task */ }
     } finally {
       if (this.pendingAliasReplays.get(alias) === replay) {
         this.pendingAliasReplays.delete(alias);
@@ -4331,9 +4339,7 @@ export class MoqtConnection {
     try {
       cfg?.onDrained?.(state.requestId);
     } catch (err) {
-      try {
-        this.onError?.(err instanceof Error ? err : new Error(String(err)));
-      } catch { /* a throwing error consumer must not escape the timer task */ }
+      this.reportCallbackError('onDrained', err);
     }
   }
 
@@ -8016,7 +8022,7 @@ export class MoqtConnection {
         if (this._terminated || this.draft16NamespaceContexts.size >= 128) {
           this.swallow(() => stream.readable.cancel());
           this.swallow(() => stream.writable.abort());
-          if (!this._terminated) this.containObserver(() => this.closeSessionInternalError('Pending namespace stream capacity exhausted'));
+          if (!this._terminated) this.containObserver('closeSessionInternalError', () => this.closeSessionInternalError('Pending namespace stream capacity exhausted'));
           break;
         }
         this.setSendOrder(stream.writable, 512);
@@ -8025,7 +8031,7 @@ export class MoqtConnection {
           onFailure: (error, context) => {
             this.draft16NamespaceContexts.delete(context);
             this.swallow(() => context.abort());
-            if (error instanceof ProtocolViolationError) this.containObserver(() => this.closeSessionFatal(error.message));
+            if (error instanceof ProtocolViolationError) this.containObserver('closeSessionFatal', () => this.closeSessionFatal(error.message));
           },
           onClosed: context => {
             this.draft16NamespaceContexts.delete(context);
@@ -8036,7 +8042,7 @@ export class MoqtConnection {
         ctx.start();
       }
     } catch (error) {
-      if (!this._terminated) this.containObserver(() => this.closeSessionInternalError(error instanceof Error ? error.message : String(error)));
+      if (!this._terminated) this.containObserver('closeSessionInternalError', () => this.closeSessionInternalError(error instanceof Error ? error.message : String(error)));
     } finally {
       if (reader && this.draft16NamespaceReader === reader) this.draft16NamespaceReader = null;
       try { reader?.releaseLock(); } catch { /* terminal shutdown released it */ }
@@ -8048,7 +8054,7 @@ export class MoqtConnection {
     if (message.type !== 'SUBSCRIBE_NAMESPACE') {
       throw new ProtocolViolationError('Additional draft-16 bidi streams must begin with SUBSCRIBE_NAMESPACE (3.3)');
     }
-    this.containObserver(() => this.onMessage?.(structuredClone(message)));
+    this.containObserver('onMessage', () => this.onMessage?.(structuredClone(message)));
     if (this._terminated || ctx.cancelled) return;
     try {
       const actions = this.session.handleNamespaceStreamRequest(message);

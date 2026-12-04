@@ -51,7 +51,7 @@ for (const draft of [16, 23] as const) for (const kind of ['subscribe', 'publish
         Reflect.set(stats.endedPublications[0]!.trackName!, '0', 0);
         expect(f.server.getStats!().endedPublications[0]!.trackName).toEqual(Array.from(nm('video')));
         if (end === 'session-closed' && draft === 23 && kind === 'subscribe') {
-          expect(f.errors).toMatchObject([{ streamErrorCode: 0 }]);
+          expect(f.errors).toMatchObject([{ errorSource: 'control', isFatal: false, protocolCode: 0, cause: { streamErrorCode: 0 } }]);
         } else expect(f.errors).toEqual([]);
       } finally { await f.client.close(); await f.server.close(); }
     });
