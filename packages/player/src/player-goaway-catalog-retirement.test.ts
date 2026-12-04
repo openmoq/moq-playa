@@ -76,6 +76,22 @@ describe.each([18, 22, 23] as const)('draft-%i catalog retirement boundaries', (
     } finally { await h.destroy(); vi.useRealTimers(); }
   });
 
+  it('keeps catalog bootstrap active after a request reset', async () => {
+    const h = await boot(draft);
+    const errors: Array<{ code: number; severity: string }> = [];
+    h.player.on('error', event => errors.push(event.error));
+    try {
+      // Inspect the coordinator because canceling it is not a public event.
+      const slots = (h.player as unknown as { catalogSlots: { catalogBootstrapCoord: unknown } }).catalogSlots;
+      const bootstrap = slots.catalogBootstrapCoord;
+      expect(bootstrap).not.toBeNull();
+      h.a.bidiOut[0]!.in.reset(7); await flush(128);
+      expect(errors).toEqual([expect.objectContaining({ severity: 'degraded', code: 0x1006 })]);
+      expect(slots.catalogBootstrapCoord).toBe(bootstrap);
+      expect(h.client.session.state).toBe(SessionState.ESTABLISHED);
+    } finally { await h.destroy(); }
+  });
+
   // draft-18 only: the draft-22 bootstrap feeds the catalog with a FILL rather
   // than a joining FETCH, so there is no separate FETCH request to address
   // there. The draft-22 FILL owner is covered by the test above, which asserts

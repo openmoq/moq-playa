@@ -5076,7 +5076,7 @@ describe('MoqtPlayer', () => {
       expect(errors[0].error.severity).toBe('fatal');
     });
 
-    it('maps MoqtConnectionError errorSource "control" to CONTROL_STREAM_LOST code', async () => {
+    it.each([true, false])('maps control error fatality %s to its connection code', async isFatal => {
       const adapter = createMockAdapter();
       const player = new MoqtPlayer(createConfig(adapter));
       const loadPromise = player.load();
@@ -5087,10 +5087,10 @@ describe('MoqtPlayer', () => {
       player.on('error', (e) => errors.push(e));
 
       adapter._triggerError(new MoqtConnectionError('control stream error', {
-        errorSource: 'control',
+        errorSource: 'control', isFatal,
       }));
 
-      expect(errors[0].error.code).toBe(0x1000); // CONTROL_STREAM_LOST
+      expect(errors[0].error.code).toBe(isFatal ? 0x1000 : 0x1006);
     });
 
     it('maps MoqtConnectionError errorSource "data" to DATA_STREAM_RESET code', async () => {
@@ -12037,7 +12037,7 @@ describe('MoqtPlayer — LOC wire profile follows the NEGOTIATED draft, not conf
     await player.destroy();
   });
 
-  it('a degraded candidate error does not abort the migration', async () => {
+  it.each(['data', 'control'] as const)('a degraded %s candidate error does not abort the migration', async errorSource => {
     const a1 = createMockAdapter();
     a1.draftVersion = 16;
     const player = new MoqtPlayer(createConfig(a1));
@@ -12053,18 +12053,20 @@ describe('MoqtPlayer — LOC wire profile follows the NEGOTIATED draft, not conf
     await vi.waitFor(() => expect(a2.subscribe).toHaveBeenCalled());
 
     const errorFn = vi.fn();
-    player.on('session_error', errorFn);
+    player.on('error', errorFn);
 
     // A degraded (data-stream) error on the candidate — e.g. a subgroup reset —
     // must NOT abort the migration, but IS relevant to the session about to become
     // current, so it is STAGED (not emitted yet).
-    a2._triggerError(new MoqtConnectionError('subgroup reset during establishment', { errorSource: 'data' }));
+    a2._triggerError(new MoqtConnectionError('subgroup reset during establishment', { errorSource, isFatal: false }));
     expect(errorFn).not.toHaveBeenCalled(); // deferred, not emitted during establishment
 
     await completeHeldReplacement(a2, sub, 7n);
     await expect(m).resolves.toBeUndefined();
     expect((player as unknown as { connection: unknown }).connection).toBe(a2);
-    expect(errorFn).toHaveBeenCalled(); // the staged diagnostic emits AFTER commit
+    expect(errorFn).toHaveBeenCalledWith(expect.objectContaining({ error: expect.objectContaining({
+      severity: 'degraded', code: errorSource === 'control' ? 0x1006 : 0x1001,
+    }) }));
     await player.destroy();
   });
 
@@ -12204,6 +12206,49 @@ describe('MoqtPlayer — LOC wire profile follows the NEGOTIATED draft, not conf
     expect(a2.onObject).toBeDefined();
     const pending = (player as unknown as { pendingObjectsByAlias: Map<bigint, unknown[]> }).pendingObjectsByAlias;
     expect(pending.has(999n)).toBe(false); // never re-buffered for the closed session
+    await player.destroy();
+  });
+
+  it('a request failure during committed drain preserves migration', async () => {
+    const a1 = createMockAdapter();
+    a1.draftVersion = 16;
+    const player = new MoqtPlayer(createConfig(a1));
+    const loadPromise = player.load();
+    await resolveConnect(a1);
+    await loadPromise;
+
+    const a2 = createMockAdapter();
+    a2.draftVersion = 18;
+    a2.close = vi.fn(async () => {});
+    const sub = holdSubscribe(a2);
+    const m = player.migrate(a2 as unknown as MoqtConnection);
+    await resolveConnect(a2);
+    await vi.waitFor(() => expect(a2.subscribe).toHaveBeenCalled());
+
+    const errors: Array<{ severity: string; code: number }> = [];
+    player.on('error', event => errors.push(event.error));
+    const migrated = vi.fn();
+    player.on('session_migrated', migrated);
+
+    const mgr = mgrOf(player) as unknown as { registerTrack: (a: bigint, n: string, t: string) => void; routeObject: (...a: unknown[]) => unknown };
+    // Staged on the alias the REPLACEMENT binds for video (its catalog is 7,
+    // video 8): adoption installs the prepared registrations and drops the
+    // retired session's, so an old-session alias would no longer route.
+    const obj = (alias: bigint): MoqtObject => ({ publisherPriority: 128,
+      kind: 'data', trackAlias: varint(alias),
+      groupId: varint(1), subgroupId: varint(0), objectId: varint(0),
+      extensions: new Uint8Array(0), payload: new Uint8Array([0x00]),
+    } as MoqtObject);
+    a2.onObject?.(9n, obj(8n));
+    a2.onObject?.(10n, obj(8n));
+    let routeCalls = 0;
+    vi.spyOn(mgr, 'routeObject').mockImplementation(() => { routeCalls++; a2._triggerError(new MoqtConnectionError('request reset during drain', { errorSource: 'control', isFatal: false })); });
+
+    await completeHeldReplacement(a2, sub, 7n);
+    await expect(m).resolves.toBeUndefined();
+    expect(migrated).toHaveBeenCalledOnce();
+    expect(routeCalls).toBe(2);
+    expect(errors).toContainEqual(expect.objectContaining({ severity: 'degraded', code: 0x1006 }));
     await player.destroy();
   });
 

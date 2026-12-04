@@ -392,6 +392,7 @@ situation and recoverable in another.
 | `CONNECTION_LOST` | `0x1003` | The WebTransport connection was lost |
 | `REQUEST_UPDATE_FAILED` | `0x1004` | A REQUEST_UPDATE that changes forward state could not be sent |
 | `MEDIA_STARVED` | `0x1005` | Media stopped arriving and every restart attempt failed |
+| `REQUEST_FAILED` | `0x1006` | One request failed; the session continues |
 | `VIDEO_DECODE_ERROR` | `0x1100` | The WebCodecs video decoder failed |
 | `AUDIO_DECODE_ERROR` | `0x1101` | The WebCodecs audio decoder failed |
 | `MEDIA_ELEMENT_WEDGED` | `0x1102` | The MSE video element stopped advancing and its recovery steps were exhausted |

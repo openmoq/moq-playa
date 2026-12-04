@@ -11585,7 +11585,7 @@ export class MoqtPlayer {
   private classifyMoqtConnectionError(error: Error): { severity: ErrorSeverity; code: PlayerErrorCodeValue; context?: Record<string, unknown> } {
     if (error instanceof MoqtConnectionError) {
       const severity: ErrorSeverity = error.isFatal ? 'fatal' : 'degraded';
-      const code = this.connectionErrorSourceToCode(error.errorSource);
+      const code = this.connectionErrorSourceToCode(error.errorSource, error.isFatal);
       const context: Record<string, unknown> = {};
       if (error.protocolCode !== undefined) context.protocolCode = error.protocolCode;
       if (error.streamId !== undefined) context.streamId = error.streamId;
@@ -11606,9 +11606,9 @@ export class MoqtPlayer {
    * @see draft-ietf-moq-transport-16 §10.3 (datagrams)
    * @see draft-ietf-moq-transport-16 §10.4 (data stream reset)
    */
-  private connectionErrorSourceToCode(source: string): PlayerErrorCodeValue {
+  private connectionErrorSourceToCode(source: string, isFatal = true): PlayerErrorCodeValue {
     switch (source) {
-      case 'control': return PlayerErrorCode.CONTROL_STREAM_LOST;
+      case 'control': return isFatal ? PlayerErrorCode.CONTROL_STREAM_LOST : PlayerErrorCode.REQUEST_FAILED;
       case 'data': return PlayerErrorCode.DATA_STREAM_RESET;
       case 'datagram': return PlayerErrorCode.DATAGRAM_DECODE_ERROR;
       case 'transport': return PlayerErrorCode.CONNECTION_LOST;
