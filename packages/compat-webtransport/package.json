@@ -16,6 +16,10 @@
       "types": "./browser.d.ts",
       "import": "./browser.js",
       "default": "./browser.js"
+    },
+    "./stats": {
+      "types": "./stats.d.ts",
+      "import": "./stats.js"
     }
   },
   "files": [

@@ -177,6 +177,7 @@ console.log('\nNamed exports from roots (must succeed):');
 
 testImport('DevTools protocol fixtures and cursor', `import { decodeMessage, encodeMessage, cursorFromSnapshot, advanceCursor } from '@openmoq/devtools-protocol'; import { snapshotFixture, batchFixture } from '@openmoq/devtools-protocol/fixtures'; const s = decodeMessage(encodeMessage(snapshotFixture)); const b = decodeMessage(encodeMessage(batchFixture)); if (!s.ok || s.message.kind !== 'snapshot' || !b.ok || b.message.kind !== 'batch') throw 1; const result = advanceCursor(cursorFromSnapshot(s.message), b.message); if (result.kind !== 'accept' || result.lost || result.cursor.watermark !== '6') throw 1;`);
 
+testImport('createConnectionStatsSource', `import { createConnectionStatsSource } from '@openmoq/webtransport/stats'; if (typeof createConnectionStatsSource !== 'function') throw 1;`);
 testImport('MoqtConnection',     `import { MoqtConnection } from '@openmoq/webtransport'; if (!MoqtConnection) throw 1;`);
 testImport('MoqtConnectionError', `import { MoqtConnectionError } from '@openmoq/webtransport'; if (!MoqtConnectionError) throw 1;`);
 testImport('connectQuic',         `import { connectQuic, parseMoqtUri } from '@openmoq/quic'; if (typeof connectQuic !== 'function') throw 1; if (parseMoqtUri('moqt://example.com/moq').setup.path !== '/moq') throw 1;`);

@@ -63,7 +63,7 @@ try {
       pairs.push([manifest.name + suffix, canonical + suffix]);
     }
   }
-  if (pairs.length !== 21) throw new Error(`Expected 21 compatibility entry points, got ${pairs.length}`);
+  if (pairs.length !== 22) throw new Error(`Expected 22 compatibility entry points, got ${pairs.length}`);
   writeFileSync(join(consumer, 'verify.mjs'), `
     import assert from 'node:assert/strict';
     const pairs = ${JSON.stringify(pairs)};

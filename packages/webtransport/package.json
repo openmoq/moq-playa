@@ -18,6 +18,10 @@
     "./browser": {
       "import": "./dist/browser/index.js",
       "default": "./dist/browser/index.js"
+    },
+    "./stats": {
+      "types": "./dist/stats.d.ts",
+      "import": "./dist/stats.js"
     }
   },
   "files": [
@@ -51,5 +55,12 @@
   "scripts": {
     "build": "tsc && tsup",
     "build:browser": "tsup"
+  },
+  "typesVersions": {
+    "*": {
+      "stats": [
+        "./dist/stats.d.ts"
+      ]
+    }
   }
 }
