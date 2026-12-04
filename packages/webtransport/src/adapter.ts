@@ -1,3 +1,4 @@
+import { freezeStats } from './stats-teardown.js';
 import { setSendOrder, schedulingWarnings } from './scheduling.js';
 import { PublisherTerminalFailure, type PublisherTerminalOptions } from './topology/publisher-terminal.js';
 import { RequestUpdateFailure, RequestUpdateError } from './request-update-confirmation.js';
@@ -852,6 +853,7 @@ export class MoqtConnection {
       }
       return;
     }
+    freezeStats(this);
     this._terminated = true;
     if (this.session.state !== SessionState.CLOSED) {
       if (opts.closeSession) {
@@ -4848,6 +4850,7 @@ export class MoqtConnection {
     if (this._terminated) return;
     // Mark terminated + emitted FIRST so the transport-close watcher stays quiet
     // (a quiet local close fires no onClose, and cannot be upgraded into one).
+    freezeStats(this);
     this._terminated = true;
     this._closeEmitted = true;
     this._terminalReport = { code: Number(error ?? 0n), reason: reason ?? '', authoritative: true };
@@ -7567,6 +7570,7 @@ export class MoqtConnection {
           break;
         }
         case 'close_connection': {
+          freezeStats(this);
           // WebTransport.close() is specified to return undefined, but on an
           // already failed or closed session a non-conforming implementation
           // may throw (InvalidStateError) or return a rejected thenable
