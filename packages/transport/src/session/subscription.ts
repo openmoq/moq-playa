@@ -105,7 +105,12 @@ export interface PublicationSendStats extends SendStats {
 /** @experimental On-demand snapshot; reads change nothing and retain no owner references. */
 export interface SessionStats extends SessionReceiveStats {
   /** Counts across all publications, including ended publications, accumulated at each send. */
-  readonly sendTotals: SendStats;
+  readonly sendTotals: SendStats & {
+    /** FETCH/fill Objects whose write resolved: handed to the transport, not delivered. Absent before draft 18. */
+    readonly fetchObjectsSent?: number;
+    /** Payload bytes of those Objects, excluding headers/properties and failed writes. Absent before draft 18. */
+    readonly fetchPayloadBytesSent?: number;
+  };
   /** Accepted inbound SUBSCRIBEs and our outbound PUBLISHes; ended publications are absent. */
   readonly publications: readonly PublicationSendStats[];
   /** Most recent 32 ended publications, oldest first; retained at removal, independently of receive history.

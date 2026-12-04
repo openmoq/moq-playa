@@ -28,7 +28,8 @@ for (const draft of [14, 16, 18, 22, 23] as const) {
       const stats = f.server.getStats!();
       expect(stats.sendTotals).toMatchObject({ objectsSent: 2, payloadBytesSent: 5, subgroupStreamsOpened: 2, subgroupStreamsClosed: 1,
         subgroupStreamResetsSentByCode: { 1: 1 }, subgroupStreamResetsSentOverflow: 0 });
-      expect(stats.publications[0]).toMatchObject(stats.sendTotals);
+      const { fetchObjectsSent, fetchPayloadBytesSent, ...publicationTotals } = stats.sendTotals;
+      expect(stats.publications[0]).toMatchObject(publicationTotals);
       if (draft < 18) {
         expect(stats.sendTotals).not.toHaveProperty('datagramsSent');
         expect(stats.publications[0]).not.toHaveProperty('datagramsSent');
@@ -50,7 +51,8 @@ for (const draft of [18, 22, 23] as const) {
       const stats = f.server.getStats!();
       expect(stats.sendTotals).toMatchObject({ objectsSent: 1, payloadBytesSent: 3, datagramsSent: 1,
         subgroupStreamsOpened: 0, subgroupStreamsClosed: 0 });
-      expect(stats.publications[0]).toMatchObject(stats.sendTotals);
+      const { fetchObjectsSent, fetchPayloadBytesSent, ...publicationTotals } = stats.sendTotals;
+      expect(stats.publications[0]).toMatchObject(publicationTotals);
       expect(f.server.getStats!()).toEqual(stats);
     } finally { await f.client.close(); await f.server.close(); }
   });

@@ -490,8 +490,10 @@ export class MoqtConnection {
    * Ended summaries retain the latest 32 removals; totals never lose their contributions.
    * Requests count constructed sends and received requests, with at most one outcome each;
    * refusal and PUBLISH_DONE code maps retain 16 names per direction plus overflow.
-   * Send totals include ended publications; live publications count fulfilled writes (handed to
-   * transport, not delivered), payload bytes, header writes and FINs. FETCH/fill are excluded.
+   * Send totals include ended publications; publications count fulfilled writes (handed to
+   * transport, not delivered), payload bytes, header writes, FINs and resets sent.
+   * On drafts 18+, sendTotals also includes fetchObjectsSent and fetchPayloadBytesSent.
+   * Publications and objectsSent/payloadBytesSent exclude FETCH and fill.
    * Send totals can still grow after close as writes started before close settle.
    * Close is null until the final report, or local close; reads never change state.
    */
@@ -7302,9 +7304,11 @@ export class MoqtConnection {
       throw new MoqtConnectionError(`Object ${fields.groupId}/${fields.objectId} is outside the fill range`, { errorSource: 'data' });
     }
     this.assertLocalObjectProperties(fields.extensions);
+    const payloadBytes = fields.payload?.byteLength ?? 0;
     const { bytes, nextPrior } = encodeFetchObject18(fields, state.prior, state.isFirstObject, state.groupOrder,
       this.requestStreamDraft());
     await this.writeFetchStream(streamId, () => state.writer.write(bytes));
+    this.session.recordFetchObjectSent(payloadBytes);
     state.prior = nextPrior;
     state.isFirstObject = false;
   }

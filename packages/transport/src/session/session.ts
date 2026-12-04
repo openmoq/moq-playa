@@ -654,6 +654,8 @@ export class Session {
 
   private readonly requests = new RequestCounters();
   private readonly sent = new SendCounters();
+  private fetchObjectsSent = 0;
+  private fetchPayloadBytesSent = 0;
   private readonly received = new ReceiveCounters();
   private readonly endedSubscriptions: SubscriptionReceiveStats[] = [];
   private readonly endedPublications: { sub: SubscriptionStateMachine; endedBy: SubscriptionEndedBy; refusal: Pick<PublicationSendStats, 'errorCode' | 'errorReason'> | undefined }[] = [];
@@ -674,7 +676,7 @@ export class Session {
   /** @internal Detached send values; no folding, and no eviction on read. */
   getSendStats(): Pick<SessionStats, 'sendTotals' | 'publications' | 'endedPublications'> {
     const datagrams = isRequestStreamDraft(this._draftVersion);
-    return { sendTotals: this.sent.snapshot(datagrams),
+    return { sendTotals: { ...this.sent.snapshot(datagrams), ...(datagrams ? { fetchObjectsSent: this.fetchObjectsSent, fetchPayloadBytesSent: this.fetchPayloadBytesSent } : {}) },
       publications: this._state === SessionState.CLOSED ? [] :
         [...this.incomingSubscriptions.values(), ...this.outgoingPublishes.values()]
           .filter(sub => !sub.isTerminated && (this.outgoingPublishes.get(sub.requestId) === sub
@@ -682,6 +684,12 @@ export class Session {
           .map(sub => this.publicationSendStats(sub, null)),
       endedPublications: this.endedPublications.map(({ sub, endedBy, refusal }) => ({ ...this.publicationSendStats(sub, endedBy), ...refusal })),
     };
+  }
+
+  /** @internal Fulfilled FETCH/fill Object writes belong only to the session. */
+  recordFetchObjectSent(bytes: number): void {
+    this.fetchObjectsSent++;
+    this.fetchPayloadBytesSent += bytes;
   }
 
   /** @internal Count fulfilled writes against the captured owner, even if it has since ended. */

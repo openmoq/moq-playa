@@ -110,7 +110,7 @@ for (const draft of [18, 22, 23] as const) {
         publisherPriority: 128, payload: new Uint8Array(3) });
       await f.server.closeFetchStream(stream); await flush(128);
       expect(f.client.getStats!().totals.payloadBytesReceived).toBe(3);
-      expect(f.server.getStats!().sendTotals).toEqual(before.sendTotals);
+      expect(f.server.getStats!().sendTotals).toEqual({ ...before.sendTotals, fetchObjectsSent: 1, fetchPayloadBytesSent: 3 });
       expect(f.server.getStats!().publications).toEqual([]);
       expect(f.errors).toEqual([]);
     } finally { await f.client.close(); await f.server.close(); }
