@@ -142,9 +142,12 @@ it('counts writes and FIN only after fulfillment and excludes failed writes', as
     fail = true;
     const before = f.server.getStats!();
     await expect(f.server.sendObject(broken, 0n, new Uint8Array(9))).rejects.toThrow('write failed');
-    expect(f.server.getStats!()).toEqual(before);
+    // Observing the failed write ends the stream gauge, without changing counters.
+    const failed = { ...before, sendGauges: { ...before.sendGauges, openSubgroupStreams: 0 },
+      publications: before.publications.map(p => ({ ...p, openSubgroupStreams: 0 })) };
+    expect(f.server.getStats!()).toEqual(failed);
     await expect(f.server.openSubgroup(41n, 2n, 0n)).rejects.toThrow('write failed');
-    expect(f.server.getStats!()).toEqual(before);
+    expect(f.server.getStats!()).toEqual(failed);
   } finally { await f.client.close(); await f.server.close(); }
 });
 

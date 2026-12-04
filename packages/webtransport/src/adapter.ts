@@ -494,12 +494,30 @@ export class MoqtConnection {
    * transport, not delivered), payload bytes, header writes, FINs, resets sent and Object refusals.
    * On drafts 18+, sendTotals also includes fetchObjectsSent and fetchPayloadBytesSent.
    * Publications and objectsSent/payloadBytesSent exclude FETCH and fill.
-   * Send totals can still grow after close as writes started before close settle.
+   * Live publications also expose current state, forwarding, priority and backlog gauges.
+   * sendGauges holds current session backlog, including streams/writes settling after removal;
+   * ended publications omit gauges. Send totals can still grow as writes settle after close.
    * Close is null until the final report, or local close; reads never change state.
    */
-  readonly getStats?: () => SessionStats = () => ({ ...this.session.getReceiveStats(), ...this.session.getSendStats(),
-    close: this._closeEmitted && this._terminalReport
-      ? { code: this._terminalReport.code, reason: this._terminalReport.reason } : null });
+  readonly getStats?: () => SessionStats = () => {
+    const stats = { ...this.session.getReceiveStats(), ...this.session.getSendStats() };
+    const open = new Map<bigint, number>();
+    let openSubgroupStreams = 0;
+    for (const state of this.gaugedSubgroups) {
+      if (!state.headerFulfilled || state.finFulfilled || !state.sendOwner) continue;
+      const id = state.sendOwner.requestId;
+      open.set(id, (open.get(id) ?? 0) + 1);
+      openSubgroupStreams++;
+    }
+    for (const publication of stats.publications) {
+      const owner = this.session.publicationSendOwner(publication.requestId)!;
+      Object.assign(publication, { openSubgroupStreams: open.get(publication.requestId) ?? 0,
+        objectsInFlight: this.publicationObjectsInFlight.get(owner) ?? 0 });
+    }
+    return { ...stats, sendGauges: { openSubgroupStreams, objectsInFlight: this.objectsInFlight },
+      close: this._closeEmitted && this._terminalReport
+        ? { code: this._terminalReport.code, reason: this._terminalReport.reason } : null };
+  };
 
   /** Wire format codec for the active negotiated draft version. Set by {@link configureForVersion}. */
   private codec!: ControlCodec;
@@ -1477,27 +1495,45 @@ export class MoqtConnection {
     resetting?: Promise<void>;
     fin?: Promise<void>;
     finFulfilled?: boolean;
+    headerFulfilled?: boolean;
+    /** A failed write cannot complete an SDK reset that is still settling. */
+    resetObserved?: boolean;
     publisherSubgroupTimeoutMs: number;
     timeoutPropertiesRead?: boolean;
     cancelDeliveryTimer?: () => void;
     deliveryFailure?: MoqtConnectionError;
   }>();
 
+  /** Gauge ownership survives removal from the operational stream registry. */
+  private readonly gaugedSubgroups = new Set<{ headerFulfilled?: boolean; finFulfilled?: boolean; sendOwner?: SubscriptionStateMachine }>();
+  private objectsInFlight = 0;
+  private readonly publicationObjectsInFlight = new WeakMap<SubscriptionStateMachine, number>();
+
+  private changeObjectsInFlight(owner: SubscriptionStateMachine | undefined, delta: number): void {
+    if (!owner) return;
+    this.objectsInFlight += delta;
+    this.publicationObjectsInFlight.set(owner, (this.publicationObjectsInFlight.get(owner) ?? 0) + delta);
+  }
+
   private readonly publisherResetProofs = new WeakSet<WritableStreamDefaultWriter<Uint8Array>>();
 
-  private observePublisherReset(state: { writer: WritableStreamDefaultWriter<Uint8Array>; sendOwner?: SubscriptionStateMachine; finFulfilled?: boolean }, reason: unknown, reset: () => Promise<void>): Promise<void> {
+  private observePublisherReset(state: { writer: WritableStreamDefaultWriter<Uint8Array>; sendOwner?: SubscriptionStateMachine; finFulfilled?: boolean; resetObserved?: boolean }, reason: unknown, reset: () => Promise<void>): Promise<void> {
     // Errored/erroring writers and released locks cannot prove a new reset.
     let healthy = false;
     try { healthy = state.writer.desiredSize !== null; } catch { /* released lock */ }
-    if (!healthy || this.publisherResetProofs.has(state.writer)) return reset();
+    const counted = healthy && !this.publisherResetProofs.has(state.writer);
     // W3C WebTransport uses 0 when the abort reason has no stream error code.
-    const code = reason && typeof reason === 'object' && 'streamErrorCode' in reason
+    const code = counted && reason && typeof reason === 'object' && 'streamErrorCode' in reason
       && typeof reason.streamErrorCode === 'number' ? reason.streamErrorCode : 0;
-    this.publisherResetProofs.add(state.writer);
-    const proof = reset();
+    if (counted) this.publisherResetProofs.add(state.writer);
+    state.resetObserved = true;
+    let proof: Promise<void>;
+    try { proof = reset(); }
+    catch (error) { this.gaugedSubgroups.delete(state); throw error; }
     void proof.then(() => {
-      if (state.sendOwner && !state.finFulfilled) this.session.recordSubgroupResetSent(state.sendOwner, code);
-    }, () => {});
+      this.gaugedSubgroups.delete(state);
+      if (counted && state.sendOwner && !state.finFulfilled) this.session.recordSubgroupResetSent(state.sendOwner, code);
+    }, () => { this.gaugedSubgroups.delete(state); });
     return proof;
   }
 
@@ -6744,6 +6780,7 @@ export class MoqtConnection {
       }
 
       const state = this.outgoingStreams.get(streamId)!;
+      this.gaugedSubgroups.add(state);
       const dropStreamKeepingCount = async (err: unknown): Promise<void> => {
         const reason = err instanceof Error ? err : new Error(String(err));
         try { await this.observePublisherReset(state, reason, () => writer.abort(reason)); } catch { /* already gone */ }
@@ -6783,6 +6820,7 @@ export class MoqtConnection {
 
         const headerBytes = d18 ? encodeSubgroupHeader18(header) : encodeSubgroupHeader(header);
         await writer.write(headerBytes);
+        state.headerFulfilled = true;
         if (assoc) this.session.recordSubgroupSent(assoc.sub, false);
 
         // A cancellation or pause racing the header write must not leave a live
@@ -6898,7 +6936,10 @@ export class MoqtConnection {
 
     // d18 §8, d22/d23 §5.2: Object age cannot accumulate here; hand-off to
     // the transport is synchronous with application hand-off (no SDK queue).
-    await state.writer.write(objectBytes);
+    this.changeObjectsInFlight(state.sendOwner, 1);
+    try { await state.writer.write(objectBytes); }
+    catch (error) { if (!state.resetObserved && !state.resetting) this.gaugedSubgroups.delete(state); throw error; }
+    finally { this.changeObjectsInFlight(state.sendOwner, -1); }
     if (state.sendOwner) this.session.recordObjectSent(state.sendOwner, payloadBytes, performance.now());
 
     state.previousObjectId = objectId as bigint;
@@ -6958,12 +6999,14 @@ export class MoqtConnection {
       if (!writer) {
         throw new MoqtConnectionError('Transport datagrams are not writable', { errorSource: 'transport' });
       }
+      this.changeObjectsInFlight(assoc?.sub, 1);
       try {
         // d18 §8, d22/d23 §5.2: synchronous hand-off leaves no SDK queue
         // in which the Object could age before it reaches the transport.
         await writer.write(bytes);
         if (assoc) this.session.recordObjectSent(assoc.sub, payloadBytes, performance.now(), true);
       } finally {
+        this.changeObjectsInFlight(assoc?.sub, -1);
         writer.releaseLock();
       }
     } finally {
@@ -7073,6 +7116,7 @@ export class MoqtConnection {
         }) : undefined;
         state.fin = state.writer.close().then(() => {
           state.finFulfilled = true;
+          this.gaugedSubgroups.delete(state);
           if (state.sendOwner) this.session.recordSubgroupSent(state.sendOwner, true);
         });
         await (deadline ? Promise.race([state.fin, deadline]) : state.fin);

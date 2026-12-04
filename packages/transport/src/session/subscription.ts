@@ -94,6 +94,13 @@ export interface SendStats {
 export interface PublicationSendStats extends SendStats {
   /** Current subscription state; absent for ended publications. */
   readonly state?: SubscriptionStateValue;
+  /** Current header-written streams until FIN fulfills or a reset attempt settles; absent when unmeasured or ended.
+   * Rejected resets also count out; outside open cleanup, an unproven reset closes the session unless FIN fulfilled.
+   * STOP_SENDING is not watched: counted until the next failed write or stream end is observed.
+   * Streams settling after publication removal appear only in session sendGauges. */
+  readonly openSubgroupStreams?: number;
+  /** Current unsettled subgroup/datagram Object writes; absent when unmeasured or ended. */
+  readonly objectsInFlight?: number;
   /** Current forwarding state (1 forwarding, 0 paused); absent for ended publications. */
   readonly forwardState?: ForwardStateValue;
   /** Current subscriber priority (lower is more urgent); absent when unknown or ended. */
@@ -115,6 +122,9 @@ export interface PublicationSendStats extends SendStats {
 
 /** @experimental On-demand snapshot; reads change nothing and retain no owner references. */
 export interface SessionStats extends SessionReceiveStats {
+  /** Current values across all publications, including writes settling after removal; not cumulative totals.
+   * Absent without adapter measurements; excludes FETCH/fill. Members have the publication gauge semantics. */
+  readonly sendGauges?: Pick<PublicationSendStats, 'openSubgroupStreams' | 'objectsInFlight'>;
   /** Counts across all publications, including ended publications, accumulated at each send. */
   readonly sendTotals: SendStats & {
     /** FETCH/fill Objects whose write resolved: handed to the transport, not delivered. Absent before draft 18. */
