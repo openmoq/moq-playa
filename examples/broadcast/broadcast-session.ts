@@ -54,6 +54,7 @@ const POST_CLOSE_DEADLINE_MS = 250;
 
 export class BroadcastSession {
   readonly publisher: MediaPublisher;
+  publishedCatalog: Uint8Array | undefined;
   private readonly connection: BroadcastSessionConnection;
   private readonly opts: BroadcastSessionOptions;
   private readonly wrapInt: (n: bigint) => unknown;
@@ -117,7 +118,7 @@ export class BroadcastSession {
       // accounts for it; the retired-guard keeps a stale completion from
       // touching a replacement generation's UI.
       const work = acceptCatalogSubscribe(
-        this.connection as never, requestId, alias, this.opts.catalog, { draft: this.opts.publisher.draft, onObject: group => publicationState(this.connection).sent(alias, group, 0n) })
+        this.connection as never, requestId, alias, this.opts.catalog, { draft: this.opts.publisher.draft, onCatalog: payload => { this.publishedCatalog = payload; }, onObject: group => publicationState(this.connection).sent(alias, group, 0n) })
         .then((bytes) => {
           this.safeLog(`Catalog published (${bytes} bytes)`);
           if (!this.retired) this.opts.onCatalogPublished?.(bytes);
