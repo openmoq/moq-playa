@@ -23,6 +23,27 @@
  * ```
  */
 export class MediaCapture {
+  private frames: number | undefined;
+  private totalSamplesDuration: number | undefined;
+
+  private stoppedStats: ReturnType<MediaCapture['readStats']> = [];
+
+  /** Frames read here, not camera-produced frames; audio duration is observed samples / Hz.
+   * After stop, returns detached entries with the identity, dimensions and counters at stop. */
+  getStats() {
+    return this.stream ? this.readStats() : structuredClone(this.stoppedStats);
+  }
+
+  private readStats() {
+    return [this.stream?.getVideoTracks()[0], this.stream?.getAudioTracks()[0]].flatMap(track => {
+      if (!track) return [];
+      const { width, height } = track.getSettings();
+      return { kind: track.kind, trackIdentifier: track.id, ...(track.kind === 'video'
+        ? { ...(this.frames === undefined ? {} : { frames: this.frames }), ...(width === undefined ? {} : { width }), ...(height === undefined ? {} : { height }) }
+        : this.totalSamplesDuration === undefined ? {} : { totalSamplesDuration: this.totalSamplesDuration }) };
+    });
+  }
+
   private stream: MediaStream | null = null;
   private videoAbort: AbortController | null = null;
   private audioAbort: AbortController | null = null;
@@ -65,6 +86,7 @@ export class MediaCapture {
 
   /** Stop all capture and release resources. */
   stop(): void {
+    if (this.stream) this.stoppedStats = this.readStats();
     this.videoAbort?.abort();
     this.audioAbort?.abort();
     this.videoAbort = null;
@@ -117,6 +139,7 @@ export class MediaCapture {
       // @ts-expect-error MediaStreamTrackProcessor is not yet in TypeScript lib
       const processor = new MediaStreamTrackProcessor({ track });
       const reader: ReadableStreamDefaultReader<VideoFrame> = processor.readable.getReader();
+      this.frames ??= 0;
 
       while (!signal.aborted) {
         const { value: frame, done } = await reader.read();
@@ -124,6 +147,7 @@ export class MediaCapture {
           frame?.close();
           break;
         }
+        this.frames++;
         if (this.onVideoFrame) {
           this.onVideoFrame(frame);
         } else {
@@ -143,6 +167,7 @@ export class MediaCapture {
       // @ts-expect-error MediaStreamTrackProcessor is not yet in TypeScript lib
       const processor = new MediaStreamTrackProcessor({ track });
       const reader: ReadableStreamDefaultReader<AudioData> = processor.readable.getReader();
+      this.totalSamplesDuration ??= 0;
 
       while (!signal.aborted) {
         const { value: data, done } = await reader.read();
@@ -150,6 +175,7 @@ export class MediaCapture {
           data?.close();
           break;
         }
+        this.totalSamplesDuration += data.numberOfFrames / data.sampleRate;
         if (this.onAudioData) {
           this.onAudioData(data);
         } else {
