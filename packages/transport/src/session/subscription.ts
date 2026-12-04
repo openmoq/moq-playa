@@ -79,6 +79,11 @@ export interface SendStats {
   readonly subgroupStreamResetsSentByCode: Readonly<Record<number, number>>;
   /** Resets beyond the first 16 distinct sent codes; initially zero. */
   readonly subgroupStreamResetsSentOverflow: number;
+  /** Object send refusals: ended (terminated/terminating), paused (Forward State 0),
+   * outside-filter (Location Filter). Absent keys count as zero; stream opens and caller errors are excluded. */
+  readonly objectsRefusedByReason: Readonly<Partial<Record<'ended' | 'paused' | 'outside-filter', number>>>;
+  /** Refusals beyond the first 16 distinct reasons; initially zero, reserved for keys added later. */
+  readonly objectsRefusedOverflow: number;
   /** Datagram writes that fulfilled; absent on drafts 14 and 16. */
   readonly datagramsSent?: number;
   /** Last fulfilled Object write in performance.now() milliseconds; absent before sending. */
@@ -126,6 +131,8 @@ export class SendCounters {
   subgroupStreamsClosed = 0;
   subgroupStreamResetsSentByCode: Record<number, number> = {};
   subgroupStreamResetsSentOverflow = 0;
+  objectsRefusedByReason: Partial<Record<keyof SendStats['objectsRefusedByReason'], number>> = Object.create(null);
+  objectsRefusedOverflow = 0;
   datagramsSent = 0;
   lastObjectSentMs: number | undefined;
 
@@ -142,9 +149,16 @@ export class SendCounters {
     } else this.subgroupStreamResetsSentByCode[code] = (prior ?? 0) + 1;
   }
 
+  refuse(reason: keyof SendStats['objectsRefusedByReason']): void {
+    const prior = this.objectsRefusedByReason[reason];
+    if (prior === undefined && Object.keys(this.objectsRefusedByReason).length >= 16) {
+      this.objectsRefusedOverflow++;
+    } else this.objectsRefusedByReason[reason] = (prior ?? 0) + 1;
+  }
+
   snapshot(datagrams: boolean): SendStats {
     const { datagramsSent, lastObjectSentMs, ...counts } = this;
-    return { ...counts, subgroupStreamResetsSentByCode: { ...this.subgroupStreamResetsSentByCode }, ...(datagrams ? { datagramsSent } : {}),
+    return { ...counts, objectsRefusedByReason: { ...this.objectsRefusedByReason }, subgroupStreamResetsSentByCode: { ...this.subgroupStreamResetsSentByCode }, ...(datagrams ? { datagramsSent } : {}),
       ...(lastObjectSentMs !== undefined ? { lastObjectSentMs } : {}) };
   }
 }

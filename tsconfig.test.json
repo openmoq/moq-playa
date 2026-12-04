@@ -21,6 +21,8 @@
     "packages/player/src/player-audio-context-seek.test.ts",
     "packages/player/src/stats-report-types.test.ts",
     "packages/transport/src/session/request-stats.test.ts",
+    "packages/transport/src/session/send-counters.test.ts",
+    "packages/webtransport/src/adapter-object-refusals.test.ts",
     "packages/webtransport/src/*stats*.test.ts",
     "packages/webtransport/src/adapter-fetch-order.test.ts",
     "examples/broadcast/fetch-refusal.loopback.test.ts",

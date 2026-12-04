@@ -491,7 +491,7 @@ export class MoqtConnection {
    * Requests count constructed sends and received requests, with at most one outcome each;
    * refusal and PUBLISH_DONE code maps retain 16 names per direction plus overflow.
    * Send totals include ended publications; publications count fulfilled writes (handed to
-   * transport, not delivered), payload bytes, header writes, FINs and resets sent.
+   * transport, not delivered), payload bytes, header writes, FINs, resets sent and Object refusals.
    * On drafts 18+, sendTotals also includes fetchObjectsSent and fetchPayloadBytesSent.
    * Publications and objectsSent/payloadBytesSent exclude FETCH and fill.
    * Send totals can still grow after close as writes started before close settle.
@@ -6427,6 +6427,14 @@ export class MoqtConnection {
     }
   }
 
+  private readonly publisherRefusals = new WeakMap<Error, { reason: keyof SessionStats['sendTotals']['objectsRefusedByReason']; requestId: bigint }>();
+
+  /** Preserve the guard's error; only Object callers consume its refusal metadata. */
+  private publisherRefusal(error: MoqtConnectionError, reason: keyof SessionStats['sendTotals']['objectsRefusedByReason'] | undefined, requestId: bigint): MoqtConnectionError {
+    if (reason) this.publisherRefusals.set(error, { reason, requestId });
+    return error;
+  }
+
   /**
    * Begin a publisher data-plane operation on `trackAlias`: refuse if the
    * subscription is terminated, terminating, or has Forward State 0, else
@@ -6450,22 +6458,25 @@ export class MoqtConnection {
       );
     }
     if (!assoc.sub) {
-      throw new MoqtConnectionError(
+      const known = this.publisherAliasRequests.get(trackAlias)?.has(assoc.requestId)
+        || this.retiredPublisherAliases.get(trackAlias) === assoc.requestId
+        || this.session.publicationSendOwner(assoc.requestId)?.trackAlias === trackAlias;
+      throw this.publisherRefusal(new MoqtConnectionError(
         `${what}: the subscription for track alias ${trackAlias} is terminated — no further objects (§10.11)`,
         { errorSource: 'data' },
-      );
+      ), known ? 'ended' : undefined, assoc.requestId);
     }
     if (this.publisherOpsTerminal || this.terminatingPublisherRequests.has(assoc.requestId)) {
-      throw new MoqtConnectionError(
+      throw this.publisherRefusal(new MoqtConnectionError(
         `${what}: the subscription for track alias ${trackAlias} is terminating — no further objects (§10.11)`,
         { errorSource: 'data' },
-      );
+      ), 'ended', assoc.requestId);
     }
     if (assoc.sub.forwardState !== ForwardState.ACTIVE) {
-      throw new MoqtConnectionError(
+      throw this.publisherRefusal(new MoqtConnectionError(
         `${what}: the subscription for track alias ${trackAlias} has Forward State 0 — no Objects may be sent (§5.1)`,
         { errorSource: 'data' },
-      );
+      ), 'paused', assoc.requestId);
     }
     this.pendingPublishOps.set(assoc.requestId, (this.pendingPublishOps.get(assoc.requestId) ?? 0) + 1);
     // Capture the generation now — and SEED the entry so that a later missing
@@ -6842,6 +6853,7 @@ export class MoqtConnection {
     if (this.publisherOpsTerminal
         || (state.subscriptionRequestId !== undefined
           && this.terminatingPublisherRequests.has(state.subscriptionRequestId))) {
+      this.session.recordObjectRefused(state.sendOwner, 'ended');
       throw new MoqtConnectionError(
         `sendObject: stream ${streamId} belongs to a terminating subscription — no further objects (§10.11)`,
         { errorSource: 'data' },
@@ -6850,18 +6862,21 @@ export class MoqtConnection {
     if (state.subscriptionRequestId !== undefined) {
       const sub = this.publisherSubscriptionForRequest(state.subscriptionRequestId);
       if (!sub || sub.state === SubscriptionState.TERMINATED) {
+        this.session.recordObjectRefused(state.sendOwner, 'ended');
         throw new MoqtConnectionError(
           `sendObject: stream ${streamId} belongs to a terminated subscription — no further Objects (§10.11)`,
           { errorSource: 'data' },
         );
       }
       if (sub.forwardState !== ForwardState.ACTIVE) {
+        this.session.recordObjectRefused(state.sendOwner, 'paused');
         throw new MoqtConnectionError(
           `sendObject: stream ${streamId} belongs to a subscription with Forward State 0 — no Objects may be sent (§5.1)`,
           { errorSource: 'data' },
         );
       }
-      this.assertPublisherLocation(sub, state.groupId, objectId);
+      try { this.assertPublisherLocation(sub, state.groupId, objectId); }
+      catch (error) { this.session.recordObjectRefused(state.sendOwner, 'outside-filter'); throw error; }
     }
 
     this.assertLocalObjectProperties(extensions);
@@ -6917,9 +6932,16 @@ export class MoqtConnection {
     }
     // §10.11: no datagrams for a terminated subscription; reserve the operation
     // synchronously so a concurrent publishDone refuses (see openSubgroup).
-    const assoc = this.beginPublishOp(trackAlias, 'sendDatagram', opts?.requestId);
+    let assoc: ReturnType<MoqtConnection['beginPublishOp']>;
+    try { assoc = this.beginPublishOp(trackAlias, 'sendDatagram', opts?.requestId); }
+    catch (error) {
+      const refusal = error instanceof Error ? this.publisherRefusals.get(error) : undefined;
+      if (refusal) this.session.recordObjectRefused(refusal.requestId, refusal.reason);
+      throw error;
+    }
     try {
-      if (assoc?.sub) this.assertPublisherLocation(assoc.sub, groupId, objectId);
+      try { if (assoc?.sub) this.assertPublisherLocation(assoc.sub, groupId, objectId); }
+      catch (error) { this.session.recordObjectRefused(assoc.sub, 'outside-filter'); throw error; }
       const payloadBytes = payload.byteLength;
       const bytes = encodeObjectDatagram18({
         typeByte: 0x00, // plain OBJECT_DATAGRAM: priority present, no flags

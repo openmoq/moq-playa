@@ -686,6 +686,20 @@ export class Session {
     };
   }
 
+  /** @internal Resolve a served subscription without reviving an ended publication. */
+  publicationSendOwner(requestId: bigint): SubscriptionStateMachine | undefined {
+    const incoming = this.getIncomingSubscription(requestId);
+    return (incoming?.isPublishInitiated ? undefined : incoming) ?? this.getOutgoingPublish(requestId)
+      ?? this.endedPublications.find(entry => entry.sub.requestId === requestId)?.sub;
+  }
+
+  /** @internal Object refusal, including a retained publication after termination. */
+  recordObjectRefused(owner: SubscriptionStateMachine | bigint | undefined, reason: keyof SendCounters['objectsRefusedByReason']): void {
+    const sub = typeof owner === 'bigint' ? this.publicationSendOwner(owner) : owner;
+    sub?.sent.refuse(reason);
+    this.sent.refuse(reason);
+  }
+
   /** @internal Fulfilled FETCH/fill Object writes belong only to the session. */
   recordFetchObjectSent(bytes: number): void {
     this.fetchObjectsSent++;
