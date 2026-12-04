@@ -366,8 +366,44 @@ it('releases a seek renderer when its session closes before the player is destro
   const read = vi.fn(() => 4);
   Object.defineProperty(renderer, 'lateFramesDiscarded', { get: read });
   try {
+    // A close listener must not observe a live seek owner.
+    const owners: unknown[] = [];
+    f.player.on('session_closed', () => owners.push((f.player as unknown as { activeLocSeek: unknown }).activeLocSeek !== null));
     await f.disconnect(); await flush(512);
+    expect.soft(owners).toEqual([false]);
     expect(read).toHaveBeenCalledTimes(1); read.mockReturnValue(99);
     expect(f.player.stats.framesDropped).toBe(4); expect(read).toHaveBeenCalledTimes(1);
+  } finally { await f.destroy(); }
+});
+
+it('retires an active seek locally before a transport fatal listener', async () => {
+  const f = await landed(false, false, false);
+  const unsubscribe = vi.spyOn(f.client, 'unsubscribe'), cancel = vi.spyOn(f.client, 'fetchCancel');
+  const owners: unknown[] = [];
+  f.player.on('error', () => owners.push((f.player as unknown as { activeLocSeek: unknown }).activeLocSeek !== null));
+  try {
+    f.a.failClosed(new Error('network lost')); await flush(512);
+    expect.soft(owners).toEqual([false]);
+    expect.soft(unsubscribe).not.toHaveBeenCalled(); expect.soft(cancel).not.toHaveBeenCalled();
+  } finally { await f.destroy(); }
+});
+
+for (const reenter of [false, true]) it(`commits terminal state before seek cleanup with reentrant destroy=${reenter}`, async () => {
+  const f = await landed(false, false, false), renderer = f.outputs[0]!.renderer;
+  const seen: { state: string; ticking: boolean }[] = [], closed = vi.fn(), errors = vi.fn();
+  f.player.on('session_closed', closed); f.player.on('error', errors);
+  let destruction: Promise<void> | undefined;
+  const original = renderer.destroy.bind(renderer);
+  // Observe the real loop owner from an application-owned renderer callback.
+  const internal = f.player as unknown as { tickInterval: unknown };
+  vi.spyOn(renderer, 'destroy').mockImplementation(() => {
+    seen.push({ state: f.player.state, ticking: internal.tickInterval !== null });
+    if (reenter) destruction = f.player.destroy();
+    original();
+  });
+  try {
+    await f.disconnect(); await flush(512); await destruction;
+    expect.soft(seen).toEqual([{ state: 'error', ticking: false }]);
+    expect.soft(errors).toHaveBeenCalledOnce(); expect.soft(closed).toHaveBeenCalledOnce();
   } finally { await f.destroy(); }
 });

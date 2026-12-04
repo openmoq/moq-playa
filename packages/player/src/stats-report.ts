@@ -246,7 +246,7 @@ export function createStatsSource(player: PlayerDiagnosticSource): PlayerStatsSo
     diagnosticSource: player,
     async getStats() {
       const snapshot = final ? undefined : player.diagnosticSnapshot();
-      if (snapshot?.destroyed) freeze(snapshot);
+      if (snapshot?.destroyed || snapshot?.state === 'error') freeze(snapshot);
       const report = new Map(final ?? collect(snapshot!));
       if (final) report.set('playback', { ...report.get('playback') as PlaybackStats, state: player.state });
       for (const connection of terminalConnections) {

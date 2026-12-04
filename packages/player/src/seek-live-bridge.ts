@@ -1,3 +1,4 @@
+import { failedConnections } from './connection-failure.js';
 import { MAX_VARINT, MAX_VI64, varint, type ControlMessage, type DataStreamHeader, type MoqtObject, type ObjectDatagram, type TrackPropertyValue } from '@openmoq/transport';
 import type { DataStreamTerminal, MoqtConnection, ObjectReceipt, ObjectReceiptObservation, TrackSubscription } from '@openmoq/webtransport';
 import { SeekFetchRequests, type SeekFetchResponse } from './seek-fetch-requests.js';
@@ -334,6 +335,7 @@ export class SeekLiveBridge {
   }
   private unsubscribe(): void {
     if (this.unsubscribeSent || this.requestId === null) return;
+    if (failedConnections.has(this.connection)) return;
     this.unsubscribeSent = true;
     try { void this.connection.unsubscribe(this.requestId).catch(() => {}); } catch { /* already closed */ }
   }

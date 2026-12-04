@@ -71,7 +71,7 @@ describe('optional stats report', () => {
       const close = h.client.close.bind(h.client);
       vi.spyOn(h.client, 'close').mockImplementation(async () => { await new Promise<void>(resolve => { release = resolve; }); await close(); });
       const destroying = h.player.destroy();
-      expect(read).toHaveBeenCalledTimes(1);
+      expect(read).toHaveBeenCalledTimes(2);
       const first = await source.getStats();
       read.mockClear();
       expect(await source.getStats()).toEqual(first);
@@ -94,9 +94,9 @@ describe('optional stats report', () => {
       expect([...first.values()].find(s => s.type === 'moq-session')).toMatchObject({ close: h.client.getStats!().close });
       const stats = h.player.stats;
       vi.spyOn(h.player, 'stats', 'get').mockReturnValue({ ...stats, framesDecoded: 40 });
-      expect((await source.getStats()).get('video-playout')).toMatchObject({ framesDecoded: 40 });
+      expect((await source.getStats()).get('video-playout')).toMatchObject({ framesDecoded: origin === 'peer' ? stats.framesDecoded : 40 });
       await h.player.destroy();
-      expect((await source.getStats()).get('video-playout')).toMatchObject({ framesDecoded: 40 });
+      expect((await source.getStats()).get('video-playout')).toMatchObject({ framesDecoded: origin === 'peer' ? stats.framesDecoded : 40 });
     } finally { await h.close(); }
   });
 });

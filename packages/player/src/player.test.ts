@@ -738,15 +738,31 @@ describe('MoqtPlayer', () => {
     );
   });
 
+  it('destroys after a fatal error on an already closed mock session', async () => {
+    const adapter = createMockAdapter(), player = new MoqtPlayer(createConfig(adapter));
+    const loading = player.load();
+    await resolveConnect(adapter);
+    // Model a post-close error with no subsequent onClose callback.
+    (adapter.session as unknown as { state: string }).state = 'closed';
+    adapter._triggerError(new MoqtConnectionError('transport lost', { errorSource: 'transport', isFatal: true }));
+    await expect(loading).rejects.toThrow('during establishment');
+    let destroyed = false;
+    const destruction = player.destroy().then(() => { destroyed = true; });
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    expect(destroyed).toBe(true);
+    await destruction;
+  });
+
   it('emits session_closed when adapter closes', async () => {
     const adapter = createMockAdapter();
     const player = new MoqtPlayer(createConfig(adapter));
     const fn = vi.fn();
     player.on('session_closed', fn);
-    player.load();
+    const loading = player.load();
     await resolveConnect(adapter);
 
     adapter._triggerClose(0, 'clean close');
+    await expect(loading).rejects.toThrow('during establishment');
 
     expect(fn).toHaveBeenCalledWith(
       expect.objectContaining({

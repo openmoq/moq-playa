@@ -35,6 +35,7 @@ function createMockAdapter(draft: 14 | 16 | 18 = 16) {
     let nextRequestId = 1n;
     const adapter: any = {
         draftVersion: draft,
+        session: { state: 'established' },
         onMessage: null, onClose: null, onError: null, onDataStream: null,
         onObject: null, onStreamClosed: null, onDatagram: null,
         onNamespaceMessage: null, onQlogEvent: null,

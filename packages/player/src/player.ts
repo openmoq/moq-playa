@@ -1,3 +1,4 @@
+import { failedConnections } from './connection-failure.js';
 import { MsfPayloadQueue, MsfPayloadSource } from './msf-payload.js';
 import { parseLocHeaders, locWireProfileForDraft } from '@openmoq/loc';
 import type { MediaSeekResource, MediaSeekSample } from './interfaces.js';
@@ -520,10 +521,7 @@ interface MigrationTxn {
   /** The session being REPLACED died while this attempt was still preparing.
    *  Held rather than announced: a healthy replacement makes it a non-event,
    *  and only an attempt that then fails has to report it. */
-  oldTerminal?: { kind: 'close'; error?: number; reason?: string }
-    | { kind: 'error'; error: Error; severity: ErrorSeverity; code: PlayerErrorCodeValue;
-        context?: Record<string, unknown> }
-    | undefined;
+  oldTerminal?: { close?: { error?: number; reason?: string }; fault?: PlayerError } | undefined;
 }
 
 /** A source-bound handover intent also owns terminal evidence while media settles. */
@@ -1049,7 +1047,7 @@ export class MoqtPlayer {
   private readonly videoPlayout: { -readonly [K in keyof VideoPlayoutCounters]: number } = {};
   private readonly sampledVideoPlayout = new WeakMap<object, typeof this.videoPlayout>();
   private sampleVideoPlayout(output: VideoPlayoutCounters | null): void {
-    if (!output) return;
+    if (!output || this.finalDiagnostics) return;
     const previous = this.sampledVideoPlayout.get(output) ?? {};
     for (const key of ['freezeCount', 'totalFreezesDuration', 'pauseCount', 'totalPausesDuration'] as const) try {
       const value = output[key];
@@ -1086,6 +1084,7 @@ export class MoqtPlayer {
   private sampleFrameCounts(part: (Pick<VideoRendererLike, 'lateFramesDiscarded'>
     & Partial<Pick<PlaybackPipeline, 'objectsDiscardedBeforeDecodeByReason' | 'staleObjectsDiscardedFromSkippedGroups' | 'keyframesSubmitted'>>
     & Pick<MediaSourceLike, 'cumulativeDroppedVideoFrames' | 'cumulativeTotalVideoFrames'>) | null): void {
+    if (this.finalDiagnostics) return;
     if (!part) return;
     try {
       this.sampleKeyframes(part);
@@ -1856,6 +1855,7 @@ export class MoqtPlayer {
     const info = owner.prefixFetch;
     owner.prefixFetch = null;
     if (info && this.activeFetches.get(info.requestId) === info) this.quarantineFetchRequest(info.requestId);
+    if (owner.connection === this.connection && this.connectionFailed(owner.connection)) return;
     try {
       const work = isDraft22(owner.connection.draftVersion) && !owner.prefixStandalone ? owner.connection.cancelFill(owner.requestId)
         : info ? owner.connection.fetchCancel(info.requestId) : undefined;
@@ -2239,7 +2239,7 @@ export class MoqtPlayer {
   }>>();
   private readonly terminalMediaSubscriptions = new WeakSet<object>();
   private videoDeliveryEnding(): boolean {
-    if (this.videoPipeline?.isEnding) return true;
+    if (this.isTerminalState() || this.videoPipeline?.isEnding) return true;
     const loc = this.activeLocSeek;
     if (loc && !loc.retired && loc.connection === this.connection
         && (loc.playback.isEnding('video') || [...loc.bridges].some(owner => owner.role === 'video' && owner.ending))) return true;
@@ -2889,10 +2889,11 @@ export class MoqtPlayer {
   /**
    * Aggregate stats snapshot — polled QoE metrics.
    *
-   * Returns a frozen plain object. Each call reflects current state.
+   * Returns a frozen plain object. Values stop changing at terminal close or destruction.
    * @see draft-jennings-moq-metrics-02 (informational)
    */
   get stats(): Readonly<PlayerStats> {
+    if (this.finalDiagnostics) return this.finalDiagnostics.stats;
     this.samplePipelineGapCount(this.videoPipeline); this.samplePipelineGapCount(this.audioPipeline);
     // LOC timing gauges sampled at snapshot time (null on the CMAF path):
     // the live adaptive gap fuse and the render cushion actually applied
@@ -4224,7 +4225,7 @@ export class MoqtPlayer {
     sw.requestReleased = true;
     if (sw.connection === this.connection) this.clearLocmafDecoderForRequest(sw.newRequestId);
     this.retireMediaSubscription(sw.newRequestId, sw.connection);
-    void sw.connection.unsubscribe(sw.newRequestId).catch(() => {});
+    if (!this.connectionFailed(sw.connection)) void sw.connection.unsubscribe(sw.newRequestId).catch(() => {});
   }
 
   /**
@@ -4815,6 +4816,7 @@ export class MoqtPlayer {
 
   /** On-demand copied metadata for optional tooling; never retains media or credentials. */
   diagnosticSnapshot(): PlayerDiagnosticSnapshot {
+    if (this.finalDiagnostics) return { ...this.finalDiagnostics.snapshot, state: this.state, destroyed: this._destroyed };
     this.sampleVideoPlayout(this.statsRenderer); this.sampleVideoPlayout(this.mediaSource);
     this.sampleFrameCounts(this.mediaSource);
     let audioContextPlaybackStats: AudioOutputLike['audioContextPlaybackStats'];
@@ -7281,7 +7283,7 @@ export class MoqtPlayer {
         this.pendingMediaTerminals.get(txn.conn)?.delete(id); terminal.releaseEnd();
       }
       if (alias !== null && txn.registrations.get(alias)?.()) txn.manager.unregisterTrack(alias);
-      if (!txn.terminalRequests.has(id)) void txn.conn.unsubscribe(varint(id)).catch(() => {});
+      if (!txn.terminalRequests.has(id) && !this.connectionFailed(txn.conn)) void txn.conn.unsubscribe(varint(id)).catch(() => {});
     }
   }
 
@@ -8790,18 +8792,19 @@ export class MoqtPlayer {
    */
   private reportHeldOldTerminal(txn: Pick<MigrationTxn, 'oldTerminal'>): void {
     const held = txn.oldTerminal;
-    if (held === undefined) return;
+    if (held === undefined || this._destroyed && (!this.connection || !failedConnections.has(this.connection))) return;
     txn.oldTerminal = undefined;
-    if (held.kind === 'close') {
-      this.emitter.emit('session_closed', defined({
-        type: 'session_closed' as const, error: held.error, reason: held.reason,
-      }));
-      return;
+    const error = held.fault ?? createPlayerError('fatal', 'connection', PlayerErrorCode.CONNECTION_LOST,
+      `Session closed: ${held.close?.reason ?? 'closed by peer'}`, defined({ context: held.close }));
+    try {
+      if (this._destroyed) return;
+      if (this.isTerminalState()) {
+        this.freezeDiagnostics();
+        this.emitError(error);
+      } else this.failCatalogPlayback(error);
+    } finally {
+      if (held.close) this.emitter.emit('session_closed', { type: 'session_closed', ...held.close });
     }
-    this.emitError(createPlayerError(
-      held.severity, 'connection', held.code, held.error.message,
-      defined({ cause: held.error, context: held.context }),
-    ));
   }
 
   /**
@@ -9899,9 +9902,9 @@ export class MoqtPlayer {
     opts?: { attempt?: number; extraStreams?: Iterable<bigint> },
   ): void {
     if (slots.catalogFillRequests.delete(reqId)) {
-      void conn.cancelFill(reqId).catch(() => { /* gone */ });
+      if (!this.connectionFailed(conn)) void conn.cancelFill(reqId).catch(() => { /* gone */ });
     } else {
-      void conn.fetchCancel(varint(reqId)).catch(() => { /* gone */ });
+      if (!this.connectionFailed(conn)) void conn.fetchCancel(varint(reqId)).catch(() => { /* gone */ });
     }
     // The media-fetch registries (`activeFetches`, the stream→request and
     // stream→alias routes, the quarantine set) describe the LIVE session. A
@@ -10262,7 +10265,7 @@ export class MoqtPlayer {
     } else {
       for (const sid of recovery.fetchStreams.keys()) this.droppedFetchStreams.add(sid);
     }
-    if (recovery.reqId !== null) {
+    if (recovery.reqId !== null && !this.connectionFailed(recovery.conn)) {
       void recovery.conn.unsubscribe(varint(recovery.reqId)).catch(() => { /* best effort */ });
     }
     return true;
@@ -10495,7 +10498,7 @@ export class MoqtPlayer {
     }
     if (terminatingReqId !== null) {
       this.settleParkedOwnership(terminatingReqId, null, conn);
-      void conn.unsubscribe(varint(terminatingReqId)).catch(() => { /* best effort */ });
+      if (!this.connectionFailed(conn)) void conn.unsubscribe(varint(terminatingReqId)).catch(() => { /* best effort */ });
     }
     if (fatalReason !== null) {
       this.failCatalogPlayback(createPlayerError(
@@ -10504,23 +10507,37 @@ export class MoqtPlayer {
     }
   }
 
+  private pendingConnectionClose: { promise: Promise<void>; resolve(): void } | null = null;
+  private connectionFailed(conn: MoqtConnection): boolean {
+    return conn.session.state === SessionState.CLOSED || failedConnections.has(conn);
+  }
+
   /** Commit a catalog failure before invoking filters or application listeners. */
   private failCatalogPlayback(error: PlayerError, retireMedia?: () => void): void {
     if (this._destroyed || this.isTerminalState()) return;
-    this.catalogReselection?.cancel(); this.catalogReselection = null;
     const from = this.applyState(PlayerState.ERROR);
-    if (this.pendingVideoSwitch) this.discardPendingVideoSwitch(this.pendingVideoSwitch, new Error(error.message));
     this.playbackIntent = false;
     this.stopTicking();
     this.watchdog.destroy();
+    if (error.source === 'connection' && this.connection) failedConnections.add(this.connection);
+    if (this.connection && this.connectionFailed(this.connection)) this.freezeDiagnostics();
     let failed = false;
     let cause: unknown;
     const attempt = (run: () => void): void => {
       try { run(); }
       catch (err) { if (!failed) { failed = true; cause = err; } }
     };
+    if (error.source === 'connection') {
+      this.timelineSource = null;
+      attempt(() => this.retireMseSeek(this.preparingMseSeek)); attempt(() => this.retireMseSeek(this.activeMseSeek));
+      attempt(() => this.retireLocSeek(this.preparingLocSeek)); attempt(() => this.retireLocSeek(this.activeLocSeek));
+      if (this.connection) { attempt(() => this.retireInitWaiters(this.connection!)); attempt(() => this.purgePendingForConnection(this.connection!)); }
+      attempt(() => this.rejectPendingCatalogFetches(error.message));
+    }
+    attempt(() => { this.catalogReselection?.cancel(); this.catalogReselection = null; });
+    if (this.pendingVideoSwitch) attempt(() => this.discardPendingVideoSwitch(this.pendingVideoSwitch!, new Error(error.message)));
     this.pendingGoaway = null;
-    if (this.mediaSelection) this.failMediaSelection(this.mediaSelection, new Error('Playback failed during audio selection'));
+    if (this.mediaSelection) attempt(() => this.failMediaSelection(this.mediaSelection!, new Error('Playback failed during audio selection')));
     if (this.currentMigration) {
       this.currentMigration.terminated = true;
       if (!this.currentMigration.committed) attempt(() => this.abortMigration(this.currentMigration!));
@@ -10537,7 +10554,7 @@ export class MoqtPlayer {
       attempt(() => this.terminateCatalogRetrieval(conn, requestId, null));
       for (const id of new Set([...this.activeSubscriptions.keys(), ...this.pendingMediaSubs.keys()])) {
         attempt(() => this.retireMediaSubscription(id, conn));
-        attempt(() => { void conn.unsubscribe(varint(id)).catch(() => { /* best effort */ }); });
+        attempt(() => { if (!this.connectionFailed(conn)) void conn.unsubscribe(varint(id)).catch(() => { /* best effort */ }); });
       }
     }
     attempt(() => this.mediaSource?.setPlaybackIntent?.(false));
@@ -11224,18 +11241,27 @@ export class MoqtPlayer {
     return false;
   }
 
+  private finalDiagnostics?: { stats: Readonly<PlayerStats>; snapshot: PlayerDiagnosticSnapshot };
+  private freezeDiagnostics(): void {
+    if (this.finalDiagnostics) return;
+    this.finalDiagnostics = { stats: this.stats, snapshot: this.diagnosticSnapshot() };
+    const capture = diagnosticTeardown.get(this); diagnosticTeardown.delete(this);
+    try { capture?.(); } catch { /* Optional report failures cannot interrupt teardown. */ }
+  }
+
   /**
    * Tear down everything — unsubscribe, close adapter, release resources.
    *
    * @see draft-ietf-moq-transport-16 §3.6 (Session Termination)
    */
   async destroy(): Promise<void> {
+    // Let the failure transaction publish before destruction removes its listeners.
+    if (this.connection && failedConnections.has(this.connection)) await this.pendingConnectionClose?.promise;
     if (this._destroyed) return;
     this.sampleKeyframes(this.videoPipeline);
     for (const graph of this.locDiagnosticGraphs()) this.sampleKeyframes(graph.pipelines.videoPipeline);
     this._destroyed = true;
-    const capture = diagnosticTeardown.get(this); diagnosticTeardown.delete(this);
-    try { capture?.(); } catch { /* Optional report failures cannot interrupt teardown. */ }
+    this.freezeDiagnostics();
     this.catalogReselection?.cancel(); this.catalogReselection = null;
     this.stopLiveCatchUp();
     const retirementFailures: unknown[] = [];
@@ -11545,6 +11571,8 @@ export class MoqtPlayer {
     if (failed) throw error;
   }
 
+  private readonly fatalConnectionErrors = new WeakSet<MoqtConnection>();
+
   /**
    * Emit a structured error through the error taxonomy pipeline.
    *
@@ -11557,6 +11585,10 @@ export class MoqtPlayer {
     // (close/unsubscribe stragglers landing async during/after destroy()) is not
     // an error. Unintentional failures before destroy() emit normally.
     if (this._destroyed) return;
+    if (playerError.severity === 'fatal' && playerError.source === 'connection' && this.connection && failedConnections.has(this.connection)) {
+      if (this.fatalConnectionErrors.has(this.connection)) return;
+      this.fatalConnectionErrors.add(this.connection);
+    }
     const filtered = this.config.errorFilter
       ? this.config.errorFilter(playerError)
       : playerError;
@@ -11879,12 +11911,21 @@ export class MoqtPlayer {
       ),
 
       onClose: (error, reason) => {
+        if (this._destroyed && !failedConnections.has(conn)) return;
+        if (conn === this.connection) { this.pendingConnectionClose?.resolve(); this.pendingConnectionClose = null; }
         // Withdraw timeline authority before cancellation invokes application code.
         if (this.timelineSource?.connection === conn) this.timelineSource = null;
         let seekCleanupFailed = false;
         const retire = (run: () => void) => {
           try { run(); } catch { seekCleanupFailed = true; }
         };
+        const preparing = this.currentMigration;
+        const handover = preparing !== null && !preparing.committed && !preparing.aborted ? preparing
+          : this.pendingGoaway?.sourceConnection === conn ? this.pendingGoaway : null;
+        if (conn === this.connection && handover === null) {
+          this.reportHeldOldTerminal({ oldTerminal: { close: defined({ error, reason }) } });
+          return;
+        }
         if (this.preparingMseSeek?.connection === conn) retire(() => this.retireMseSeek(this.preparingMseSeek));
         if (this.activeMseSeek?.connection === conn) retire(() => this.retireMseSeek(this.activeMseSeek));
         if (this.preparingLocSeek?.connection === conn) retire(() => this.retireLocSeek(this.preparingLocSeek));
@@ -11925,12 +11966,9 @@ export class MoqtPlayer {
         // relay that drops right after telling us to move must not abort a
         // healthy candidate. The event is held — announced only if the attempt
         // then fails, where it is the real outcome.
-        const preparing = this.currentMigration;
-        const handover = preparing !== null && !preparing.committed && !preparing.aborted ? preparing
-          : this.pendingGoaway?.sourceConnection === conn ? this.pendingGoaway : null;
         if (handover !== null) {
           this.log.info('[SESSION] replaced session closed while its replacement prepares — held');
-          handover.oldTerminal ??= { kind: 'close', ...defined({ error, reason }) };
+          (handover.oldTerminal ??= {}).close = defined({ error, reason });
           // NOT cancelCatalogBootstrap(): that bumps the shared generation,
           // which the preparing candidate's own coordinator captured.
           this.retireCatalogHolder(this.catalogSlots);
@@ -11938,22 +11976,11 @@ export class MoqtPlayer {
             ? `Session closed: ${reason}` : 'Session closed');
           return;
         }
-        this.cancelCatalogBootstrap();
-        // Reject in-flight fetchCatalog promises — their stream IDs
-        // belong to the closed session, so the FETCH response can't
-        // arrive and the timeout would fire against a dead adapter.
-        this.rejectPendingCatalogFetches(reason !== undefined
-          ? `Session closed: ${reason}`
-          : 'Session closed');
-        this.emitter.emit('session_closed', defined({
-          type: 'session_closed' as const,
-          error,
-          reason,
-        }));
       },
 
       onError: (error) => {
         const classified = this.classifyMoqtConnectionError(error);
+        if (classified.severity !== 'fatal' && this.connectionFailed(conn)) return;
         // The migration candidate (not yet committed): only a FATAL error
         // (control/transport) aborts establishment. A degraded (data/datagram)
         // error — e.g. a subgroup reset — is transient and must not kill the
@@ -11999,18 +12026,38 @@ export class MoqtPlayer {
         if (classified.severity === 'fatal' && handover !== null) {
           this.log.info('[SESSION] replaced session errored while its replacement prepares — held: %s',
             error.message);
-          handover.oldTerminal = {
-            kind: 'error', error, severity: classified.severity, code: classified.code,
-            ...defined({ context: classified.context }),
-          };
+          (handover.oldTerminal ??= {}).fault = createPlayerError(
+            classified.severity, 'connection', classified.code, error.message,
+            defined({ cause: error, context: classified.context }),
+          );
           this.retireCatalogHolder(this.catalogSlots);
           return;
         }
-        if (classified.severity === 'fatal') this.cancelCatalogBootstrap();
-        this.emitError(createPlayerError(
-          classified.severity, 'connection', classified.code, error.message,
-          defined({ cause: error, context: classified.context }),
-        ));
+        const report = createPlayerError(classified.severity, 'connection', classified.code, error.message,
+          defined({ cause: error, context: classified.context }));
+        const sessionEnding = error instanceof MoqtConnectionError && error.isFatal;
+        if (!sessionEnding || this.isTerminalState()) {
+          if (classified.severity === 'fatal') this.cancelCatalogBootstrap();
+          this.emitError(report); return;
+        }
+        const closedBeforeReport = conn.session.state === SessionState.CLOSED;
+        if (!this.pendingConnectionClose) {
+          let resolve!: () => void;
+          const promise = new Promise<void>(done => { resolve = done; });
+          this.pendingConnectionClose = { promise, resolve };
+        }
+        const pendingClose = this.pendingConnectionClose;
+        try { this.failCatalogPlayback(report); }
+        finally {
+          // A declared close is already queued, even when the SDK is CLOSED.
+          // Give it its notification turn; a post-close report with no callback must not strand destroy().
+          queueMicrotask(() => {
+            if (closedBeforeReport || conn.session.state !== SessionState.CLOSED) {
+              pendingClose.resolve();
+              if (this.pendingConnectionClose === pendingClose) this.pendingConnectionClose = null;
+            }
+          });
+        }
       },
 
       onObject: stageableObject((streamId, obj, receipt) => {
@@ -13908,7 +13955,6 @@ export class MoqtPlayer {
         if (this.videoDeliveryEnding()) return false;
         this._stats.recordStall(durationMs);
         this.emitter.emit('stall', { type: 'stall', durationMs });
-        // A closed session still contributes stall stats, but cannot recover media.
         if (this.connection?.session.state === SessionState.CLOSED) return;
         this.lastLocStallUs = this.clock.now();
         this.locHealthyRenderCount = 0;
@@ -15202,6 +15248,7 @@ export class MoqtPlayer {
 
   /** @see draft-ietf-moq-transport-16 §10.2.1.1 (Object Status gaps) */
   private handlePipelineEvent(mediaType: 'video' | 'audio', evt: PlaybackEvent): void {
+    if (this.isTerminalState()) return;
     // Stats: record event-level metrics before delegating
     if (evt.type === 'gap_detected') this._stats.recordGapDetected();
     if (evt.type === 'partial_group_abandoned' && mediaType === 'video') {
