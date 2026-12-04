@@ -238,3 +238,32 @@ it.each(['available', 'failed'] as const)('finishes one final refresh for a reti
     expect(read).toHaveBeenCalledTimes(2);
   } finally { vi.restoreAllMocks(); pending.resolve(values); await h.close(); }
 });
+
+it('carries the browser send-rate estimate into the transport report only when supplied', async () => {
+  let rate: { estimatedSendRate?: number } = { estimatedSendRate: 1_234_567 };
+  const h = await fixture(async () => ({ ...values, ...rate }));
+  try {
+    await immediate(h.source);
+    expect(transports(await immediate(h.source))[0]).toHaveProperty('estimatedSendRate', 1_234_567);
+    rate = { estimatedSendRate: 0 };
+    await immediate(h.source);
+    expect(transports(await immediate(h.source))[0]).toHaveProperty('estimatedSendRate', 0);
+    rate = {};
+    await immediate(h.source);
+    expect(transports(await immediate(h.source))[0]).not.toHaveProperty('estimatedSendRate');
+  } finally { await h.close(); }
+});
+
+it('removes a send-rate estimate withheld as null while retaining the other connection statistics', async () => {
+  let estimatedSendRate: number | null = 1_234_567;
+  const h = await fixture(async () => ({ ...values, estimatedSendRate }));
+  try {
+    await immediate(h.source);
+    expect(transports(await immediate(h.source))[0]).toMatchObject({ ...values, estimatedSendRate: 1_234_567 });
+    estimatedSendRate = null;
+    await immediate(h.source);
+    const entry = transports(await immediate(h.source))[0];
+    expect(entry).toMatchObject(values);
+    expect(entry).not.toHaveProperty('estimatedSendRate');
+  } finally { await h.close(); }
+});

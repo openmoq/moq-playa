@@ -163,7 +163,10 @@ export function createWebTransport(
     const { transport, handshakeRttMs } = connected;
     const wt = transport as unknown as WebTransportLike;
     const native = transport as unknown as {
-      getStats?: () => Promise<Exclude<Awaited<ReturnType<NonNullable<WebTransportLike['getConnectionStats']>>>, string | undefined>>;
+      getStats?: () => Promise<Omit<
+        Exclude<Awaited<ReturnType<NonNullable<WebTransportLike['getConnectionStats']>>>, string | undefined>,
+        'estimatedSendRate'
+      > & { readonly estimatedSendRate?: number | null }>;
     };
 
     // Return a thin wrapper that adds handshakeRttMs without mutating
@@ -217,7 +220,7 @@ export function createWebTransport(
       ...(typeof native.getStats === 'function' ? { getConnectionStats: async () => {
         try {
           const stats = await native.getStats!();
-          const { smoothedRtt, minRtt, rttVariation, datagrams } = stats;
+          const { smoothedRtt, minRtt, rttVariation, estimatedSendRate, datagrams } = stats;
           const drops = datagrams ? Object.fromEntries(
             ['droppedIncoming', 'expiredIncoming', 'expiredOutgoing', 'lostOutgoing']
               .filter(key => datagrams[key as keyof typeof datagrams] !== undefined)
@@ -227,6 +230,7 @@ export function createWebTransport(
             ...(smoothedRtt !== undefined ? { smoothedRtt } : {}),
             ...(minRtt !== undefined ? { minRtt } : {}),
             ...(rttVariation !== undefined ? { rttVariation } : {}),
+            ...(estimatedSendRate != null ? { estimatedSendRate } : {}),
             ...(Object.keys(drops).length ? { datagrams: drops } : {}),
           };
         } catch (error) {

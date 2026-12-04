@@ -433,7 +433,7 @@ it('omits the optional reader when the modeled browser has no stats method', asy
 it('copies only documented connection and datagram members', async () => {
   vi.stubGlobal('WebTransport', class {
     ready = Promise.resolve();
-    getStats() { return Promise.resolve({ smoothedRtt: 4, estimatedSendRate: 999,
+    getStats() { return Promise.resolve({ smoothedRtt: 4, bytesSent: 999,
       datagrams: { droppedIncoming: 2, extra: 99 } }); }
   });
   const transport = await createWebTransport()('https://r/moq');
@@ -468,4 +468,31 @@ it('recognizes the native not-implemented result code', async () => {
   });
   const transport = await createWebTransport()('https://r/moq');
   expect(await transport.getConnectionStats!()).toBe('unavailable-in-browser');
+});
+
+it('passes through the modeled send-rate estimate in bits per second only when supplied', async () => {
+  let values: { estimatedSendRate?: number } = { estimatedSendRate: 1_234_567 };
+  vi.stubGlobal('WebTransport', class { ready = Promise.resolve(); getStats = async () => values; });
+  const transport = await createWebTransport()('https://r/moq');
+  expect(await transport.getConnectionStats!()).toEqual({ estimatedSendRate: 1_234_567 });
+  values = { estimatedSendRate: 0 };
+  expect(await transport.getConnectionStats!()).toEqual({ estimatedSendRate: 0 });
+  values = {};
+  expect(await transport.getConnectionStats!()).not.toHaveProperty('estimatedSendRate');
+});
+
+it.each([false, true])('omits a null modeled send-rate estimate after a numeric read: %s', async afterNumeric => {
+  const other = { smoothedRtt: 12.5, minRtt: 8, rttVariation: 2.25,
+    datagrams: { droppedIncoming: 1, expiredIncoming: 2, expiredOutgoing: 3, lostOutgoing: 4 } };
+  let estimatedSendRate: number | null = afterNumeric ? 1_234_567 : null;
+  vi.stubGlobal('WebTransport', class {
+    ready = Promise.resolve();
+    getStats = async () => ({ ...other, estimatedSendRate });
+  });
+  const transport = await createWebTransport()('https://r/moq');
+  if (afterNumeric) expect(await transport.getConnectionStats!()).toEqual({ ...other, estimatedSendRate: 1_234_567 });
+  estimatedSendRate = null;
+  const stats = await transport.getConnectionStats!();
+  expect(stats).toMatchObject(other);
+  expect(stats).not.toHaveProperty('estimatedSendRate');
 });

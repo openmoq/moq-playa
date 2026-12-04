@@ -67,6 +67,8 @@ export interface WebTransportLike {
     readonly smoothedRtt?: number;
     readonly minRtt?: number;
     readonly rttVariation?: number;
+    /** Estimated send rate in bits per second; absent when the browser withholds it. */
+    readonly estimatedSendRate?: number;
     readonly datagrams?: {
       readonly droppedIncoming?: number;
       readonly expiredIncoming?: number;
