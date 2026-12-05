@@ -10816,7 +10816,7 @@ export class MoqtPlayer {
 
   /** Observations belong to one ordinary live output graph, never a historical owner. */
   private livePlaybackRecord(): MoqtPlayer['livePlaybackOwner'] {
-    if ((!this.config.liveJumpThresholdMs && (this.config.maxCatchUpRate ?? 1) <= 1) || this._destroyed || this.state !== PlayerState.PLAYING || this.playbackIntent !== true
+    if (this._destroyed || this.state !== PlayerState.PLAYING || this.playbackIntent !== true
         || this.activeLocSeek || this.activeMseSeek || this.seekIsPreparing() || this.pendingVideoSwitch || this.switchInProgress
         || this.mediaSelection || this.currentMigration || this.pendingRetypes.size
         || this.hasCallerRange()) {
@@ -10865,33 +10865,60 @@ export class MoqtPlayer {
     return Math.max(...tracks.map(track => Math.max(track.buffers?.min ?? track.buffers?.target ?? 500, track.buffers?.target ?? 0))) * 1000;
   }
 
+  /** Move live playback to the newest received media. False when not playing live or nothing newer is available. */
+  jumpToLive(): boolean {
+    const record = this.livePlaybackRecord(), media = this.mediaSource, dispatcher = this.commandDispatcher;
+    if (!record || this.ownedSeekOutput) return false;
+    if (media && !dispatcher) {
+      if (media.seekToLiveEdge?.() !== true) return false;
+      this._stats.recordRecoveryAction();
+      this.emitter.emit('recovery_action', { type: 'recovery_action', action: { type: 'jump_to_live', trigger: 'request' } });
+      return true;
+    }
+    const sync = this.syncController;
+    if (media || !dispatcher || !sync?.hasReference) return false;
+    const byUs = this.receivedAheadUs(record, sync) - LIVE_JUMP_CUSHION_US;
+    if (this.livePlaybackRecord() !== record || byUs <= 0 || byUs < record.floorUs) return false;
+    this.jumpLiveLocBy(record, sync, dispatcher, byUs, this.clock.now(), 'request');
+    return true;
+  }
+
   private checkLiveJump(): void {
-    const record = this.livePlaybackRecord(), sync = this.syncController;
-    if (!this.config.liveJumpThresholdMs || !record || !sync?.hasReference || !this.commandDispatcher) return;
-    const roles = (['video', 'audio'] as const).filter(role => this._selection[role] !== null);
-    const ahead = Math.min(...roles.map(role => {
-      const newest = record.newest.get(role);
-      return newest === undefined ? -Infinity : sync.computeAudioRenderTime(newest)?.offsetUs ?? -Infinity;
-    }));
+    if (!this.config.liveJumpThresholdMs) return;
+    const record = this.livePlaybackRecord(), sync = this.syncController, dispatcher = this.commandDispatcher;
+    if (!record || !sync?.hasReference || !dispatcher) return;
+    const ahead = this.receivedAheadUs(record, sync);
     const now = this.clock.now();
     if (this.livePlaybackRecord() !== record) return;
-    if (ahead <= this.config.liveJumpThresholdMs! * 1000) { record.since = null; return; }
+    if (ahead <= this.config.liveJumpThresholdMs * 1000) { record.since = null; return; }
     record.since ??= now;
     if (now - record.since < LIVE_JUMP_SUSTAIN_US || now - this.lastLiveJumpUs < LIVE_JUMP_COOLDOWN_US) return;
     const byUs = ahead - LIVE_JUMP_CUSHION_US;
     if (byUs <= 0) return;
+    this.jumpLiveLocBy(record, sync, dispatcher, byUs, now, 'latency');
+  }
+
+  private receivedAheadUs(record: NonNullable<MoqtPlayer['livePlaybackOwner']>, sync: SyncController): number {
+    const roles = (['video', 'audio'] as const).filter(role => this._selection[role] !== null);
+    return Math.min(...roles.map(role => {
+      const newest = record.newest.get(role);
+      return newest === undefined ? -Infinity : sync.computeAudioRenderTime(newest)?.offsetUs ?? -Infinity;
+    }));
+  }
+
+  private jumpLiveLocBy(record: NonNullable<MoqtPlayer['livePlaybackOwner']>, sync: SyncController,
+    dispatcher: CommandDispatcher, byUs: number, now: number, trigger: 'latency' | 'request'): void {
     sync.advanceReference(byUs);
     this.lateAudioDebtUs = Math.max(0, this.lateAudioDebtUs - byUs);
     this.lastLiveJumpUs = now;
     record.since = null;
-    const dispatcher = this.commandDispatcher!;
     const stallDurationMs = dispatcher.flush();
     if (stallDurationMs !== undefined) this._stats.recordStallRecovered(stallDurationMs);
     // LOC audio is independently decodable; retire decodes carrying pre-jump render times.
     dispatcher.dispatch({ type: 'reset', mediaType: 'audio', reason: 'live latency jump' });
     this._stats.recordRecoveryAction();
     this.emitter.emit('recovery_action', { type: 'recovery_action',
-      action: { type: 'jump_to_live', trigger: 'latency', byMs: Math.round(byUs / 1000) } });
+      action: { type: 'jump_to_live', trigger, byMs: Math.round(byUs / 1000) } });
   }
 
   private stopLiveCatchUp(): void {
