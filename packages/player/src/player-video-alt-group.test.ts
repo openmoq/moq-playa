@@ -19,6 +19,7 @@ const catalog: CatalogState = {
 function makePlayer(options: Partial<MoqtPlayerConfig> = {}, wireCatalog = false) {
   let nextId = 0n;
   const connection = {
+    session: { state: 'established' },
     connect: vi.fn(async () => {}), close: vi.fn(async () => {}),
     subscribe: vi.fn(async (_namespace, _track, opts) => {
       const id = varint(nextId);

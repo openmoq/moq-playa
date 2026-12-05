@@ -19,6 +19,7 @@
 
 import type { VideoRendererLike, VideoPresentation, VideoFrameObservation, VideoFrameObserver, VideoFrameReason, VideoProducedTiming } from '@openmoq/player';
 import type { ClockSource } from '@openmoq/playback';
+import { VideoFrameIntervals } from './video-frame-intervals.js';
 import { validateStallThresholdMs } from './mse-adapter.js';
 
 /** A queued frame awaiting presentation. */
@@ -50,6 +51,15 @@ const FALLBACK_INTERVAL_MS = 16;
  */
 export class CanvasRenderer implements VideoRendererLike {
   readonly supportsOutputTiming = true;
+  private readonly frameIntervals = new VideoFrameIntervals();
+  get freezeCount(): number { return this.frameIntervals.freezeCount; }
+  get totalFreezesDuration(): number { return this.frameIntervals.totalFreezesDuration; }
+  get pauseCount(): number { return this.frameIntervals.pauseCount; }
+  get totalPausesDuration(): number { return this.frameIntervals.totalPausesDuration; }
+  breakVideoContinuity(): void { this.frameIntervals.breakContinuity(); }
+  private _lateFramesDiscarded = 0;
+  /** Instance lifetime frames discarded over 500 ms late while a newer frame waits; survives flush. */
+  get lateFramesDiscarded(): number { return this._lateFramesDiscarded; }
   private readonly ctx: CanvasRenderingContext2D;
   private readonly queue: QueuedFrame[] = [];
   private readonly stallThresholdMs: number;
@@ -113,6 +123,7 @@ export class CanvasRenderer implements VideoRendererLike {
       : validateStallThresholdMs(options.stallThresholdMs);
     this.ctx = canvas.getContext('2d')!;
     this.clock = options?.clock ?? { now: () => performance.now() * 1000 };
+    globalThis.document?.addEventListener('visibilitychange', this.onVisibilityChange);
   }
 
   // Detaching suppresses events; queued tokens are forgotten at their terminal.
@@ -198,6 +209,7 @@ export class CanvasRenderer implements VideoRendererLike {
       if (entry.renderTimeUs < nowUs - LATE_THRESHOLD_US && this.queue.length > 1) {
         // Late frame with newer frames behind it — drop (MUST close GPU memory)
         this.queue.shift();
+        this._lateFramesDiscarded++;
         entry.frame.close();
         this.observeFrame(entry, 'discarded', 'late frame');
         if (this.destroyed || this.queueRevision !== queueRevision) return;
@@ -234,6 +246,7 @@ export class CanvasRenderer implements VideoRendererLike {
           entry.frame.close();
         }
 
+        if (!rendered && !globalThis.document?.hidden) this.frameIntervals.observe(performance.now());
         this.observeFrame(entry, witnessed ? 'presented' : 'unavailable', witnessed ? null : 'completion unproven');
         if (this.destroyed || this.queueRevision !== queueRevision) return;
         rendered = true;
@@ -315,15 +328,14 @@ export class CanvasRenderer implements VideoRendererLike {
     this.running = true;
     this.scheduleLoop();
 
-    // Switch between rAF and setInterval when visibility changes
-    document.addEventListener('visibilitychange', this.onVisibilityChange);
+
   }
 
   /** Stop automatic rendering. */
   stop(): void {
     this.running = false;
     this.cancelLoop();
-    document.removeEventListener('visibilitychange', this.onVisibilityChange);
+
   }
 
   /** Discard all queued frames. MUST close() all held frames. */
@@ -356,6 +368,8 @@ export class CanvasRenderer implements VideoRendererLike {
 
   /** Release resources. MUST close() all held frames. */
   destroy(): void {
+    this.breakVideoContinuity();
+    globalThis.document?.removeEventListener('visibilitychange', this.onVisibilityChange);
     this.lastVideoPresentation = null;
     this.cancelStallEpisode();
     this.destroyed = true;
@@ -391,6 +405,7 @@ export class CanvasRenderer implements VideoRendererLike {
   }
 
   private readonly onVisibilityChange = (): void => {
+    this.breakVideoContinuity();
     if (!this.running) return;
     this.cancelLoop();
     this.scheduleLoop();

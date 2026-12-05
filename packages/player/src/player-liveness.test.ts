@@ -199,6 +199,7 @@ describe('media liveness (starvation detection + restart ladder)', () => {
       expect.objectContaining({ type: 'track_restart', mediaType: 'video', trackName: 'video', attempt: 1 }),
     ]));
 
+    expect(player.stats.recoveryActionCount).toBe(recoveries.length);
     feedVideo(adapter); // delivery resumes — ladder ends quietly
     await player.destroy();
   });

@@ -41,6 +41,12 @@ const DEFAULT_BITRATE = 2_000_000;
  */
 export class WebCodecsVideoEncoder {
   private encoder: VideoEncoder | null = null;
+  private readonly counts = { framesSubmitted: 0, framesEncoded: 0, bytesEncoded: 0, encodeErrorCount: 0, keyFramesEncoded: 0 };
+  private configured: { targetBitrate?: number; frameWidth?: number; frameHeight?: number } = {};
+
+  getStats() {
+    return { ...this.counts, ...this.configured, ...(this.encoder ? { encodeQueueSize: this.encoder.encodeQueueSize } : {}) };
+  }
   private frameCount = 0;
   private keyframeInterval: number;
   private lastDescription: Uint8Array | null = null;
@@ -86,6 +92,9 @@ export class WebCodecsVideoEncoder {
     this.encoder = new VideoEncoder({
       output: (chunk: EncodedVideoChunk, metadata?: EncodedVideoChunkMetadata) => {
         // Extract raw bytes from EncodedVideoChunk
+        this.counts.framesEncoded++;
+        this.counts.bytesEncoded += chunk.byteLength;
+        if (chunk.type === 'key') this.counts.keyFramesEncoded++;
         const data = new Uint8Array(chunk.byteLength);
         chunk.copyTo(data);
 
@@ -113,6 +122,7 @@ export class WebCodecsVideoEncoder {
         );
       },
       error: (err: DOMException) => {
+        this.counts.encodeErrorCount++;
         this.onError?.(new Error(err.message));
       },
     });
@@ -127,6 +137,7 @@ export class WebCodecsVideoEncoder {
     };
 
     this.encoder.configure(config);
+    this.configured = { targetBitrate: config.bitrate!, frameWidth: width, frameHeight: height };
   }
 
   /**
@@ -143,6 +154,7 @@ export class WebCodecsVideoEncoder {
     const isKeyframe = this.frameCount % this.keyframeInterval === 0;
     this.encoder.encode(frame, { keyFrame: isKeyframe });
     this.frameCount++;
+    this.counts.framesSubmitted++;
   }
 
   /** Flush pending frames. */
@@ -157,6 +169,7 @@ export class WebCodecsVideoEncoder {
       this.encoder.close();
     }
     this.encoder = null;
+    this.configured = {};
     this.lastDescription = null;
   }
 

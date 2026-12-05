@@ -146,6 +146,7 @@ for (const draft of [16, 18, 22] as const) {
     it(`draft${draft} FETCH credentials preserve exact track and invocation FIFO cancel=${cancel}`, async () => {
       const { a, b } = createLoopback();
       const client = new MoqtConnection(draft), server = new MoqtConnection(draft, { role: 'server' });
+      server.onFetch = () => {};
       const contexts: AuthorizationContext[] = [];
       const releases: ((value: readonly AuthorizationToken[]) => void)[] = [];
       const token = catToken(Uint8Array.of(1, 2, 3));
@@ -222,6 +223,7 @@ for (const draft of [16, 18] as const) {
   it(`draft${draft} Joining FETCH update retains establishment snapshot and its own authorization identity`, async () => {
     const { a, b } = createLoopback();
     const client = new MoqtConnection(draft), server = new MoqtConnection(draft, { role: 'server' });
+    server.onFetch = () => {};
     const contexts: AuthorizationContext[] = [];
     const head = draft === 16 ? Uint8Array.of(5, 2) : { group: 5n, object: 2n };
     server.onSubscribe = id => { void server.acceptSubscribe(id, 42n, { parameters: new Map([[MessageParam.LARGEST_OBJECT, [head]]]) }); };

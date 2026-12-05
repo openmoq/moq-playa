@@ -1,3 +1,4 @@
+import { failedConnections } from './connection-failure.js';
 import { MAX_VARINT, MAX_VI64, isDraft22, type ControlMessage, type DataStreamHeader, type FetchOk, type TrackPropertyValue } from '@openmoq/transport';
 import type { FetchReceiveContext, FetchReceiver, MoqtConnection } from '@openmoq/webtransport';
 
@@ -272,6 +273,7 @@ export class SeekFetchRequests {
 
   private sendCancellation(owner: Owner): void {
     if (owner.requestId === null || owner.cancelSent) return;
+    if (failedConnections.has(this.connection)) return;
     owner.cancelSent = true;
     if (this.requests.get(owner.requestId) !== owner) return;
     try { void this.connection.fetchCancel(owner.requestId).catch(() => {}); }

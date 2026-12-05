@@ -1,3 +1,4 @@
+import { createStatsSource } from '@openmoq/player/diagnostics';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MoqtPlayer } from '@openmoq/player';
 import { DiagnosticRegistry } from './registry.js';
@@ -9,92 +10,6 @@ function player() { return new MoqtPlayer({url:'https://relay.example/moq',names
 afterEach(()=>vi.useRealTimers());
 
 describe('optional live player adapter',()=>{
-  it('reports the actual bracketing span at a coarse but still observed sampling cadence', async () => {
-    vi.useFakeTimers();
-    const engine = player(), registry = new DiagnosticRegistry(), baseline = engine.stats;
-    let time = 0, received = 0;
-    vi.spyOn(engine, 'stats', 'get').mockImplementation(() => ({ ...baseline, bytesReceived: received }));
-    const installed = installPlayerDiagnostics(engine, { registry, exposure: 'development', clock: { id: 'rate', now: () => time } });
-    const attached = attach(registry, installed.source);
-    try {
-      for (const t of [900, 1800]) { time = t; received += 9000; vi.advanceTimersByTime(250); }
-      expect(facts(attached.drain()).filter(f => f.kind === 'metric' && f.name === 'receive_bitrate').at(-1))
-        .toMatchObject({ value: 80_000, windowMs: 1800 });
-    } finally { attached.owner.close(); installed.dispose(); registry.dispose(); await engine.destroy(); }
-  });
-
-  it('keeps the bracketing receive baseline when real timer jitter crosses the one-second boundary', async () => {
-    vi.useFakeTimers();
-    const engine = player(), registry = new DiagnosticRegistry(), baseline = engine.stats;
-    let received = 0, time = 0;
-    vi.spyOn(engine, 'stats', 'get').mockImplementation(() => ({ ...baseline, bytesReceived: received }));
-    const installed = installPlayerDiagnostics(engine, { registry, exposure: 'development', clock: { id: 'rate', now: () => time } });
-    const attached = attach(registry, installed.source);
-    try {
-      received = 1_250_000;
-      for (let i = 1; i <= 4; i++) { time = i * 250.1; vi.advanceTimersByTime(250); }
-      const rate = facts(attached.drain()).filter(f => f.kind === 'metric' && f.name === 'receive_bitrate').at(-1);
-      expect(rate).toMatchObject({ windowMs: 1000.4 });
-      if (rate?.kind !== 'metric') throw new Error('Missing receive rate');
-      expect(rate.value).toBeCloseTo(10_000_000_000 / 1000.4, 5);
-    } finally { attached.owner.close(); installed.dispose(); registry.dispose(); await engine.destroy(); }
-  });
-
-  it('reports a rolling receive rate between media bursts and returns to zero when that window is idle', async () => {
-    vi.useFakeTimers(); vi.setSystemTime(0);
-    const engine = player(), registry = new DiagnosticRegistry();
-    const baseline = engine.stats;
-    let received = 0;
-    vi.spyOn(engine, 'stats', 'get').mockImplementation(() => ({ ...baseline, bytesReceived: received }));
-    const installed = installPlayerDiagnostics(engine, { registry, exposure: 'development', clock: { id: 'rate', now: () => Date.now() } });
-    const attached = attach(registry, installed.source);
-    const rate = () => facts(attached.drain()).filter(f => f.kind === 'metric' && f.name === 'receive_bitrate').at(-1);
-    try {
-      received = 1_250_000;
-      vi.advanceTimersByTime(250);
-      expect(rate()).toMatchObject({ value: 40_000_000, windowMs: 250 });
-      vi.advanceTimersByTime(250);
-      expect(rate()).toMatchObject({ value: 20_000_000, windowMs: 500 });
-      vi.advanceTimersByTime(500); rate();
-      received += 1_250_000;
-      for (let i = 0; i < 4; i++) {
-        vi.advanceTimersByTime(250);
-        expect(rate()).toMatchObject({ value: 10_000_000, windowMs: 1000 });
-      }
-      vi.advanceTimersByTime(250);
-      expect(rate()).toMatchObject({ value: 0, windowMs: 1000 });
-      received = 0;
-      vi.advanceTimersByTime(250);
-      expect(rate()).toMatchObject({ value: null, windowMs: null });
-      received = 1000;
-      vi.advanceTimersByTime(250);
-      expect(rate()).toMatchObject({ value: 32_000, windowMs: 250 });
-    } finally { attached.owner.close(); installed.dispose(); registry.dispose(); await engine.destroy(); }
-  });
-
-  it('does not invent a receive rate across sampling gaps or carry the previous lease window into reattachment', async () => {
-    vi.useFakeTimers(); vi.setSystemTime(0);
-    const engine = player(), registry = new DiagnosticRegistry(), baseline = engine.stats;
-    let received = 0;
-    vi.spyOn(engine, 'stats', 'get').mockImplementation(() => ({ ...baseline, bytesReceived: received }));
-    const installed = installPlayerDiagnostics(engine, { registry, exposure: 'development', clock: { id: 'rate', now: () => Date.now() } });
-    let attached = attach(registry, installed.source);
-    const rate = () => facts(attached.drain()).filter(f => f.kind === 'metric' && f.name === 'receive_bitrate').at(-1);
-    try {
-      received = 1000; vi.advanceTimersByTime(250);
-      expect(rate()).toMatchObject({ value: 32_000, windowMs: 250 });
-      vi.setSystemTime(5000); received = 2000; vi.advanceTimersByTime(250);
-      expect(rate()).toMatchObject({ value: null, unavailable: 'not-observed', windowMs: null });
-      received = 3000; vi.advanceTimersByTime(250);
-      expect(rate()).toMatchObject({ value: 32_000, windowMs: 250 });
-      attached.owner.close(); received = 100_000; vi.advanceTimersByTime(2000);
-      attached = attach(registry, installed.source);
-      expect(facts([attached.snapshot])).toContainEqual(expect.objectContaining({ kind: 'metric', name: 'receive_bitrate', value: null, unavailable: 'not-observed', windowMs: null }));
-      received += 1000; vi.advanceTimersByTime(250);
-      expect(rate()).toMatchObject({ value: 32_000, windowMs: 250 });
-    } finally { attached.owner.close(); installed.dispose(); registry.dispose(); await engine.destroy(); }
-  });
-
   it('registers explicit exposure without starting detailed observation or sampling', async()=>{
     vi.useFakeTimers(); const engine=player(), registry=new DiagnosticRegistry();
     const observe=vi.spyOn(engine,'observeConnections'), stats=vi.spyOn(engine,'stats','get'), now=vi.fn(()=>1);
@@ -105,7 +20,7 @@ describe('optional live player adapter',()=>{
       vi.advanceTimersByTime(2000);expect(stats).not.toHaveBeenCalled();expect(now).not.toHaveBeenCalled();
     } finally {installation.dispose();registry.dispose();await engine.destroy();}
   });
-  it('collects at four Hz only while attached and stops fully on last detach',async()=>{
+  it('collects reports at one Hz only while attached and stops fully on last detach',async()=>{
     vi.useFakeTimers();const engine=player(), registry=new DiagnosticRegistry();
     const observe=vi.spyOn(engine,'observeConnections'), stats=vi.spyOn(engine,'stats','get');
     const installation=installPlayerDiagnostics(engine,{registry,exposure:'development'});
@@ -113,9 +28,9 @@ describe('optional live player adapter',()=>{
     try {
       const frames=owner.request(encodeMessage({...common,kind:'attach',requestId:'attach',target:{ownerId:'owner',sourceId:installation.source.sourceId,runId:installation.source.runId}}));
       expect(decodeMessage(frames[0])).toMatchObject({ok:true,message:{kind:'snapshot'}});
-      expect(observe).toHaveBeenCalledTimes(2);
-      const start=stats.mock.calls.length;vi.advanceTimersByTime(1000);
-      expect(stats.mock.calls.length-start).toBe(4);
+      expect(observe).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(0);const start=stats.mock.calls.length;await vi.advanceTimersByTimeAsync(1000);
+      expect(stats.mock.calls.length-start).toBe(1);
       owner.close();const stopped=stats.mock.calls.length;vi.advanceTimersByTime(2000);
       expect(stats.mock.calls.length).toBe(stopped);expect(vi.getTimerCount()).toBe(0);
     } finally {owner.close();installation.dispose();registry.dispose();await engine.destroy();}
@@ -244,7 +159,7 @@ it('observes actual video-frame callbacks only while attached and cancels them o
     callback!(0,{mediaTime:11.97,presentedFrames:42});vi.advanceTimersByTime(250);
     const observed=facts(attached.drain());
     expect(observed).toContainEqual(expect.objectContaining({kind:'metric',name:'video_presented_frames',value:42,unavailable:null}));
-    expect(observed).toContainEqual(expect.objectContaining({kind:'metric',name:'video_buffer_ahead',value:8}));
+    expect(observed.some(f => f.kind === 'metric' && f.name === 'video_buffer_ahead')).toBe(false);
     attached.owner.close();expect(video.cancelVideoFrameCallback).toHaveBeenCalledWith(2);const calls=video.requestVideoFrameCallback.mock.calls.length;
     callback!(300,{mediaTime:12.3,presentedFrames:43});vi.advanceTimersByTime(1000);expect(video.requestVideoFrameCallback).toHaveBeenCalledTimes(calls);expect(vi.getTimerCount()).toBe(0);
   }finally{attached.owner.close();installed.dispose();registry.dispose();await engine.destroy();}
@@ -458,6 +373,7 @@ it('the destroy hook runs once even when final ENDED publication throws', async 
 
 it('does not invent an alias binding for an observed FETCH receipt', async () => {
   const h = await live(), registry = new DiagnosticRegistry();
+  h.server.onFetch = () => {};
   const installed = installPlayerDiagnostics(h.engine, { registry, exposure: 'development' });
   const attached = attach(registry, installed.source);
   const received: unknown[] = [];
@@ -485,4 +401,47 @@ it('does not invent an alias binding for an observed FETCH receipt', async () =>
       expect.objectContaining({ trackAlias: '77' }),
     ]);
   } finally { attached.owner.close(); installed.dispose(); registry.dispose(); await h.close(); }
+});
+
+it('deduplicates the stats source and its engine', async () => {
+  const engine = player(), registry = new DiagnosticRegistry();
+  const installed = installPlayerDiagnostics(engine, { registry, exposure: 'development' });
+  try { expect(() => installPlayerDiagnostics(createStatsSource(engine), { registry, exposure: 'development' })).toThrow(/already/); }
+  finally { installed.dispose(); registry.dispose(); await engine.destroy(); }
+});
+
+it.each([14, 16] as const)('keeps teardown facts observable on draft %i', async draft => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const { a, b } = createLoopback(), client = new MoqtConnection(draft), server = new MoqtConnection(draft, { role: 'server' });
+  server.onSubscribe = id => { void server.acceptSubscribe(id, id + 100n); };
+  server.onFetch = () => {};
+  const serving = server.connect(b, { maxRequestId: varint(1000n) });
+  await client.connect(a); await serving;
+  const engine = new MoqtPlayer({ url: 'https://relay.example/moq', namespace: 'live', draftVersion: draft,
+    knownTracks: { video: { name: 'video', codec: 'av01.0.08M.08' } }, disableAudio: true,
+    connection: client });
+  const registry = new DiagnosticRegistry(), installed = installPlayerDiagnostics(engine, { registry, exposure: 'development' });
+  const attached = attach(registry, installed.source), observed: Fact[] = [];
+  const remove = client.observeQlogEvents(() => { queueMicrotask(() => observed.push(...facts(attached.drain()))); });
+  try {
+    const source = createStatsSource(engine);
+    await engine.load(); await flush(200);
+    const fetch = await engine.fetch('video', { startGroup: 0, startObject: 0, endGroup: 2, endObject: 0 });
+    await flush(100); expect(client.session.getFetch(fetch)).toBeDefined();
+    observed.length = 0; attached.drain();
+    // Pace the external owner's close so a polling panel observes the teardown interval.
+    const unsubscribe = client.unsubscribe.bind(client); let removals = 0;
+    vi.spyOn(client, 'unsubscribe').mockImplementation(async id => {
+      if (removals === 0) await client.fetchCancel(fetch);
+      await unsubscribe(id);
+      if (++removals === 2) {
+        await client.close(); vi.advanceTimersByTime(250); observed.push(...facts(attached.drain()));
+      }
+    });
+    await engine.destroy(); await flush(200);
+    expect(observed).toContainEqual(expect.objectContaining({ kind: 'control', messageType: 'FETCH_CANCEL' }));
+    expect(observed).toContainEqual(expect.objectContaining({ kind: 'control', messageType: 'UNSUBSCRIBE' }));
+    expect(observed).toContainEqual(expect.objectContaining({ kind: 'session', state: 'closed' }));
+    expect((await source.getStats()).get('playback')).toMatchObject({ state: 'ended' });
+  } finally { remove(); attached.owner.close(); installed.dispose(); registry.dispose(); await engine.destroy(); await server.close(); }
 });

@@ -1,3 +1,4 @@
+import { statsReport } from './stats-report.js';
 import {
   array, boolean, bytes, id, integer, InvalidField, nonnegative, nullable, number,
   object, oneOf, record, refined, text, uint64,
@@ -40,6 +41,7 @@ const sessionReader = refined(object({
 'no MAX_REQUEST_ID on draft 18, 22 or 23');
 
 const readers = {
+  stats_report: statsReport,
   source_state: object({
     kind: oneOf('source_state'), state: oneOf('ended'),
     reason: oneOf('disposed', 'sequence-exhausted', 'clock-error'),

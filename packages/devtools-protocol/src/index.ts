@@ -14,7 +14,7 @@ export type {
 export { cursorFromSnapshot, advanceCursor, refreshCursor, sameTarget } from './cursor.js';
 export type { StreamCursor, CursorResult, SnapshotDecision } from './cursor.js';
 
-export const PROTOCOL_VERSION = Object.freeze({ major: 1, minor: 1 });
+export const PROTOCOL_VERSION = Object.freeze({ major: 1, minor: 3 });
 
 /** Copy the allowlisted source fields, throwing on invalid input. No raw object is retained. */
 export function projectSource(input: unknown): SourceDescriptor {

@@ -21,7 +21,7 @@ import type {
 } from '@openmoq/playback';
 import type { FrameOutputAdapters, MoqtPlayerConfig } from './config.js';
 import type { CatalogTrack } from '@openmoq/msf';
-import type { MediaSourceLike } from './interfaces.js';
+import type { MediaSourceLike, VideoDecoderLike } from './interfaces.js';
 import { CommandDispatcher, type ConfiguredDecoder } from './command-dispatcher.js';
 import type { LoggerLike } from './logger.js';
 import type { LocDiagnosticKind } from './stats.js';
@@ -84,13 +84,13 @@ export interface PipelineCallbacks {
    */
   onAttached?: () => void;
   onFirstFrame: () => void;
-  onStall: (durationMs: number) => void;
+  onStall: (durationMs: number) => boolean | void;
   /**
    * A detected stall ended with genuine recovery. Full outage length.
    *
    * Optional: a caller that only wants detection stays source-compatible.
    */
-  onStallRecovered?: (durationMs: number) => void;
+  onStallRecovered?: (durationMs: number, countDuration?: boolean) => void;
   onDecodeError: (mediaType: 'video' | 'audio', error: Error) => void;
   onFrameRendered: (captureTimestampUs: bigint, actualRenderUs: number) => void;
   onFeedback: (fb: DecoderFeedback) => void;
@@ -154,7 +154,7 @@ export interface RecoveryCallbacks {
  *
  * `max(adaptive, static)`: the adaptive component is the video pipeline's
  * effective gap timeout (arrival-jitter EMA); the static floor is 200 ms,
- * or 50 ms when the WebTransport handshake RTT is under 5 ms (LAN/loopback).
+ * or 50 ms when the transport setup time is under 5 ms (LAN/loopback).
  */
 export function computePlaybackDelayUs(
   effectiveGapTimeoutUs: number | undefined,
@@ -163,6 +163,15 @@ export function computePlaybackDelayUs(
   const staticDelayUs = handshakeRttMs !== undefined && handshakeRttMs < 5
     ? 50_000 : 200_000;
   return Math.max(effectiveGapTimeoutUs ?? 0, staticDelayUs);
+}
+
+/** The video decoder each dispatcher feeds, for reading its queue depth. */
+const dispatcherVideoDecoders = new WeakMap<CommandDispatcher, VideoDecoderLike>();
+
+/** Current decode queue depth of the dispatcher's video decoder; null without one. */
+export function videoDecoderQueueDepth(dispatcher: CommandDispatcher | null): number | null {
+  const decoder = dispatcher ? dispatcherVideoDecoders.get(dispatcher) : undefined;
+  return decoder ? decoder.queueDepth : null;
 }
 
 // ─── createPipelines ─────────────────────────────────────────────────
@@ -265,6 +274,7 @@ export function createPipelines(
 
   if (videoDecoder || audioDecoder) {
     commandDispatcher = new CommandDispatcher(defined({
+      nowMs: () => clock.now() / 1000,
       videoDecoder,
       audioDecoder,
       renderer,
@@ -277,7 +287,7 @@ export function createPipelines(
       audioChannels: trackInfo.audio?.channels,
       onFirstFrame: () => callbacks.onFirstFrame(),
       onStall: (durationMs: number) => callbacks.onStall(durationMs),
-      onStallRecovered: (durationMs: number) => callbacks.onStallRecovered?.(durationMs),
+      onStallRecovered: (durationMs: number, countDuration = true) => callbacks.onStallRecovered?.(durationMs, countDuration),
       onError: (mediaType: 'video' | 'audio', error: Error) => callbacks.onDecodeError(mediaType, error),
       onFrameRendered: (captureTimestampUs: bigint, actualRenderUs: number) => callbacks.onFrameRendered(captureTimestampUs, actualRenderUs),
       onFeedback: (fb: DecoderFeedback) => callbacks.onFeedback(fb),
@@ -312,6 +322,7 @@ export function createPipelines(
       getPlaybackDelayUs: () =>
         renderCushion?.update(videoPipeline?.effectiveGapTimeoutUs) ?? cushionFloorUs,
     }));
+    if (videoDecoder) dispatcherVideoDecoders.set(commandDispatcher, videoDecoder);
   }
 
   // ── LOC video pipeline ─────────────────────────────────────────

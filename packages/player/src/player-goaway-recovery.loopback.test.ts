@@ -4,7 +4,7 @@ import { MoqtConnection } from '@openmoq/webtransport';
 import { videoInit } from '../../locmaf/test-support/cmaf.js';
 import type { MediaSourceLike } from './interfaces.js';
 import type { PlaybackEvent } from '@openmoq/playback';
-import type { PlayerError } from './errors.js';
+import { PlayerErrorCode, type PlayerError } from './errors.js';
 import { MoqtPlayer } from './player.js';
 import { createLoopback, flush } from '../../webtransport/src/testkit/loopback.js';
 
@@ -67,6 +67,7 @@ async function playing(draft: 18 | 22 = 18, external = false) {
     old.server.setLargestLocationProvider(() => ({ group: 0n, object: 0n }));
     return { old, candidate, player, calls, errors, arrivals, recovery, stream,
       connections: () => connects,
+      releaseCandidate: () => release(candidate.start()),
       async goaway() {
         await old.server.sendGoaway({ newSessionUri: '', requestId: 100n, timeout: 0n }); await flush(128);
         expect(old.client.session.state).toBe('draining');
@@ -94,6 +95,31 @@ describe.each([18, 22] as const)('graceful recovery ownership draft%i', draft =>
       expect(f.candidate.requests).toEqual([]);
       await f.old.server.sendObject(f.stream, 1n, Uint8Array.of(2)); await flush(128);
       expect(f.arrivals).toHaveLength(2);
+    } finally { await f.close(); }
+  });
+
+  it('emits a request reset on the session being replaced immediately', async () => {
+    const f = await playing(draft);
+    try {
+      await f.goaway();
+      f.old.a.bidiOut[0]!.in.reset(7); await flush(128);
+      expect(f.errors).toEqual([expect.objectContaining({ severity: 'degraded', code: PlayerErrorCode.REQUEST_FAILED })]);
+      expect(f.player.state).toBe('playing');
+      expect(f.connections()).toBe(2);
+    } finally { await f.close(); }
+  });
+
+  it('keeps a candidate with a reset request until its preparation deadline', async () => {
+    const f = await playing(draft);
+    try {
+      await f.goaway(); f.releaseCandidate(); await flush(256);
+      expect(f.candidate.requests).toHaveLength(1);
+      f.candidate.a.bidiOut[0]!.in.reset(7); await flush(256);
+      expect(f.candidate.client.session.state).toBe('established');
+      expect(f.errors).toEqual([]); // The diagnostic is staged until adoption.
+      await vi.advanceTimersByTimeAsync(10); await flush(128);
+      expect(f.candidate.client.session.state).toBe('established');
+      expect(f.player.state).toBe('playing');
     } finally { await f.close(); }
   });
 

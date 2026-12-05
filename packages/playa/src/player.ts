@@ -87,14 +87,16 @@ export class Player {
   /** Player version (set at build time). */
   static readonly version = '0.7.0';
 
-  /** Check if the current browser supports MoQ playback. */
+  /** Check if the current browser supports MoQ playback: WebTransport in a secure context and a decoder. */
   static isSupported(): boolean {
-    return checkSupport().supported;
+    return Player.checkSupport().supported;
   }
 
-  /** Detailed capability report. */
+  /** Detailed capability report. This player connects only over WebTransport. */
   static checkSupport(): SupportReport {
-    return checkSupport();
+    const report = checkSupport();
+    if (report.transport === 'webtransport') return report;
+    return { ...report, supported: false, reason: 'WebTransport in a secure context is required' };
   }
 
   // ─── Internals ───────────────────────────────────────────────────
@@ -384,6 +386,7 @@ export class Player {
    * In 'gesture' mode, audio stays deferred until prepareAudio()/unmute().
    */
   play(): void {
+    if (this.engine.state === 'error' || this.engine.state === 'ended') throw new Error('Cannot play after playback terminated');
     // Idempotent while playing: autoplay and an explicit play() after load()
     // must not race into a playing → playing transition.
     if (this._state === 'playing') return;
@@ -1024,12 +1027,23 @@ export class Player {
     });
 
     this.engine.on('stall', (e) => {
+      if (this.presentationRetired) return;
       this.emitter.emit('stall', { durationMs: e.durationMs });
+    });
+
+    this.engine.on('stall_recovered', () => {
+      if (this.presentationRetired) return;
+      this.emitter.emit('unstall', {});
     });
 
     this.engine.on('state_changed', (e) => {
       // Error filtering may hide the notification, not the terminal state.
-      if (e.to === 'error' && !this.presentationRetired) this.setState('error');
+      if (e.to === 'error' && !this.presentationRetired) {
+        this.renderer?.stop();
+        this.timeCtrl?.stop();
+        this.stopStatsTimer();
+        this.setState('error');
+      }
       if (e.to === 'ended') {
         this.timeCtrl?.stop();
         this.stopStatsTimer();
@@ -1068,7 +1082,10 @@ export class Player {
       const severity = e.error.severity === 'fatal' ? 'fatal' as const : 'recoverable' as const;
       const changed = severity === 'fatal' && this._state !== 'error';
       // Commit the hold before application callbacks can read or throw.
-      if (severity === 'fatal') this._state = 'error';
+      if (severity === 'fatal') {
+        this._state = 'error';
+        if (changed && (this.engine.state === 'error' || this.engine.state === 'ended')) { this.renderer?.stop(); this.timeCtrl?.stop(); this.stopStatsTimer(); }
+      }
       let failed = false, firstFailure: unknown;
       try {
         this.emitter.emit('error', { severity, code: e.error.code, message: e.error.message });

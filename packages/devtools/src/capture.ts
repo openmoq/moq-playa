@@ -63,6 +63,7 @@ function stateKey(fact: Fact): string | undefined {
     case 'metric': return JSON.stringify([fact.kind, fact.sessionId, fact.trackId, fact.name]);
     case 'dial_attempt': return JSON.stringify([fact.kind, fact.attemptId]);
     case 'group_summary': return JSON.stringify([fact.kind, fact.sessionId, fact.trackAlias, fact.groupId]);
+    case 'stats_report':
     case 'recording': return fact.kind;
     default: return undefined;
   }

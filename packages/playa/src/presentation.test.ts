@@ -5,7 +5,7 @@ import type { MoqtPlayer, MoqtPlayerConfig } from '@openmoq/player';
 import type { CanvasRenderer } from '@openmoq/browser';
 
 beforeEach(() => {
-  vi.stubGlobal('document', { hidden: false, removeEventListener: vi.fn() });
+  vi.stubGlobal('document', { hidden: false, addEventListener: vi.fn(), removeEventListener: vi.fn() });
 });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 

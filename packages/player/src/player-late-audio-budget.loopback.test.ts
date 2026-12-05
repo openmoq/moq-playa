@@ -97,8 +97,12 @@ it('bounds video delay when only audio delivery falls behind',async()=>{
  }finally{await t.destroy();}
 });
 
-it('repays slip debt only after a live jump or a clock re-anchor', async () => {
+it('preserves display continuity while a live jump repays slip debt', async () => {
  const t=await fixture(true), jumps: unknown[]=[];
+ const continuity = vi.fn();
+ // The audio-only fixture has no stats renderer; install a diagnostic witness for the jump boundary.
+ const graph = t.f.player as unknown as { statsRenderer: { breakVideoContinuity(): void } | null };
+ graph.statsRenderer = { breakVideoContinuity: continuity };
  t.f.player.on('recovery_action', event=>{if(event.action.type==='jump_to_live') jumps.push(event.action);});
  try {
   await t.emit(100_000,0);
@@ -109,7 +113,8 @@ it('repays slip debt only after a live jump or a clock re-anchor', async () => {
   expect(t.baseline()).toBe(3_100_000); expect(t.schedules).toHaveBeenCalledTimes(schedules);
   // Both received roles (audio-only here) stand beyond the jump threshold.
   await t.emit(9_000_000,9_000_000); await t.emit(10_100_000,10_100_000);
-  expect(jumps).toHaveLength(1);
+  expect(jumps).toHaveLength(1); expect(continuity).not.toHaveBeenCalled();
+  graph.statsRenderer = null;
   const repaid=t.baseline();
   for(let i=0;i<=15;i++) { const at=12_200_000+i*20_000; await t.emit(at,at-repaid-600_000); }
   expect(t.baseline()).toBe(repaid+900_000);

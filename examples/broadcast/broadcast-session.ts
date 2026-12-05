@@ -1,3 +1,4 @@
+import { RequestError, RequestError18, RequestError22, RequestError23 } from '@openmoq/transport';
 import { publicationState, type PublicationConnection } from '../shared/publication-state.js';
 /**
  * One broadcast generation, session-local and DOM-free.
@@ -19,6 +20,7 @@ import type { MediaPublishConnection, MediaPublisherOptions } from './media-publ
 export interface BroadcastSessionConnection extends MediaPublishConnection, PublicationConnection {
   acceptSubscribe(requestId: unknown, alias: unknown): Promise<void>;
   rejectSubscribe(requestId: unknown, errorCode: unknown, reason: string): Promise<void>;
+  rejectFetch(requestId: unknown, errorCode: unknown, reason: string): Promise<void>;
   /** Terminal for a subscription accepted but not servable (catalog transaction). */
   publishDone(requestId: unknown, statusCode: unknown, reason: string): Promise<void>;
   close(): Promise<void>;
@@ -52,6 +54,7 @@ const POST_CLOSE_DEADLINE_MS = 250;
 
 export class BroadcastSession {
   readonly publisher: MediaPublisher;
+  publishedCatalog: Uint8Array | undefined;
   private readonly connection: BroadcastSessionConnection;
   private readonly opts: BroadcastSessionOptions;
   private readonly wrapInt: (n: bigint) => unknown;
@@ -86,6 +89,13 @@ export class BroadcastSession {
     });
   }
 
+  /** d22 §3.2: every FETCH needs a response; this publisher retains no history. */
+  handleFetch(requestId: bigint): void {
+    const codes = { 14: RequestError, 16: RequestError, 18: RequestError18, 22: RequestError22, 23: RequestError23 };
+    void this.connection.rejectFetch(this.wrapInt(requestId), codes[this.opts.publisher.draft].NOT_SUPPORTED, 'FETCH is not supported')
+      .catch(error => this.safeLog(`Failed to reject FETCH: ${(error as Error)?.message ?? error}`));
+  }
+
   /**
    * Serve an incoming SUBSCRIBE on THIS generation's connection. Synchronous
    * and void (the connection does not await its onSubscribe callback); every
@@ -108,7 +118,7 @@ export class BroadcastSession {
       // accounts for it; the retired-guard keeps a stale completion from
       // touching a replacement generation's UI.
       const work = acceptCatalogSubscribe(
-        this.connection as never, requestId, alias, this.opts.catalog, { draft: this.opts.publisher.draft, onObject: group => publicationState(this.connection).sent(alias, group, 0n) })
+        this.connection as never, requestId, alias, this.opts.catalog, { draft: this.opts.publisher.draft, onCatalog: payload => { this.publishedCatalog = payload; }, onObject: group => publicationState(this.connection).sent(alias, group, 0n) })
         .then((bytes) => {
           this.safeLog(`Catalog published (${bytes} bytes)`);
           if (!this.retired) this.opts.onCatalogPublished?.(bytes);

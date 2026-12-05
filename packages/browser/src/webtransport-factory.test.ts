@@ -390,3 +390,109 @@ it.each(['wrong-code', 'wrong-source', 'throwing-code', 'unbranded'] as const)('
   expect(() => transport.createStreamError!(6)).toThrow();
   expect(attempts).toHaveLength(1);
 });
+
+// Modeled connection statistics; the browser dictionary can withhold members.
+describe('connection statistics', () => {
+  it('reads detached round-trip gauges and datagram drops only on demand', async () => {
+    const values = { smoothedRtt: 12.5, minRtt: 8, rttVariation: 2.25,
+      datagrams: { droppedIncoming: 1, expiredIncoming: 2, expiredOutgoing: 3, lostOutgoing: 4 } };
+    const read = vi.fn(function (this: { ready: Promise<void> }) {
+      expect(this.ready).toBeInstanceOf(Promise);
+      return Promise.resolve(values);
+    });
+    vi.stubGlobal('WebTransport', class { ready = Promise.resolve(); getStats = read; });
+    const transport = await createWebTransport()('https://r/moq');
+    expect(read).not.toHaveBeenCalled();
+    const first = await transport.getConnectionStats!();
+    expect(first).toEqual(values);
+    expect(first).not.toBe(values);
+    expect(first && typeof first === 'object' && first.datagrams).not.toBe(values.datagrams);
+    values.smoothedRtt = 20;
+    expect(await transport.getConnectionStats!()).toMatchObject({ smoothedRtt: 20 });
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([new DOMException('failed', 'InvalidStateError'), new Error('failed')])(
+    'returns unavailable for a rejected read: %s', async error => {
+      vi.stubGlobal('WebTransport', class { ready = Promise.resolve(); getStats() { return Promise.reject(error); } });
+      const transport = await createWebTransport()('https://r/moq');
+      expect(await transport.getConnectionStats!()).toBeUndefined();
+    });
+
+  it('omits withheld measurements from a successful read', async () => {
+    vi.stubGlobal('WebTransport', class { ready = Promise.resolve(); getStats() { return Promise.resolve({ datagrams: {} }); } });
+    const transport = await createWebTransport()('https://r/moq');
+    expect(await transport.getConnectionStats!()).toEqual({});
+  });
+});
+
+it('omits the optional reader when the modeled browser has no stats method', async () => {
+  const transport = await createWebTransport()('https://r/moq');
+  expect(transport).not.toHaveProperty('getConnectionStats');
+});
+it('copies only documented connection and datagram members', async () => {
+  vi.stubGlobal('WebTransport', class {
+    ready = Promise.resolve();
+    getStats() { return Promise.resolve({ smoothedRtt: 4, bytesSent: 999,
+      datagrams: { droppedIncoming: 2, extra: 99 } }); }
+  });
+  const transport = await createWebTransport()('https://r/moq');
+  expect(await transport.getConnectionStats!()).toEqual({ smoothedRtt: 4, datagrams: { droppedIncoming: 2 } });
+});
+it('identifies an unimplemented browser reader without requiring a DOMException', async () => {
+  vi.stubGlobal('WebTransport', class {
+    ready = Promise.resolve();
+    getStats() { return Promise.reject({ name: 'NS_ERROR_NOT_IMPLEMENTED', message: 'Method not implemented' }); }
+  });
+  const transport = await createWebTransport()('https://r/moq');
+  expect(await transport.getConnectionStats!()).toBe('unavailable-in-browser');
+});
+
+it.each([
+  ['a null-prototype object', Object.create(null)],
+  ['a symbol', Symbol('failed')],
+  ['a throwing name accessor', { get name() { throw new Error('failed'); } }],
+  ['generic not-implemented wording', new Error('Method not implemented')],
+])('returns unavailable when rejected with %s', async (_label, error: unknown) => {
+  vi.stubGlobal('WebTransport', class {
+    ready = Promise.resolve();
+    getStats() { return Promise.reject(error); }
+  });
+  const transport = await createWebTransport()('https://r/moq');
+  expect(await transport.getConnectionStats!()).toBeUndefined();
+});
+it('recognizes the native not-implemented result code', async () => {
+  vi.stubGlobal('WebTransport', class {
+    ready = Promise.resolve();
+    getStats() { return Promise.reject({ result: 0x80004001 }); }
+  });
+  const transport = await createWebTransport()('https://r/moq');
+  expect(await transport.getConnectionStats!()).toBe('unavailable-in-browser');
+});
+
+it('passes through the modeled send-rate estimate in bits per second only when supplied', async () => {
+  let values: { estimatedSendRate?: number } = { estimatedSendRate: 1_234_567 };
+  vi.stubGlobal('WebTransport', class { ready = Promise.resolve(); getStats = async () => values; });
+  const transport = await createWebTransport()('https://r/moq');
+  expect(await transport.getConnectionStats!()).toEqual({ estimatedSendRate: 1_234_567 });
+  values = { estimatedSendRate: 0 };
+  expect(await transport.getConnectionStats!()).toEqual({ estimatedSendRate: 0 });
+  values = {};
+  expect(await transport.getConnectionStats!()).not.toHaveProperty('estimatedSendRate');
+});
+
+it.each([false, true])('omits a null modeled send-rate estimate after a numeric read: %s', async afterNumeric => {
+  const other = { smoothedRtt: 12.5, minRtt: 8, rttVariation: 2.25,
+    datagrams: { droppedIncoming: 1, expiredIncoming: 2, expiredOutgoing: 3, lostOutgoing: 4 } };
+  let estimatedSendRate: number | null = afterNumeric ? 1_234_567 : null;
+  vi.stubGlobal('WebTransport', class {
+    ready = Promise.resolve();
+    getStats = async () => ({ ...other, estimatedSendRate });
+  });
+  const transport = await createWebTransport()('https://r/moq');
+  if (afterNumeric) expect(await transport.getConnectionStats!()).toEqual({ ...other, estimatedSendRate: 1_234_567 });
+  estimatedSendRate = null;
+  const stats = await transport.getConnectionStats!();
+  expect(stats).toMatchObject(other);
+  expect(stats).not.toHaveProperty('estimatedSendRate');
+});

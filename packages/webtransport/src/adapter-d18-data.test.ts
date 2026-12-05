@@ -77,6 +77,9 @@ const datagram = (alias: bigint, group: bigint, obj: bigint, prio: number, paylo
 
 async function connected(): Promise<{ conn: MoqtConnection; transport: TransportSim }> {
   const conn = new MoqtConnection(18);
+  conn.onSubscribe = () => {};
+  conn.onPublish = () => {};
+  conn.onFetch = () => {};
   const transport = new TransportSim();
   // §3.3: the control stream MUST stay open for the session — a FIN after SETUP is
   // now a protocol violation. openIncomingUni keeps it open (pushIncomingUni FINs).

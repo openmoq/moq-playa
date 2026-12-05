@@ -29,6 +29,12 @@ const DEFAULT_AUDIO_BITRATE = 128_000;
  */
 export class WebCodecsAudioEncoder {
   private encoder: AudioEncoder | null = null;
+  private readonly counts = { framesSubmitted: 0, framesEncoded: 0, bytesEncoded: 0, encodeErrorCount: 0 };
+  private configured: { targetBitrate?: number } = {};
+
+  getStats() {
+    return { ...this.counts, ...this.configured, ...(this.encoder ? { encodeQueueSize: this.encoder.encodeQueueSize } : {}) };
+  }
 
   /** Callback: encoded chunk ready for publishing. */
   onChunk: ((
@@ -58,6 +64,8 @@ export class WebCodecsAudioEncoder {
   ): void {
     this.encoder = new AudioEncoder({
       output: (chunk: EncodedAudioChunk) => {
+        this.counts.framesEncoded++;
+        this.counts.bytesEncoded += chunk.byteLength;
         const data = new Uint8Array(chunk.byteLength);
         chunk.copyTo(data);
 
@@ -68,6 +76,7 @@ export class WebCodecsAudioEncoder {
         );
       },
       error: (err: DOMException) => {
+        this.counts.encodeErrorCount++;
         this.onError?.(new Error(err.message));
       },
     });
@@ -78,6 +87,7 @@ export class WebCodecsAudioEncoder {
       numberOfChannels: channels,
       bitrate: options?.bitrate ?? DEFAULT_AUDIO_BITRATE,
     });
+    this.configured = { targetBitrate: options?.bitrate ?? DEFAULT_AUDIO_BITRATE };
   }
 
   /**
@@ -90,6 +100,7 @@ export class WebCodecsAudioEncoder {
   encode(data: AudioData): void {
     if (!this.encoder || this.encoder.state !== 'configured') return;
     this.encoder.encode(data);
+    this.counts.framesSubmitted++;
   }
 
   /** Flush pending audio. */
@@ -104,6 +115,7 @@ export class WebCodecsAudioEncoder {
       this.encoder.close();
     }
     this.encoder = null;
+    this.configured = {};
   }
 
   /** Current encode queue depth. */

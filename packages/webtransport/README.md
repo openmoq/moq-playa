@@ -14,6 +14,10 @@ Part of [Playa](https://github.com/openmoq/moq-playa) — a TypeScript implement
 npm install @openmoq/webtransport
 ```
 
+## Connection statistics (experimental)
+
+Import createConnectionStatsSource from @openmoq/webtransport/stats and await source.getStats() for a detached, on-demand report of transport, session, receive subscription and publication entries. No timers are installed. See [the stats contract](https://github.com/openmoq/moq-playa/blob/main/packages/webtransport/STATS.md) for application entries, units, caching and final values after close.
+
 ## Terminal delivery
 
 Subscriptions drain late objects after PUBLISH_DONE by default, for every status. A default subscription ends immediately if a live sibling shares its alias. Otherwise, they finish once an exact Stream Count (including zero) is processed, or at max(terminatedAliasTtlMs, effective delivery timeout); remaining streams are cancelled.

@@ -211,7 +211,7 @@ describe.each(drafts)('early object reception on subgroup streams, draft %i', dr
     } finally { removeReceipts(); await connection.close(); }
   });
 
-  it('samples no observation clock while nobody observes reception', async () => {
+  it('samples only the receive counter clock while nobody observes reception', async () => {
     const { connection, transport } = await connect(draft);
     const clockSpy = vi.mocked(performance.now);
     clockSpy.mockClear();
@@ -221,15 +221,16 @@ describe.each(drafts)('early object reception on subgroup streams, draft %i', dr
       const wire = object(draft, 0n, payloadOf(4000), null);
       const s = transport.openIncomingUni();
       await read(s, 10, concat(streamHeader(draft), wire.subarray(0, 30)));
+      expect(clockSpy).not.toHaveBeenCalled();
       await read(s, 20, wire.subarray(30));
       expect(delivered).toHaveLength(1);
-      expect(clockSpy).not.toHaveBeenCalled();
+      expect(clockSpy.mock.calls).toEqual([[]]);
       // A detached observer leaves the same state behind as none at all.
       observe(connection).detach();
       clockSpy.mockClear();
       await read(s, 30, object(draft, 1n, payloadOf(5), 0n));
       expect(delivered).toHaveLength(2);
-      expect(clockSpy).not.toHaveBeenCalled();
+      expect(clockSpy.mock.calls).toEqual([[]]);
     } finally { await connection.close(); }
   });
 
@@ -274,7 +275,7 @@ describe.each(drafts)('early object reception on subgroup streams, draft %i', dr
         await read(s, 30, concat(a.subarray(a.length - 10), object(draft, 1n, payloadOf(3), 0n)));
         clock.now = 40; s.closeReadable(); await flush(100);
         expect(work.calls(), 'no reception work after the final detach').toEqual([]);
-        expect(clockSpy, 'no observation clock after the final detach').not.toHaveBeenCalled();
+        expect(clockSpy.mock.calls, 'only complete receipts sample the clock after detach').toEqual([[], []]);
       } finally { work.restore(); }
       expect(events, 'a detached listener expects no terminal').toHaveLength(2);
       expect(receipts.map(r => [r.objectId, r.reception])).toEqual([[0n, null], [1n, null]]);

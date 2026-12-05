@@ -45,6 +45,23 @@ own `source_state: ended` (protocol minor 1) is shown as "diagnostic capture
 ended" with its reason, leaving the last observed session state in place and
 implying no transport close.
 
+## Stats
+
+Below the three columns, Stats shows every entry of the latest report, ordered
+by type and ID, as field/value/unit tables. Nested requests and breakdowns use
+dotted paths; absent fields have no rows. Epoch timestamps show an ISO time
+and their exact millisecond value. WebTransport RTT and frame transit jitter
+use ms; Web Audio context durations and video buffer depth use s. Exact large
+identifiers remain decimal text. No report received is explicit for old sources.
+
+Report-derived sparklines name their report entry ID, keeping overlapping
+sessions and subscriptions separate. They include RTT, frame transit jitter,
+groups behind, audio run-dry count, dropped frames and migrated frame/buffer
+values. Native session receive totals and their sampled bitrate have distinct
+names because their scope includes protocol traffic absent from the old engine
+media counters. There is no duplicate metric transmission. See the numeric
+migration table in `packages/devtools/PLAYER.md` for all retained observations.
+
 ## Layout
 
 | Path | Role |

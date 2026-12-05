@@ -206,7 +206,7 @@ describe.each([18, 22] as const)('seek admission boundary on draft %s', draft =>
       await f.disconnect();
       expect(f.player.seekable).toBe(false);
       expect(f.player.duration).toBe(3000);
-      await expect(f.player.seek(3500)).rejects.toThrow(/declaring identity.*unavailable/i);
+      await expect(f.player.seek(3500)).rejects.toThrow(/Cannot seek in state error/);
       f.unchanged();
     } finally { await f.destroy(); }
   });

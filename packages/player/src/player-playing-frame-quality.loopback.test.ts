@@ -106,6 +106,8 @@ it('playing live A/V after seek prepares a1280x720 alternate while retaining aud
     expect(vi.mocked(audio.decoder.decode).mock.calls.length).toBeGreaterThan(audioCalls);
     expect(vi.mocked(audio.decoder.decode).mock.calls.at(-1)![0].timestamp).toBe(3_500_000);
     expect(f.player.playbackPositionMs).toBeGreaterThanOrEqual(3500);expect(f.player.selection.video?.name).toBe('alternate-video');expect(switched).toHaveBeenCalledOnce();expect(f.seeked).toHaveBeenCalledOnce();
+    expect(f.player.stats.qualitySwitchCountByDirection).toEqual({ up: 1, down: 0, equal: 0, unknown: 0 });
+    expect(f.player.stats.qualitySwitchCountByReason).toEqual({ manual: 1 });
   }finally{await f.destroy();}
 });
 
@@ -311,5 +313,97 @@ it('routes an automatic switch during a playing seek', async () => {
     expect(historical).toBeNull();
     p.checkBandwidthAdaptation();
     expect(select).toHaveBeenCalledOnce();
+  } finally { await f.destroy(); }
+});
+
+it('preserves discarded frame totals through video-only adoption while audio keeps its dispatcher', async () => {
+  const { f, video, audio } = await playingWithFutureCut();
+  // Modeled counter values on real output/graph owners; transport and adoption are real.
+  const oldRead = vi.fn(() => 4);
+  Object.defineProperty(video.renderer, 'lateFramesDiscarded', { get: oldRead });
+  const state = f.player as unknown as { videoPipeline: object };
+  const oldPipeline = state.videoPipeline, pipelineRead = vi.fn(() => ({ 'skipped': 3 }));
+  Object.defineProperty(oldPipeline, 'objectsDiscardedBeforeDecodeByReason', { get: pipelineRead });
+  try {
+    const operation = f.player.selectVideoTrack({ name: 'alternate-video', namespace: ns });
+    await flush(512); await supplyTarget(f); await drawTarget(f, audio); await operation;
+    expect(state.videoPipeline).not.toBe(oldPipeline);
+    expect(audio.decoder.destroy).not.toHaveBeenCalled();
+    expect(oldRead).toHaveBeenCalledTimes(1); expect(pipelineRead).toHaveBeenCalledTimes(1);
+    expect(f.player.stats.framesDropped).toBe(7);
+    const next = f.outputs[1]!.renderer;
+    Object.defineProperty(next, 'lateFramesDiscarded', { get: () => 2 });
+    expect(f.player.stats.framesDropped).toBe(9);
+    expect(f.player.stats.dropRatio).toBe(9 / (f.player.stats.framesDecoded + 3));
+    expect(oldRead).toHaveBeenCalledTimes(1); expect(pipelineRead).toHaveBeenCalledTimes(1);
+  } finally { await f.destroy(); }
+});
+
+it('captures live renderer and pipeline drops when a seek graph replaces them', async () => {
+  const f = await locSeekFixture(18, false, true, { producingOutput: true, isLive: false, catalogVersion: '1',
+    timeline: [[1000, [3, 0], 0], [3000, [4, 0], 0]] });
+  const rendererRead = vi.fn(() => 2), pipelineRead = vi.fn(() => ({ 'buffer full': 3 }));
+  Object.defineProperty(f.renderer, 'lateFramesDiscarded', { get: rendererRead });
+  const state = f.player as unknown as { videoPipeline: object };
+  Object.defineProperty(state.videoPipeline, 'objectsDiscardedBeforeDecodeByReason', { get: pipelineRead });
+  try {
+    await f.player.seek(2000); await flush(256);
+    await f.server.acceptFetch(f.fetchIds[0]!, { endOfTrack: 1, endLocation: { group: 4n, object: 0n } });
+    const stream = await f.server.openFetchStream(f.fetchIds[0]!);
+    await fetched(f, stream, 3n, 0n, 1000n); await fetched(f, stream, 3n, 1n, 2100n);
+    await fetched(f, stream, 4n, 0n, 3000n); await f.server.closeFetchStream(stream); await flush(512);
+    expect(f.seeked).toHaveBeenCalledOnce();
+    expect(rendererRead).toHaveBeenCalledTimes(1); expect(pipelineRead).toHaveBeenCalledTimes(1);
+    expect(f.player.stats.framesDropped).toBe(5);
+    Object.defineProperty(f.outputs[0]!.renderer, 'lateFramesDiscarded', { get: () => 4 });
+    expect(f.player.stats.framesDropped).toBe(9);
+    expect(rendererRead).toHaveBeenCalledTimes(1); expect(pipelineRead).toHaveBeenCalledTimes(1);
+  } finally { await f.destroy(); }
+});
+
+it('releases a seek renderer when its session closes before the player is destroyed', async () => {
+  const f = await landed(false, false, false); const renderer = f.outputs[0]!.renderer;
+  const read = vi.fn(() => 4);
+  Object.defineProperty(renderer, 'lateFramesDiscarded', { get: read });
+  try {
+    // A close listener must not observe a live seek owner.
+    const owners: unknown[] = [];
+    f.player.on('session_closed', () => owners.push((f.player as unknown as { activeLocSeek: unknown }).activeLocSeek !== null));
+    await f.disconnect(); await flush(512);
+    expect.soft(owners).toEqual([false]);
+    expect(read).toHaveBeenCalledTimes(1); read.mockReturnValue(99);
+    expect(f.player.stats.framesDropped).toBe(4); expect(read).toHaveBeenCalledTimes(1);
+  } finally { await f.destroy(); }
+});
+
+it('retires an active seek locally before a transport fatal listener', async () => {
+  const f = await landed(false, false, false);
+  const unsubscribe = vi.spyOn(f.client, 'unsubscribe'), cancel = vi.spyOn(f.client, 'fetchCancel');
+  const owners: unknown[] = [];
+  f.player.on('error', () => owners.push((f.player as unknown as { activeLocSeek: unknown }).activeLocSeek !== null));
+  try {
+    f.a.failClosed(new Error('network lost')); await flush(512);
+    expect.soft(owners).toEqual([false]);
+    expect.soft(unsubscribe).not.toHaveBeenCalled(); expect.soft(cancel).not.toHaveBeenCalled();
+  } finally { await f.destroy(); }
+});
+
+for (const reenter of [false, true]) it(`commits terminal state before seek cleanup with reentrant destroy=${reenter}`, async () => {
+  const f = await landed(false, false, false), renderer = f.outputs[0]!.renderer;
+  const seen: { state: string; ticking: boolean }[] = [], closed = vi.fn(), errors = vi.fn();
+  f.player.on('session_closed', closed); f.player.on('error', errors);
+  let destruction: Promise<void> | undefined;
+  const original = renderer.destroy.bind(renderer);
+  // Observe the real loop owner from an application-owned renderer callback.
+  const internal = f.player as unknown as { tickInterval: unknown };
+  vi.spyOn(renderer, 'destroy').mockImplementation(() => {
+    seen.push({ state: f.player.state, ticking: internal.tickInterval !== null });
+    if (reenter) destruction = f.player.destroy();
+    original();
+  });
+  try {
+    await f.disconnect(); await flush(512); await destruction;
+    expect.soft(seen).toEqual([{ state: 'error', ticking: false }]);
+    expect.soft(errors).toHaveBeenCalledOnce(); expect.soft(closed).toHaveBeenCalledOnce();
   } finally { await f.destroy(); }
 });

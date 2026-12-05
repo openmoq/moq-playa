@@ -74,6 +74,11 @@ export class FrameAudioOutput implements AudioOutputLike {
     this.retainDeferred = retainDeferred; this.onPrepared = onPrepared;
   }
 
+  get audioContextPlaybackStats(): AudioOutputLike['audioContextPlaybackStats'] { return this.target.audioContextPlaybackStats; }
+  get runDryCount(): number | undefined { return this.target.runDryCount; }
+  get runDrySilenceMs(): number | undefined { return this.target.runDrySilenceMs; }
+  get scheduledDurationMs(): number | undefined { return this.target.scheduledDurationMs; }
+
   get retainedChunkCount(): number { return this.queue.length; }
   /** Deterministic retained PCM accounting (frames × channels × float32 bytes). */
   get retainedBytes(): number { return this.bytes; }

@@ -75,7 +75,7 @@ for (const boundary of ['refused-registration', 'stale-registration', 'reset-dra
       };
 
       const cancel = vi.fn(async () => publish());
-      const old = { draftVersion: 18, fetchCancel: cancel };
+      const old = { draftVersion: 18, session: { state: 'established' }, fetchCancel: cancel };
       p.connection = old;
       p.activeSubscriptions.set(10n, {
         trackName: 'target',

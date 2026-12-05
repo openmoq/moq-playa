@@ -128,6 +128,7 @@ for (const draft of [18, 22] as const) {
   });
   it(`draft${draft} local FETCH Object refusal keeps its writer and first-object context`, async () => {
     const f = await connected(draft);
+    f.conn.onFetch = () => {};
     try {
       f.transport.pushIncomingBidi().push(createControlCodec(draft).encode({ type: 'FETCH', requestId: 1n,
         fetch: { fetchType: 1, trackNamespace: [], trackName: bytes('76'), startLocation: { group: 0n, object: 0n }, endLocation: { group: 9n, object: 0n } }, parameters: new Map() }));

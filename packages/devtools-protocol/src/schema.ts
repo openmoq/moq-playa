@@ -1,5 +1,5 @@
 /** Small JSON readers. Object readers copy only declared fields. */
-export type Reader<T> = (value: unknown, path: string) => T;
+export type Reader<T> = (value: unknown, path: string, onOmission?: () => void) => T;
 export type Value<R extends Reader<unknown>> = ReturnType<R>;
 
 export class InvalidField extends Error {
@@ -51,9 +51,9 @@ export function nullable<T>(read: Reader<T>): Reader<T | null> {
 }
 
 export function array<T>(read: Reader<T>, max = 2048): Reader<readonly T[]> {
-  return (value, path) => {
+  return (value, path, onOmission) => {
     if (!Array.isArray(value) || value.length > max) throw new InvalidField(path, 'bounded array');
-    return value.map((item, index) => read(item, `${path}[${index}]`));
+    return value.map((item, index) => read(item, `${path}[${index}]`, onOmission));
   };
 }
 
@@ -64,10 +64,10 @@ export function record(value: unknown, path: string): Record<string, unknown> {
 
 export function object<const S extends Record<string, Reader<unknown>>>(shape: S):
 Reader<{ readonly [K in keyof S]: Value<S[K]> }> {
-  return (value, path) => {
+  return (value, path, onOmission) => {
     const source = record(value, path);
     const result: Record<string, unknown> = {};
-    for (const [key, read] of Object.entries(shape)) result[key] = read(source[key], `${path}.${key}`);
+    for (const [key, read] of Object.entries(shape)) result[key] = read(source[key], `${path}.${key}`, onOmission);
     return result as { readonly [K in keyof S]: Value<S[K]> };
   };
 }

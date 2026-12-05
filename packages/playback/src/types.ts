@@ -311,9 +311,8 @@ export interface PlaybackConfig {
 
     // ── Startup buffer ───────────────────────────────────────────
     /**
-     * QUIC handshake RTT in milliseconds. Used to classify network conditions
-     * and determine startup buffer depth. If not provided, defaults to
-     * conservative WAN parameters (8 frames / 300ms).
+     * Transport connection setup time in milliseconds (construction to ready),
+     * not a round-trip time sample. The pipeline does not read it.
      */
     readonly handshakeRttMs?: number;
 }
@@ -322,3 +321,6 @@ export interface PlaybackConfig {
 export type PlaybackInputDiscardReason = 'treated as a replay' | 'stale group' | 'decoder reset' | 'skipped'
     | 'track superseded' | 'buffer full' | 'buffer eviction' | 'backlog shed' | 'awaiting keyframe' | 'late frame' | 'decoder policy';
 export type PlaybackInputObserver = (input: object, reason: PlaybackInputDiscardReason) => void | Promise<void>;
+
+/** Instance lifetime wire-Object discard counts, once per Object, by its first discard reason. */
+export type PlaybackObjectDiscardCounts = Readonly<Record<PlaybackInputDiscardReason, number>>;

@@ -26,6 +26,12 @@ export interface TrackIdentity {
  * Manages track alias mappings for a session.
  */
 export class TrackAliasManager {
+  private _generation = 0;
+  private readonly ownerRevisions = new Map<bigint, number>();
+  /** @internal Changes only when alias membership changes. */
+  get generation(): number { return this._generation; }
+  /** @internal Scalar revision of this alias's owners; no owner collection escapes. */
+  ownerToken(alias: bigint): number | undefined { return this.ownerRevisions.get(alias); }
   /** Alias → Track mapping. §11.1: one alias MUST map to only one track. */
   private readonly aliasToTrack = new Map<bigint, TrackIdentity>();
 
@@ -90,12 +96,12 @@ export class TrackAliasManager {
 
   /** Add a request ID to an alias's owner set. */
   private addOwner(aliasNum: bigint, owner: bigint): void {
-    let owners = this.aliasToOwner.get(aliasNum);
-    if (!owners) {
-      owners = new Set<bigint>();
-      this.aliasToOwner.set(aliasNum, owners);
-    }
+    const previous = this.aliasToOwner.get(aliasNum);
+    if (previous?.has(owner)) return;
+    const owners = new Set(previous);
     owners.add(owner);
+    this.aliasToOwner.set(aliasNum, owners);
+    this.ownerRevisions.set(aliasNum, ++this._generation);
   }
 
   /**
@@ -113,13 +119,18 @@ export class TrackAliasManager {
     const aliasNum = alias as bigint;
     // Generation check: drop the mapping only once every owner has released it.
     if (owner !== undefined) {
-      const owners = this.aliasToOwner.get(aliasNum);
-      if (owners) {
+      const previous = this.aliasToOwner.get(aliasNum);
+      if (previous && !previous.has(owner)) return;
+      if (previous?.has(owner)) {
+        const owners = new Set(previous);
         owners.delete(owner);
+        this.aliasToOwner.set(aliasNum, owners);
+        this.ownerRevisions.set(aliasNum, ++this._generation);
         if (owners.size > 0) return; // other live owners remain — keep the mapping
       }
       // owners empty, or the alias had no owner tracking → fall through and drop.
     }
+    if (owner === undefined && this.aliasToOwner.has(aliasNum)) this._generation++;
     const track = this.aliasToTrack.get(aliasNum);
 
     if (track) {
@@ -132,6 +143,7 @@ export class TrackAliasManager {
       this.aliasToTrack.delete(aliasNum);
     }
     this.aliasToOwner.delete(aliasNum);
+    this.ownerRevisions.delete(aliasNum);
   }
 
   /**
@@ -173,9 +185,12 @@ export class TrackAliasManager {
     return this.aliasToTrack.has(alias as bigint);
   }
 
-  /** Request identities retaining this alias, without transferring ownership. */
+  /** @internal Read-only owner view; copy-on-write keeps it stable across membership changes. */
+  ownerView(alias: bigint): ReadonlySet<bigint> | undefined { return this.aliasToOwner.get(alias); }
+
+  /** Snapshot of request identities retaining this alias, without transferring ownership. */
   owners(alias: bigint): Iterable<bigint> {
-    return this.aliasToOwner.get(alias) ?? [];
+    return Array.from(this.aliasToOwner.get(alias) ?? []);
   }
 
   /**
@@ -201,6 +216,8 @@ export class TrackAliasManager {
    * Remove all track alias mappings.
    */
   clear(): void {
+    if (this.aliasToOwner.size > 0) this._generation++;
+    this.ownerRevisions.clear();
     this.aliasToTrack.clear();
     this.trackToAliases.clear();
     this.aliasToOwner.clear();

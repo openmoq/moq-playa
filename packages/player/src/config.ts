@@ -132,21 +132,14 @@ export interface ConnectionConfig {
   readonly connectionTimeoutMs?: number;
 
   /**
-   * Number of reconnection attempts before giving up. Default: 3.
-   * Set to 0 to disable automatic reconnection.
+   * Accepted for compatibility; has no effect. Default: 3.
    */
   readonly reconnectAttempts?: number;
 
-  /**
-   * Base delay in milliseconds between reconnection attempts. Default: 1_000.
-   */
+  /** Accepted for compatibility; has no effect. Default: 1_000. */
   readonly reconnectDelayMs?: number;
 
-  /**
-   * Backoff strategy for reconnection delays. Default: 'exponential'.
-   * - `'linear'`: delay = reconnectDelayMs * attempt
-   * - `'exponential'`: delay = reconnectDelayMs * 2^(attempt-1)
-   */
+  /** Accepted for compatibility; has no effect. Default: 'exponential'. */
   readonly reconnectBackoff?: 'linear' | 'exponential';
 
   /**

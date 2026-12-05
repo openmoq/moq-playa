@@ -270,8 +270,8 @@ it('publishes actual output counts separately from submission counts through the
     const initial = decodeMessage(replies[0]);
     if (!initial.ok || initial.message.kind !== 'snapshot') throw Error('Expected snapshot');
     const target = initial.message.target;
-    const sample = () => {
-      vi.advanceTimersByTime(250);
+    const sample = async () => {
+      await vi.advanceTimersByTimeAsync(1000);
       const replies = owner.request(encodeMessage({ channel: 'openmoq-devtools', version: PROTOCOL_VERSION, kind: 'snapshot.request', requestId: 'sample', target, scope: { kind: 'source' } }));
       for (const raw of replies) {
         const reply = decodeMessage(raw);
@@ -282,12 +282,12 @@ it('publishes actual output counts separately from submission counts through the
       throw Error('Expected sampled snapshot');
     };
     await f.send('audio'); await f.send('video'); f.tick();
-    const before = sample();
-    expect(before.find(f => f.kind === 'metric' && f.name === 'video_decode_submissions')).toMatchObject({ value: 1 });
+    const before = await sample();
+    expect(before.find(f => f.kind === 'stats_report')?.entries.find(e => e.type === 'video-playout')).toMatchObject({ framesDecoded: 1 });
     expect(before.find(f => f.kind === 'metric' && f.name === 'frames_decoded')).toMatchObject({ value: 0 });
     expect(before.find(f => f.kind === 'metric' && f.name === 'audio_outputs_decoded')).toMatchObject({ value: 0 });
-    f.flushNative(); const after = sample();
-    expect(after.find(f => f.kind === 'metric' && f.name === 'video_decode_submissions')).toMatchObject({ value: 1 });
+    f.flushNative(); const after = await sample();
+    expect(after.find(f => f.kind === 'stats_report')?.entries.find(e => e.type === 'video-playout')).toMatchObject({ framesDecoded: 1 });
     expect(after.find(f => f.kind === 'metric' && f.name === 'frames_decoded')).toMatchObject({ value: 1 });
     expect(after.find(f => f.kind === 'metric' && f.name === 'audio_outputs_decoded')).toMatchObject({ value: 1 });
   } finally { owner.close(); installed.dispose(); registry.dispose(); vi.useRealTimers(); await f.close(); }
