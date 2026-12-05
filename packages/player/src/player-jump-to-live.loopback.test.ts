@@ -19,7 +19,7 @@ async function fixture(threshold = 3000, isLive = true) {
   const f = await locSeekFixture(18, true, true, { isLive, audioOnly: true, playerConfig: { liveJumpThresholdMs: threshold } });
   const sync = (f.player as unknown as { syncController: SyncController }).syncController;
   const jumps: PlayerRecoveryAction[] = [];
-  f.player.on('recovery_action', event => { if (event.action.type === 'jump_to_live') jumps.push(event.action); });
+  f.player.on('recovery_action', event => { jumps.push(event.action); });
   let group = 10n;
   async function emit(atUs: number, sourceUs: number) {
     f.setNow(atUs);
@@ -37,10 +37,11 @@ it('jumps a backlog below the automatic threshold down to the cushion', async ()
   const t = await fixture();
   try {
     await t.emit(100_000, 0); await t.emit(1_200_000, 3_000_000);
-    const before = t.baseline();
+    const before = t.baseline(), actions = t.f.player.stats.recoveryActionCount;
     expect(t.f.player.jumpToLive()).toBe(true);
     expect(t.baseline()).toBe(before - 1_400_000);
-    expect(t.jumps).toEqual([{ type: 'jump_to_live', trigger: 'request', byMs: 1400 }]);
+    expect.soft(t.jumps).toEqual([]);
+    expect.soft(t.f.player.stats.recoveryActionCount).toBe(actions);
   } finally { await t.destroy(); }
 });
 
@@ -66,19 +67,22 @@ it('declines a jump shorter than the live buffer floor and makes one just past i
   const past = await fixture();
   try {
     await past.emit(100_000, 0); await past.emit(1_200_000, 2_110_000);
-    const before = past.baseline();
+    const before = past.baseline(), actions = past.f.player.stats.recoveryActionCount;
     expect(past.f.player.jumpToLive()).toBe(true);
     expect(past.baseline()).toBe(before - 510_000);
-    expect(past.jumps).toEqual([{ type: 'jump_to_live', trigger: 'request', byMs: 510 }]);
+    expect.soft(past.jumps).toEqual([]);
+    expect.soft(past.f.player.stats.recoveryActionCount).toBe(actions);
   } finally { await past.destroy(); }
 });
 
 it('jumps when the automatic jump is disabled', async () => {
   const t = await fixture(0);
   try {
+    const actions = t.f.player.stats.recoveryActionCount;
     await t.emit(100_000, 0); await t.emit(1_200_000, 3_000_000);
     expect(t.f.player.jumpToLive()).toBe(true);
-    expect(t.jumps).toEqual([{ type: 'jump_to_live', trigger: 'request', byMs: 1400 }]);
+    expect.soft(t.jumps).toEqual([]);
+    expect.soft(t.f.player.stats.recoveryActionCount).toBe(actions);
   } finally { await t.destroy(); }
 });
 
@@ -106,24 +110,38 @@ it('keeps the sustain on the automatic jump', async () => {
   } finally { await t.destroy(); }
 });
 
+it('counts and reports an automatic latency jump once', async () => {
+  const t = await fixture();
+  try {
+    await t.emit(100_000, 0); await t.emit(1_200_000, 6_000_000);
+    const actions = t.f.player.stats.recoveryActionCount, before = t.baseline();
+    await t.emit(2_300_000, 6_020_000);
+    expect(t.jumps).toEqual([{ type: 'jump_to_live', trigger: 'latency', byMs: Math.round((before - t.baseline()) / 1000) }]);
+    expect(t.f.player.stats.recoveryActionCount).toBe(actions + 1);
+    await t.emit(2_400_000, 6_040_000);
+    expect(t.jumps).toHaveLength(1);
+    expect(t.f.player.stats.recoveryActionCount).toBe(actions + 1);
+  } finally { await t.destroy(); }
+});
+
 async function mse(options: { live?: boolean; paused?: boolean; seeks?: boolean } = {}) {
   const f = await mseFixture(18, options.live ?? true, locations, { receiptClock: true, startPaused: options.paused ?? false });
   const seekToLiveEdge = vi.fn(() => options.seeks ?? true);
   f.source.seekToLiveEdge = seekToLiveEdge;
   f.source.onFirstFrame?.();
   const jumps: PlayerRecoveryAction[] = [];
-  f.player.on('recovery_action', event => { if (event.action.type === 'jump_to_live') jumps.push(event.action); });
+  f.player.on('recovery_action', event => { jumps.push(event.action); });
   return { f, seekToLiveEdge, jumps };
 }
 
-it('asks an MSE source to seek and reports the jump', async () => {
+it('asks an MSE source to seek without reporting recovery', async () => {
   const { f, seekToLiveEdge, jumps } = await mse();
   try {
     const actions = f.player.stats.recoveryActionCount;
     expect(f.player.jumpToLive()).toBe(true);
     expect(seekToLiveEdge).toHaveBeenCalledOnce();
-    expect(jumps).toEqual([{ type: 'jump_to_live', trigger: 'request' }]);
-    expect(f.player.stats.recoveryActionCount).toBe(actions + 1);
+    expect.soft(jumps).toEqual([]);
+    expect.soft(f.player.stats.recoveryActionCount).toBe(actions);
   } finally { await f.destroy(); }
 });
 

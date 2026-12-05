@@ -10871,15 +10871,13 @@ export class MoqtPlayer {
     if (!record || this.ownedSeekOutput) return false;
     if (media && !dispatcher) {
       if (media.seekToLiveEdge?.() !== true) return false;
-      this._stats.recordRecoveryAction();
-      this.emitter.emit('recovery_action', { type: 'recovery_action', action: { type: 'jump_to_live', trigger: 'request' } });
       return true;
     }
     const sync = this.syncController;
     if (media || !dispatcher || !sync?.hasReference) return false;
     const byUs = this.receivedAheadUs(record, sync) - LIVE_JUMP_CUSHION_US;
     if (this.livePlaybackRecord() !== record || byUs <= 0 || byUs < record.floorUs) return false;
-    this.jumpLiveLocBy(record, sync, dispatcher, byUs, this.clock.now(), 'request');
+    this.jumpLiveLocBy(record, sync, dispatcher, byUs, this.clock.now());
     return true;
   }
 
@@ -10895,7 +10893,10 @@ export class MoqtPlayer {
     if (now - record.since < LIVE_JUMP_SUSTAIN_US || now - this.lastLiveJumpUs < LIVE_JUMP_COOLDOWN_US) return;
     const byUs = ahead - LIVE_JUMP_CUSHION_US;
     if (byUs <= 0) return;
-    this.jumpLiveLocBy(record, sync, dispatcher, byUs, now, 'latency');
+    this.jumpLiveLocBy(record, sync, dispatcher, byUs, now);
+    this._stats.recordRecoveryAction();
+    this.emitter.emit('recovery_action', { type: 'recovery_action',
+      action: { type: 'jump_to_live', trigger: 'latency', byMs: Math.round(byUs / 1000) } });
   }
 
   private receivedAheadUs(record: NonNullable<MoqtPlayer['livePlaybackOwner']>, sync: SyncController): number {
@@ -10907,7 +10908,7 @@ export class MoqtPlayer {
   }
 
   private jumpLiveLocBy(record: NonNullable<MoqtPlayer['livePlaybackOwner']>, sync: SyncController,
-    dispatcher: CommandDispatcher, byUs: number, now: number, trigger: 'latency' | 'request'): void {
+    dispatcher: CommandDispatcher, byUs: number, now: number): void {
     sync.advanceReference(byUs);
     this.lateAudioDebtUs = Math.max(0, this.lateAudioDebtUs - byUs);
     this.lastLiveJumpUs = now;
@@ -10916,9 +10917,6 @@ export class MoqtPlayer {
     if (stallDurationMs !== undefined) this._stats.recordStallRecovered(stallDurationMs);
     // LOC audio is independently decodable; retire decodes carrying pre-jump render times.
     dispatcher.dispatch({ type: 'reset', mediaType: 'audio', reason: 'live latency jump' });
-    this._stats.recordRecoveryAction();
-    this.emitter.emit('recovery_action', { type: 'recovery_action',
-      action: { type: 'jump_to_live', trigger, byMs: Math.round(byUs / 1000) } });
   }
 
   private stopLiveCatchUp(): void {
