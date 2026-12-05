@@ -166,6 +166,12 @@ importers:
       '@openmoq/webtransport':
         specifier: workspace:*
         version: link:../webtransport
+      '@svta/cml-iso-bmff':
+        specifier: ^2.1.0
+        version: 2.1.0(@svta/cml-utils@1.8.0)
+      '@svta/cml-utils':
+        specifier: ^1.8.0
+        version: 1.8.0
 
   packages/compat-browser:
     dependencies:
@@ -266,7 +272,14 @@ importers:
         specifier: workspace:*
         version: link:../transport
 
-  packages/locmaf: {}
+  packages/locmaf:
+    dependencies:
+      '@svta/cml-iso-bmff':
+        specifier: ^2.1.0
+        version: 2.1.0(@svta/cml-utils@1.8.0)
+      '@svta/cml-utils':
+        specifier: ^1.8.0
+        version: 1.8.0
 
   packages/msf:
     dependencies:
@@ -675,6 +688,16 @@ packages:
     resolution: {integrity: sha512-2HRCml6OztYXyJXAvdDXPKcawukWY2GpR5/nxKp4iBgiO3wcoEGkAaqctIbZcNB6KlUQBIqt8VYkNSj2397EfA==}
     cpu: [x64]
     os: [win32]
+
+  '@svta/cml-iso-bmff@2.1.0':
+    resolution: {integrity: sha512-Rpl14q6MFInxOsKvWnkHMcSMzVZiS+Kk5X2mui/1TJaiv/izYm+8rT3oQ1g1w7Evzmg5nq0QOkfO0TxTrYBDEw==}
+    engines: {node: '>=20'}
+    peerDependencies:
+      '@svta/cml-utils': ^1.8.0
+
+  '@svta/cml-utils@1.8.0':
+    resolution: {integrity: sha512-BCY/hP8oGrMB5nCDVGA0Pzs5Dek2uwEdhW+9YW8F1YWvIEg1B8xstAMhd64R+BEW71yD81mImF5DA1NcleClJA==}
+    engines: {node: '>=20'}
 
   '@types/chai@5.2.3':
     resolution: {integrity: sha512-Mw558oeA9fFbv65/y4mHtXDs9bPnFMZAL/jxdPFUpOHHIXX91mcgEHbS5Lahr+pwZFR8A7GQleRWeI6cGFC2UA==}
@@ -1562,6 +1585,12 @@ snapshots:
 
   '@rollup/rollup-win32-x64-msvc@4.59.0':
     optional: true
+
+  '@svta/cml-iso-bmff@2.1.0(@svta/cml-utils@1.8.0)':
+    dependencies:
+      '@svta/cml-utils': 1.8.0
+
+  '@svta/cml-utils@1.8.0': {}
 
   '@types/chai@5.2.3':
     dependencies:
