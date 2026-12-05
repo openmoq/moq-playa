@@ -463,6 +463,8 @@ export interface MediaSeekResource {
  * @see draft-ietf-moq-cmsf-00 §3.5.1 (packaging: "cmaf" in catalog)
  */
 export interface MediaSourceLike extends VideoPlayoutCounters {
+  /** Whether startup is held before playback; omission means not pending. */
+  isStartupPending?(): boolean;
   /** Drop display history for a viewer pause or seek; preserve totals. Recovery is not a break.
    * Omit when display intervals are not measured. */
   breakVideoContinuity?(): void;

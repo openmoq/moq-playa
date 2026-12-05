@@ -11048,6 +11048,11 @@ export class MoqtPlayer {
   private recordVideoDeliveryPoint(owner: NonNullable<MoqtPlayer['videoDeliveryLag']>['owner'],
     sourceTimeUs: bigint, timescale: bigint | null, placementToken?: object): void {
     if (!this.sameVideoMeasurementOwner(owner, this.videoLagOwner())) return;
+    // Startup delivery does not describe the playing rendition.
+    if (!owner.pipeline && owner.source?.isStartupPending?.()) {
+      this.videoDeliveryLag = null;
+      return;
+    }
     // Local consumer admission follows transforms, assembly and public callbacks.
     // The trend can include application work; it is not isolated wire delay.
     const now = this.clock.now();
@@ -11107,6 +11112,10 @@ export class MoqtPlayer {
   }
 
   private evaluateBandwidthAdaptation(): void {
+    if (!this.videoPipeline && this.mediaSource?.isStartupPending?.()) {
+      this.videoDeliveryLag = null;
+      return;
+    }
     if (!this.bufferAbrController || !this.qualityController || !this.connection
         || this.state !== PlayerState.PLAYING || this.playbackIntent !== true) return;
     const connection = this.connection, controller = this.qualityController, selection = this._selection;
@@ -11116,6 +11125,7 @@ export class MoqtPlayer {
     const live = () => !this._destroyed && this.state === PlayerState.PLAYING && this.playbackIntent === true
       && this.connection === connection && connection.session?.state === SessionState.ESTABLISHED
       && this.qualityController === controller && controller.isAutoQuality && controller.currentVideoTrack === track
+      && (pipeline || !source?.isStartupPending?.())
       && this._selection === selection && this.videoPipeline === pipeline && this.mediaSource === source
       && this.bufferAbrController === abr && this.subscriptionManager === manager
       && manager?.mediaInputGeneration === generation && this.videoMeasurementMode === mode
@@ -14253,6 +14263,7 @@ export class MoqtPlayer {
         // first keyframe. Rapid cascading (4 switches in <2s) means no
         // track ever gets a chance to deliver — changeType() keeps wiping
         // the decoder before data arrives.
+        if (this.mediaSource?.isStartupPending?.()) return;
         if (this.pendingVideoSwitch || this.switchInProgress || this.mediaSelection || this.seekIsPreparing()) return;
 
         // Emergency downshift: non-mutating peek, deferred commit.

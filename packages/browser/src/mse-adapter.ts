@@ -1142,6 +1142,10 @@ export class MseMediaSource implements MediaSourceLike {
     }
   }
 
+  isStartupPending(): boolean {
+    return !this.playTriggered || (this.seekResource !== null && !this.seekResource.released);
+  }
+
   // ─── MediaSourceLike ───────────────────────────────────────────
 
   /** Fresh native resource; source-clock policy belongs to the caller. */

@@ -14,7 +14,7 @@ const namespace = ['live', 'cmaf-trend'];
 const refs = { catalog: {namespace, name:'catalog'}, high: {namespace, name:'video-high'}, low: {namespace, name:'video-low'} };
 const scale = 90_000n, origin = 9_000_000n, step = 40_000;
 
-async function fixture(options: { bufferUs?: number; manual?: boolean; finite?: boolean; unknownTiming?: boolean; draft?:16|18|22; originTicks?:bigint } = {}) {
+async function fixture(options: { startupPending?: boolean; bufferUs?: number; manual?: boolean; finite?: boolean; unknownTiming?: boolean; draft?:16|18|22; originTicks?:bigint } = {}) {
   const wire = audioPeer(options.draft ?? 18), errors: PlayerError[] = [], appends: Array<{name:string|undefined; dts:bigint}> = [];
   const published = new Map<string,{group:bigint;object:bigint}>();
   wire.server.setLargestLocationProvider(id => {
@@ -24,6 +24,7 @@ async function fixture(options: { bufferUs?: number; manual?: boolean; finite?: 
   const init = videoInit(), context = parseLocmafTrackContext(init);
   let now=1_000_000, next=0, fed=false, firstFrame=false, buffer:number|null=options.bufferUs ?? 300_000;
   let assembler:CmafAssembler, appendEffect:(()=>void)|undefined;
+  let startupPending = options.startupPending ?? false;
   const source: MediaSourceLike = {
     attached:true, initialize(){},
     appendChunk(_kind, bytes, name) {
@@ -37,6 +38,7 @@ async function fixture(options: { bufferUs?: number; manual?: boolean; finite?: 
     reset(){},endOfStream(){},destroy(){},mediaElement:null,
     onFirstFrame:null,onError:null,onStall:null,
   };
+  if (options.startupPending !== undefined) source.isStartupPending = () => startupPending;
   const catalog = new TextEncoder().encode(JSON.stringify({version:'1',
     initDataList:[{id:'header',type:'inline',data:Buffer.from(init).toString('base64')}],
     tracks:[{name:refs.high.name,bitrate:600_000},{name:refs.low.name,bitrate:150_000}].map(track=>({
@@ -76,6 +78,7 @@ async function fixture(options: { bufferUs?: number; manual?: boolean; finite?: 
   async function feed(count:number,lag:(index:number)=>number=()=>20_000,tick=true){for(let i=0;i<count;i++)await send(lag(next),0n,tick);}
   return {player,wire,errors,appends,source,feed,send,
     lowerRequests:()=>wire.requests.filter(row=>row.name===refs.low.name),
+    releaseStartup(){startupPending=false;},
     setBuffer(value:number|null){buffer=value;},
     get assembler(){return assembler;},
     onAppend(effect:()=>void){appendEffect=effect;},
@@ -261,5 +264,80 @@ describe('CMAF placement callback ownership', () => {
     } finally {
       await f.destroy();
     }
+  });
+});
+
+describe('startup adaptation with a modeled media source', () => {
+  it('defers a rising delivery trend until fresh evidence after release', async () => {
+    const f = await fixture({ startupPending: true, bufferUs: 2_000_000 });
+    try {
+      await f.feed(40);
+      await f.feed(50, i => 20_000 + (i - 40) * 20_000);
+      expect(f.lowerRequests()).toEqual([]);
+      expect(f.errors).toEqual([]);
+      f.releaseStartup();
+      await f.tick();
+      expect(f.lowerRequests()).toEqual([]);
+      await f.feed(40, () => 1_000_000);
+      await f.feed(50, i => 1_000_000 + (i - 130) * 20_000);
+      expect(f.lowerRequests()).toHaveLength(1);
+      await f.commitLower();
+      expect(f.errors).toEqual([]);
+    } finally { await f.destroy(); }
+  });
+
+  it('discards rising lag admitted between ticks during the hold', async () => {
+    const f = await fixture({ startupPending: true, bufferUs: 2_000_000 });
+    try {
+      await f.feed(40, () => 20_000, false);
+      await f.feed(50, i => 20_000 + (i - 40) * 20_000, false);
+      f.releaseStartup();
+      await f.tick();
+      expect(f.lowerRequests()).toEqual([]);
+      expect(f.errors).toEqual([]);
+    } finally { await f.destroy(); }
+  });
+
+  it('defers an empty-buffer downshift until release', async () => {
+    const f = await fixture({ startupPending: true, bufferUs: 0 });
+    try {
+      await f.feed(40);
+      expect(f.lowerRequests()).toEqual([]);
+      f.releaseStartup();
+      await f.tick();
+      expect(f.lowerRequests()).toHaveLength(1);
+      await f.commitLower();
+      expect(f.errors).toEqual([]);
+    } finally { await f.destroy(); }
+  });
+
+  it('gates the stall callback until release', async () => {
+    const f = await fixture({ startupPending: true, bufferUs: 2_000_000 });
+    try {
+      await f.feed(40);
+      // Invoke the callback directly: owned seek startup suppresses native waiting.
+      f.source.onStall!(1000);
+      await flush(128);
+      expect(f.lowerRequests()).toEqual([]);
+      f.releaseStartup();
+      f.source.onStall!(1000);
+      await flush(128);
+      expect(f.lowerRequests()).toHaveLength(1);
+      await f.commitLower();
+      expect(f.errors).toEqual([]);
+    } finally { await f.destroy(); }
+  });
+
+  it('allows a manual selection during the hold', async () => {
+    const f = await fixture({ startupPending: true, bufferUs: 2_000_000 });
+    try {
+      await f.feed(40);
+      const selected = f.player.selectVideoTrack(refs.low);
+      await flush(128);
+      expect(f.lowerRequests()).toHaveLength(1);
+      await f.commitLower();
+      await selected;
+      expect(f.errors).toEqual([]);
+    } finally { await f.destroy(); }
   });
 });

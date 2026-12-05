@@ -603,3 +603,32 @@ it.each(['missing', 'throwing'] as const)('leaves native totals absent until a s
   expect(adapter.cumulativeTotalVideoFrames).toBe(0);
   Object.defineProperty(video, 'getVideoPlaybackQuality', { configurable: true, value: read });
 });
+
+
+describe('startup pending with modeled native buffers', () => {
+  it('holds ordinary live startup until element playback starts', async () => {
+    const { adapter, video } = fixture();
+    adapter.initialize(config);
+    const native = sources.at(-1)!;
+    native.open(); await settle();
+    expect(adapter.isStartupPending()).toBe(true);
+    coverage(video, native);
+    adapter.resumePlayback(); await settle();
+    expect(video.paused).toBe(false);
+    expect(adapter.isStartupPending()).toBe(false);
+  });
+
+  it('holds a seek resource until release, including after playback has started', async () => {
+    const { adapter, video } = fixture();
+    const resource = adapter.beginSeek({});
+    const native = await initialized(resource);
+    coverage(video, native); await resource.position(0);
+    expect(adapter.isStartupPending()).toBe(true);
+    resource.setPlaybackIntent(true); await settle();
+    expect(adapter.isStartupPending()).toBe(false);
+    resource.setPlaybackIntent(false);
+    expect(adapter.isStartupPending()).toBe(true);
+    resource.setPlaybackIntent(true); await settle();
+    expect(adapter.isStartupPending()).toBe(false);
+  });
+});
