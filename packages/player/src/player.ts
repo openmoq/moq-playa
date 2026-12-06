@@ -216,6 +216,7 @@ const CATALOG_FILL = CURRENT_GROUP_FILL;
 
 /** Max time (ms) to wait for a keyframe during make-before-break switch. */
 const SWITCH_STAGING_TIMEOUT_MS = 3_000;
+const SWITCH_WARM_TIMEOUT_MS = 10_000;
 /** Leave a wall-clock reserve before prepared historical video exhausts its native coast. */
 const HISTORICAL_SWITCH_RESERVE_MS = 100;
 
@@ -1614,6 +1615,10 @@ export class MoqtPlayer {
     newSourceKey?: string;
     /** History retrieval failed; the target restarts on its next independent live Object. */
     liveRestart?: boolean;
+    warmCapMs?: number; // Retained subscription lifetime across turns; clamps staging only.
+    turnDeadlineMs?: number; // This turn's ordinary deadline, before the warm cap.
+    warmed?: boolean;
+    yielded?: boolean;
     newRequestId: bigint | null;
     newTrackPackaging: TrackPackaging;
     targetTrack: CatalogTrack;
@@ -1633,6 +1638,9 @@ export class MoqtPlayer {
     /** ABR direction — set by ABR/recovery paths for deferred commit. */
     abrAction?: 'downshift' | 'upshift';
   } | null = null;
+
+  /** Present only during the synchronous automatic decision at a turn boundary. */
+  private warmVideoSwitch: MoqtPlayer['pendingVideoSwitch'] = null;
 
   /**
    * Staging buffer for new-track objects during make-before-break switch.
@@ -2202,6 +2210,10 @@ export class MoqtPlayer {
   /** Release a request's routing only on the session that created it. */
   private retireMediaSubscription(requestId: bigint, conn: MoqtConnection) {
     if (conn !== this.connection) return undefined;
+    const warm = this.warmVideoSwitch;
+    if (warm?.connection === conn && warm.newRequestId === requestId) {
+      this.warmVideoSwitch = null;
+    }
     this.pendingMediaTerminals.get(conn)?.get(requestId)?.releaseEnd();
     this.pendingMediaTerminals.get(conn)?.delete(requestId);
     const ownerSubscription = this.activeSubscriptions.get(requestId);
@@ -3009,6 +3021,7 @@ export class MoqtPlayer {
    * Manual selections remain available.
    */
   setAutoQuality(enabled: boolean): void {
+    if (!enabled) this.retireWarmVideoSwitch();
     if (!this.qualityController) return;
     if (this.qualityController.isAutoQuality !== enabled) this.retireVideoMeasurement();
     if (enabled) {
@@ -3954,9 +3967,24 @@ export class MoqtPlayer {
       throw new Error('Media adapters cannot distinguish same-name video tracks across namespaces');
     }
 
+    const warm = this.warmVideoSwitch;
+    if (warm) {
+      if (reason === 'bandwidth' && this.initKey(warm.targetTrack) === targetKey && this.adoptWarmVideoSwitch(reason, abrAction)) {
+        return;
+      }
+      this.retireWarmVideoSwitch();
+      if (reason === 'bandwidth' && this.initKey(warm.targetTrack) === targetKey && performance.now() >= warm.warmCapMs!
+          && this.clock.now() - this.lastAbrSwitchFailureUs < MoqtPlayer.ABR_SWITCH_FAILURE_HOLDOFF_US) return;
+    }
     const pending = this.pendingVideoSwitch;
     if (pending && this.initKey(pending.targetTrack) === targetKey && pending.phase !== 'restoring') {
-      if (reason === 'manual') this.qualityController?.lockManual();
+      if (reason === 'manual') {
+        this.qualityController?.lockManual();
+        if (pending.warmCapMs !== undefined) {
+          this.makeVideoSwitchManual(pending);
+          this.armVideoSwitchTimeout(pending, undefined, true, pending.turnDeadlineMs);
+        }
+      }
       return;
     }
     if (this.switchInProgress || this.pendingRetypes.size > 0) {
@@ -4113,6 +4141,9 @@ export class MoqtPlayer {
           throw automaticWithdrawal;
         }
         sw.newRequestId = id;
+        if ((automatic || reason === 'recovery') && abrAction === 'downshift' && this.usesMse(sw.newTrackPackaging) && prefixStart) {
+          sw.warmCapMs = performance.now() + SWITCH_WARM_TIMEOUT_MS;
+        }
         sw.phase = 'staging';
         this.armVideoSwitchTimeout(sw, SWITCH_STAGING_TIMEOUT_MS, true);
         this.pendingAliasBinds.add(id);
@@ -4173,12 +4204,13 @@ export class MoqtPlayer {
     }
   }
 
-  private armVideoSwitchTimeout(sw: NonNullable<MoqtPlayer['pendingVideoSwitch']>, ms = SWITCH_STAGING_TIMEOUT_MS, replace = false): void {
+  private armVideoSwitchTimeout(sw: NonNullable<MoqtPlayer['pendingVideoSwitch']>, ms = SWITCH_STAGING_TIMEOUT_MS, replace = false, turnDeadlineMs = performance.now() + ms): void {
     if (this.switchStagingTimeout !== null) {
       if (!replace) return;
       clearTimeout(this.switchStagingTimeout);
     }
-    const delayMs = Math.min(ms, 0x7fffffff);
+    sw.turnDeadlineMs = turnDeadlineMs;
+    const delayMs = Math.min(Math.max(0, turnDeadlineMs - performance.now()), 0x7fffffff, sw.warmed && sw.phase === 'staging' ? Math.max(0, sw.warmCapMs! - performance.now()) : Infinity);
     // A historical attempt retains its absolute preparation budget as coast tightens it.
     if (sw.oldRequestId === null) {
       sw.deadlineMs = performance.now() + delayMs;
@@ -4191,9 +4223,69 @@ export class MoqtPlayer {
       if (this.pendingRetypes.get('video')?.owner === sw) {
         this.failCatalogPlayback(createPlayerError('fatal', 'player', PlayerErrorCode.CMAF_INIT_INVALID,
           'Video reconfiguration did not settle before its deadline'));
-      } else this.abortPendingVideoSwitch(sw, new Error('Video switch deadline elapsed without a usable target'));
+      } else if (!this.yieldWarmVideoSwitch(sw)) {
+        if (sw.warmCapMs !== undefined) this.lastAbrSwitchFailureUs = this.clock.now();
+        this.abortPendingVideoSwitch(sw, new Error('Video switch deadline elapsed without a usable target'));
+      }
     }, delayMs);
     this.switchStagingTimeout = timer;
+  }
+
+  private yieldWarmVideoSwitch(sw: NonNullable<MoqtPlayer['pendingVideoSwitch']>): boolean {
+    const subscription = sw.newRequestId === null ? undefined : this.activeSubscriptions.get(sw.newRequestId);
+    if (!sw.liveRestart || sw.phase !== 'staging' || (sw.reason !== 'bandwidth' && sw.reason !== 'recovery') || sw.abrAction !== 'downshift'
+        || sw.warmCapMs === undefined || performance.now() >= sw.warmCapMs || sw.stagedObjects !== 0
+        || subscription?.trackAlias == null || this.pendingAliasBinds.has(sw.newRequestId!)
+        || !this.switchIsCurrent(sw) || this.playbackIntent !== true
+        || sw.reason === 'bandwidth' && !this.qualityController?.isAutoQuality) return false;
+    const head = subscription && this.warmMediaOwners.get(subscription)?.head;
+    if (head?.state !== 'fallback' || head.retainedObjects !== 0) return false;
+    const held = { ...sw, warmed: true };
+    sw.yielded = true;
+    sw.requestReleased = true; // Ownership passes to the held subscription before settling the attempt.
+    const superseded = this.starvedDuringSwitch !== null || this.pendingGoaway !== null;
+    this.discardPendingVideoSwitch(sw, new Error('Video switch yielded its subscription'), true);
+    this.warmVideoSwitch = held;
+    if (!superseded) this.checkBandwidthAdaptation();
+    this.retireWarmVideoSwitch();
+    return true;
+  }
+
+  private adoptWarmVideoSwitch(reason: string, abrAction?: 'downshift' | 'upshift'): boolean {
+    const prior = this.warmVideoSwitch;
+    if (!prior) return false;
+    if (performance.now() >= prior.warmCapMs!) { this.retireWarmVideoSwitch(true); return false; }
+    if (this.pendingVideoSwitch || this.switchInProgress || this.currentMigration || this.mediaSelection
+        || this.catalogReselection || this.pendingRetypes.size > 0 || this.state !== PlayerState.PLAYING
+        || this.seekIsPreparing() || this._destroyed || this.isTerminalState() || this.playbackIntent !== true
+        || this.connection !== prior.connection || this.bootstrapGeneration !== prior.generation
+        || this.mediaSource !== prior.mediaSource || this._catalogState !== prior.catalog) { this.retireWarmVideoSwitch(); return false; }
+    this.warmVideoSwitch = null;
+    let settle!: () => void;
+    const done = new Promise<void>(resolve => { settle = resolve; });
+    const sw = { ...prior, reason, done, settle };
+    if (abrAction === undefined) delete sw.abrAction; else sw.abrAction = abrAction;
+    this.pendingVideoSwitch = sw;
+    this.armVideoSwitchTimeout(sw, SWITCH_STAGING_TIMEOUT_MS, true);
+    return true;
+  }
+
+  private makeVideoSwitchManual(sw: NonNullable<MoqtPlayer['pendingVideoSwitch']>): void {
+    sw.reason = 'manual';
+    delete sw.warmed;
+    delete sw.warmCapMs;
+    delete sw.abrAction;
+  }
+
+  private retireWarmVideoSwitch(timeout = false): void {
+    const held = this.warmVideoSwitch;
+    if (!held) return;
+    this.warmVideoSwitch = null;
+    this.retireVideoSwitchTarget(held);
+    if (timeout && !this._destroyed && !this.isTerminalState()) {
+      this.lastAbrSwitchFailureUs = this.clock.now();
+      this.reportVideoSwitchFailure(held, new Error('Video switch deadline elapsed without a usable target'));
+    }
   }
 
   private admitVideoSwitchObject(sw: NonNullable<MoqtPlayer['pendingVideoSwitch']>, bytes: number, samples = 0): boolean {
@@ -4214,6 +4306,7 @@ export class MoqtPlayer {
       work.then(value => ({ value })),
       sw.done.then(() => null),
     ]);
+    if (result === null && sw.yielded) return undefined;
     if (result === null && sw.phase !== 'committed') throw sw.failure ?? new Error('Video switch retired');
     return result === null ? undefined : result.value;
   }
@@ -4624,7 +4717,7 @@ export class MoqtPlayer {
    * discarded; an error event surfaces to the application.
    */
   private discardPendingVideoSwitch(
-    sw: NonNullable<MoqtPlayer['pendingVideoSwitch']>, cause: Error,
+    sw: NonNullable<MoqtPlayer['pendingVideoSwitch']>, cause: Error, quiet = sw.warmed === true,
   ): boolean {
     if (sw.phase === 'retired' || sw.phase === 'committed') return false;
     this.resumeStarvationAfterSwitch();
@@ -4643,7 +4736,7 @@ export class MoqtPlayer {
     }
     this.discardLocStaging('track superseded');
     this.discardCmafStaging('track superseded');
-    if (!this._destroyed && !this.isTerminalState()) this.emitQualityEvent('quality_switch_failed', {
+    if (!quiet && !this._destroyed && !this.isTerminalState()) this.emitQualityEvent('quality_switch_failed', {
       type: 'quality_switch_failed', fromTrackName: sw.oldTrackName, toTrackName: sw.newTrackName,
       reason: sw.reason, error: cause,
     });
@@ -4661,7 +4754,14 @@ export class MoqtPlayer {
       this.discardCmafStaging('track superseded');
       return;
     }
-    if (!this.discardPendingVideoSwitch(sw, cause) || this._destroyed || this.isTerminalState()) return;
+    if (!this.discardPendingVideoSwitch(sw, cause, false) || this._destroyed || this.isTerminalState()) return;
+    this.reportVideoSwitchFailure(sw, cause, false);
+  }
+
+  private reportVideoSwitchFailure(sw: NonNullable<MoqtPlayer['pendingVideoSwitch']>, cause: Error, quality = true): void {
+    if (quality) this.emitQualityEvent('quality_switch_failed', {
+      type: 'quality_switch_failed', fromTrackName: sw.oldTrackName, toTrackName: sw.newTrackName, reason: sw.reason, error: cause,
+    });
     this.emitError(createPlayerError(
       'degraded', 'decoder', PlayerErrorCode.VIDEO_DECODE_ERROR,
       `Track switch to "${sw.newTrackName}" failed: ${cause.message}`,
@@ -5897,6 +5997,8 @@ export class MoqtPlayer {
    * @see draft-ietf-moq-transport-16 §9.2.2.8 (FORWARD parameter)
    */
   pause(): void {
+    this.retireWarmVideoSwitch();
+    if (this.pendingVideoSwitch?.warmed) this.discardPendingVideoSwitch(this.pendingVideoSwitch, new Error('Playback paused'), true);
     this.log.info('pause()');
     // Same transaction shape as play(): validate, commit everything, announce
     // last. See play() for why the announcement cannot come earlier.
@@ -5996,6 +6098,7 @@ export class MoqtPlayer {
    * @see draft-ietf-moq-msf-01 §7.2 (Timeline dependency coverage)
    */
   async seek(timeMs: number): Promise<void> {
+    this.retireWarmVideoSwitch();
     this.livePlaybackOwner = null;
     this.stopLiveCatchUp();
     if (!Number.isFinite(timeMs) || timeMs < 0) {
@@ -6195,6 +6298,7 @@ export class MoqtPlayer {
     target?: string,
     pending?: PendingGoaway,
   ): Promise<void> {
+    this.retireWarmVideoSwitch();
     if (this._destroyed) throw new Error('Cannot migrate: player is destroyed');
     if (this.isTerminalState()) throw new Error('Cannot migrate: playback has terminated');
     if (this.currentMigration) throw new Error('Cannot migrate: a migration is already in progress');
@@ -6612,6 +6716,7 @@ export class MoqtPlayer {
 
   /** Prepare a presentation on this session and publish its outputs in one adoption. */
   async selectMedia(selection: SelectionConfig, options?: MediaSelectionOptions): Promise<void> {
+    this.retireWarmVideoSwitch();
     if (this._destroyed || this.isTerminalState() || !this.connection || !this.subscriptionManager || !this._catalogState) {
       throw new Error('Cannot select media: playback is not accepting selections');
     }
@@ -10536,6 +10641,7 @@ export class MoqtPlayer {
       attempt(() => this.rejectPendingCatalogFetches(error.message));
     }
     attempt(() => { this.catalogReselection?.cancel(); this.catalogReselection = null; });
+    attempt(() => this.retireWarmVideoSwitch());
     if (this.pendingVideoSwitch) attempt(() => this.discardPendingVideoSwitch(this.pendingVideoSwitch!, new Error(error.message)));
     this.pendingGoaway = null;
     if (this.mediaSelection) attempt(() => this.failMediaSelection(this.mediaSelection!, new Error('Playback failed during audio selection')));
@@ -11132,8 +11238,12 @@ export class MoqtPlayer {
   private checkBandwidthAdaptation(): void {
     if (this.evaluatingBandwidth) return;
     this.evaluatingBandwidth = true;
+    const warm = this.warmVideoSwitch;
     try { this.evaluateBandwidthAdaptation(); }
-    finally { this.evaluatingBandwidth = false; }
+    finally {
+      this.evaluatingBandwidth = false;
+      if (warm && this.warmVideoSwitch === warm) this.retireWarmVideoSwitch();
+    }
   }
 
   private evaluateBandwidthAdaptation(): void {
@@ -11257,8 +11367,10 @@ export class MoqtPlayer {
     if (newTrack && (!playingLocSeek && !(this.subscribedTrack('video') ?? this.historicalOutputTrack('video'))
         || this.clock.now() - this.lastAbrSwitchFailureUs < MoqtPlayer.ABR_SWITCH_FAILURE_HOLDOFF_US)) return;
     if (newTrack) {
+      if (this.warmVideoSwitch && this.initKey(this.warmVideoSwitch.targetTrack) === this.initKey(newTrack)
+          && performance.now() >= this.warmVideoSwitch.warmCapMs!) { this.retireWarmVideoSwitch(true); return; }
       const nowUs = this.clock.now();
-      if (!live()) return;
+      if (!live() || nowUs - this.lastAbrSwitchFailureUs < MoqtPlayer.ABR_SWITCH_FAILURE_HOLDOFF_US) return;
       const verb = isDown ? 'downshift' : 'upshift';
       if (lag) this.log.warn('Video delivery trend +%.0fms and rising → downshift to %s', lag.excessUs / 1000, newTrack.name);
       else this.log.warn('Buffer %.1fs, BW %.0fkbps → %s to %s',
@@ -11313,6 +11425,7 @@ export class MoqtPlayer {
     this.sampleKeyframes(this.videoPipeline);
     for (const graph of this.locDiagnosticGraphs()) this.sampleKeyframes(graph.pipelines.videoPipeline);
     this._destroyed = true;
+    this.retireWarmVideoSwitch();
     this.freezeDiagnostics();
     this.catalogReselection?.cancel(); this.catalogReselection = null;
     this.stopLiveCatchUp();
@@ -13252,6 +13365,16 @@ export class MoqtPlayer {
         ? BigInt((msg as { trackAlias: bigint | number }).trackAlias) : null;
       this.settleParkedOwnership(answeredReqId, boundAlias, conn);
     }
+    const warm = this.pendingVideoSwitch?.warmed ? this.pendingVideoSwitch : null;
+    if (warm?.connection === conn && (msg.type === 'REQUEST_ERROR' || msg.type === 'PUBLISH_DONE')
+        && warm.newRequestId === BigInt(msg.requestId)) {
+      if (msg.type === 'REQUEST_ERROR') this.refusedVideoTargets.set(this.initKey(warm.targetTrack), performance.now() + SWITCH_STAGING_TIMEOUT_MS);
+      warm.requestReleased = true; // The peer-ended request needs only local routing cleanup.
+      this.clearLocmafDecoderForRequest(BigInt(msg.requestId));
+      this.discardPendingVideoSwitch(warm, new Error('Switch target ended'), true);
+      this.retireMediaSubscription(BigInt(msg.requestId), conn);
+      return;
+    }
     const completedSub = msg.type === 'PUBLISH_DONE'
       ? this.activeSubscriptions.get(BigInt(msg.requestId)) : undefined;
     const completedTrack = completedSub === undefined ? undefined : this.catalogTrackFor(
@@ -14074,6 +14197,7 @@ export class MoqtPlayer {
         if (!ownsCommands()) return;
         if (this.stateMachine.state === PlayerState.ERROR) return;
         if (error.name === 'MediaGapUnrecoverableError') {
+          this.retireWarmVideoSwitch();
           const selected = this._selection.video;
           const track = selected && this.catalogTrackFor(selected.name, selected.namespaceFields, 'video');
           if (track?.isLive === true && this.config.subscriptionFilter === undefined
@@ -14308,6 +14432,7 @@ export class MoqtPlayer {
       // Surface it as stats + a typed public event (apps subscribe to the
       // player event; the adapter slot has exactly one owner — this one).
       this.mediaSource.onGapJump = (info) => {
+        this.retireWarmVideoSwitch();
         this._stats.recordGapJump();
         this.log.warn(
           'MSE gap-jump: skipped %ss hole %ss -> %ss (waited %sms)',
