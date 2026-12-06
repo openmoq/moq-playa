@@ -564,6 +564,7 @@ export class MseMediaSource implements MediaSourceLike {
       this.disarmGap();
       this.clearVideoHoleEvidence(); this.handleWatchdogSeeked(); this.wedgeLastQuality = null;
       this.wedgeLastTime = null; this.wedgeFrozenSinceMs = null;
+      this.clearAdvancingWedgeState();
       this.gapStallEpisode = false;
       this.retireGapLanding();
       this.cancelStartup();
@@ -818,6 +819,8 @@ export class MseMediaSource implements MediaSourceLike {
   private static readonly WEDGE_RETRY_MS = 150;
   /** The current episode began as an advancing video stall. */
   private wedgeAdvancingStall = false;
+  private wedgeClockMoving = false;
+  private wedgeNudgedHole: typeof this.wedgeVideoHole = null;
   /** The witnessed narrow hole the clock ran past on audio with video frames
    * flat, though too little video was ahead to call it an advancing stall. */
   private wedgeCarriedHole: typeof this.wedgeVideoHole = null;
@@ -1017,6 +1020,7 @@ export class MseMediaSource implements MediaSourceLike {
   private frameIntervals: VideoFrameIntervals | undefined;
   private frameCallback: number | undefined;
   private presentedFrames: number | undefined;
+  private lastPresentedMediaTime: number | undefined;
   get freezeCount(): number | undefined { return this.frameIntervals?.freezeCount; }
   get totalFreezesDuration(): number | undefined { return this.frameIntervals?.totalFreezesDuration; }
   get pauseCount(): number | undefined { return this.frameIntervals?.pauseCount; }
@@ -1025,11 +1029,19 @@ export class MseMediaSource implements MediaSourceLike {
   breakVideoContinuity(): void {
     this.frameIntervals?.breakContinuity();
     this.presentedFrames = undefined;
+    this.clearAdvancingWedgeState();
+  }
+
+  private clearAdvancingWedgeState(): void {
+    this.lastPresentedMediaTime = undefined;
+    this.wedgeAdvancingStall = false; this.wedgeClockMoving = false; this.wedgeNudgedHole = null;
+    this.wedgeCarriedHole = null; this.wedgeFramelessRun = null;
+    if (this.wedgeRetryTimer !== null) { clearTimeout(this.wedgeRetryTimer); this.wedgeRetryTimer = null; }
   }
 
   private readonly updateFrameCallback = (): void => {
     if (!this.frameIntervals) return;
-    if (this.destroyed || this.video.paused || globalThis.document?.hidden) {
+    if (this.destroyed || this.video.paused || this.isDocumentHidden()) {
       if (this.frameCallback !== undefined) this.video.cancelVideoFrameCallback(this.frameCallback);
       this.frameCallback = undefined;
     } else if (this.frameCallback === undefined) {
@@ -1039,18 +1051,29 @@ export class MseMediaSource implements MediaSourceLike {
 
   private readonly observeVideoFrame: VideoFrameRequestCallback = (_now, metadata) => {
     this.frameCallback = undefined;
-    if (this.destroyed || this.video.paused || globalThis.document?.hidden) return;
+    if (this.destroyed || this.video.paused || this.isDocumentHidden()) return;
     const previous = this.presentedFrames;
     if (previous !== undefined && metadata.presentedFrames < previous) this.breakVideoContinuity();
     if (previous !== metadata.presentedFrames) {
       this.frameIntervals?.observe(metadata.presentationTime,
         previous === undefined || metadata.presentedFrames < previous ? 1 : metadata.presentedFrames - previous);
       this.presentedFrames = metadata.presentedFrames;
+      this.lastPresentedMediaTime = metadata.mediaTime;
+      if (this.wedgeVideoHole !== null && metadata.mediaTime >= this.wedgeVideoHole.start) {
+        this.clearVideoHoleEvidence();
+      }
     }
     this.updateFrameCallback();
   };
 
+  private isDocumentHidden(): boolean {
+    return globalThis.document?.hidden === true || globalThis.document?.visibilityState === 'hidden';
+  }
+
   private readonly frameVisibilityChanged = (): void => {
+    if (this.wedgeClockMoving && (this.wedgeAdvancingStall || this.carriedNarrowStall() || this.wedgeNudgedHole !== null)) {
+      this.clearVideoHoleEvidence(); this.wedgeFrozenSinceMs = null; this.wedgeRung = 0;
+    }
     this.breakVideoContinuity();
     this.updateFrameCallback();
   };
@@ -1138,9 +1161,10 @@ export class MseMediaSource implements MediaSourceLike {
       this.frameIntervals = new VideoFrameIntervals();
       this.video.addEventListener('playing', this.updateFrameCallback);
       this.video.addEventListener('pause', this.updateFrameCallback);
-      globalThis.document?.addEventListener('visibilitychange', this.frameVisibilityChanged);
       this.updateFrameCallback();
     }
+
+    globalThis.document?.addEventListener('visibilitychange', this.frameVisibilityChanged);
 
     // ── EME / DRM setup ─────────────────────────────────────────────
     const drm = options.drmConfig;
@@ -2291,6 +2315,7 @@ export class MseMediaSource implements MediaSourceLike {
     if (this.appendGapWait[mediaType]?.entry.trackIdentity === trackIdentity) this.clearAppendGap(mediaType);
     this.lateAppendFloor[mediaType].delete(trackIdentity);
     this.clearReceivingGroups(mediaType, trackIdentity);
+    this.clearAdvancingWedgeState();
     this.clearVideoHoleEvidence(); this.handleWatchdogSeeked();
     // The assembler notifies after delivering the rebased restart segment.
     // Keep accepted media, including that segment, and reset only its wait/index.
@@ -2337,6 +2362,7 @@ export class MseMediaSource implements MediaSourceLike {
     this.clearReceivingGroups('video'); this.clearReceivingGroups('audio');
     this.clearVideoHoleEvidence(); this.handleWatchdogSeeked(); this.wedgeLastQuality = null;
     this.wedgeLastTime = null; this.wedgeFrozenSinceMs = null;
+    this.clearAdvancingWedgeState();
     this.lateAppendFloor.video.clear(); this.lateAppendFloor.audio.clear();
     this.pendingGapSkip.video = false; this.pendingGapSkip.audio = false;
     this.endRequested = false;
@@ -3749,6 +3775,7 @@ export class MseMediaSource implements MediaSourceLike {
    */
   private checkPlayheadWedge(nowMs: number): void {
     if (this.destroyed || !this.playTriggered) return;
+    if (this.isDocumentHidden()) this.clearAdvancingWedgeState();
     const v = this.video;
     const ct = v.currentTime;
     const ownSeek = this.wedgeSeekTarget !== null
@@ -3766,6 +3793,7 @@ export class MseMediaSource implements MediaSourceLike {
     this.wedgeLastQuality = quality;
 
     if (qualityReset) {
+      this.clearAdvancingWedgeState();
       this.clearVideoHoleEvidence(); this.handleWatchdogSeeked();
       this.wedgeLastTime = null;
       this.wedgeFrozenSinceMs = null;
@@ -3783,17 +3811,27 @@ export class MseMediaSource implements MediaSourceLike {
     // Organic clock movement resets the freeze deadline, but one observed hole
     // may span several samples before the clock finally freezes after it.
     const from = this.wedgeLastTime;
+    // A nudge on a moving clock does not start the stopped-clock deadline.
+    if (this.wedgeClockMoving && ct === from && this.wedgeNudgedHole !== null) this.wedgeFrozenSinceMs = nowMs;
+    this.wedgeClockMoving = from !== null && ct !== from && !ownSeek;
     if (from === null || ct !== from) {
       const witness = from === null || quality === null || v.paused
         || (v.seeking && !ownSeek) || !this.playbackIntent
         ? null : this.observeVideoHole(from, ct);
       if (this.destroyed || generation !== this.bufferGen) return;
-      this.wedgeVideoHole = qualityMoved && witness !== null && from !== null && from >= witness.start ? null : witness;
+      this.wedgeVideoHole = !this.frameIntervals && qualityMoved && witness !== null && from !== null && from >= witness.start ? null : witness;
+      if (this.wedgeNudgedHole !== null && this.wedgeVideoHole !== this.wedgeNudgedHole) {
+        this.wedgeNudgedHole = null;
+        this.wedgeRung = 0; this.wedgeFrozenSinceMs = null;
+      }
       // Observe the old covered point before replacing it with an upper-range
       // point. The upper range may arrive after playback left the lower one.
       if (quality !== null && !v.paused && !v.seeking && this.playbackIntent
           && v.error === null && !v.ended) this.rememberCoveredVideoPosition(ct);
-      const framesFlat = qualitySampled && !qualityMoved && from !== null;
+      const framesFlat = !this.isDocumentHidden() && this.firstFrameFired && from !== null
+        && (this.frameIntervals && this.wedgeVideoHole !== null
+        ? this.lastPresentedMediaTime !== undefined && this.lastPresentedMediaTime < this.wedgeVideoHole.start
+        : qualitySampled && !qualityMoved);
       const advancing = framesFlat && this.isAdvancingVideoStall(from!, ct, ownSeek);
       if (this.destroyed || generation !== this.bufferGen) return;
       // Video arriving at about real time after a downshift keeps under half a
@@ -3828,7 +3866,7 @@ export class MseMediaSource implements MediaSourceLike {
           return;
         }
         this.wedgeAdvancingStall = false;
-        this.wedgeRung = 0;
+        this.wedgeRung = this.wedgeNudgedHole !== null && this.wedgeNudgedHole === this.wedgeVideoHole ? 1 : 0;
         // The sample after a carry's stop usually still sees the last bit of
         // movement, at readyState 2. The deadline starts there, so the first
         // frozen sample can fire rung 1 once the frozen path finds the
@@ -3949,6 +3987,9 @@ export class MseMediaSource implements MediaSourceLike {
    * check, the same hole, forward coverage, nudge room) and only then acts.
    */
   private retryDueWedge(nowMs: number): void {
+    if (this.isDocumentHidden() && (this.wedgeClockMoving || this.wedgeAdvancingStall || this.carriedNarrowStall())) {
+      this.frameVisibilityChanged(); return;
+    }
     if (this.destroyed || !this.playTriggered || this.wedgeFrozenSinceMs === null || this.wedgeRung >= 4
         || nowMs - this.wedgeFrozenSinceMs < this.wedgeDeadlineMs()) return;
     const hole = this.wedgeVideoHole;
@@ -3957,14 +3998,16 @@ export class MseMediaSource implements MediaSourceLike {
     const v = this.video, ct = v.currentTime, generation = this.bufferGen;
     const quality = this.getVideoPlaybackQuality(), last = this.wedgeLastQuality;
     if (this.destroyed || generation !== this.bufferGen || quality === null || last === null
-        || quality.totalVideoFrames !== last.totalVideoFrames
-        || quality.droppedVideoFrames !== last.droppedVideoFrames) return;
+        || (this.frameIntervals && (this.wedgeAdvancingStall || this.carriedNarrowStall())
+          ? this.lastPresentedMediaTime === undefined || this.lastPresentedMediaTime >= hole.start
+          : quality.totalVideoFrames !== last.totalVideoFrames || quality.droppedVideoFrames !== last.droppedVideoFrames)) return;
     if (v.paused || v.seeking || !this.playbackIntent || v.error !== null || v.ended || (v.readyState ?? 0) < 2
         || (this.wedgeLastTime !== null && ct < this.wedgeLastTime)) return;
     const min = this.wedgeAdvancingStall || this.carriedNarrowStall() ? MseMediaSource.WEDGE_ADVANCING_MIN_SEC : 1;
     const aheadSec = this.elementAheadSec(ct);
     if (!this.hasPostHoleCoverage(ct, true, min) || aheadSec < MseMediaSource.GAP_EDGE_WINDOW_SEC
         || this.elementAheadSec(ct, true) <= min) return;
+    this.wedgeClockMoving ||= this.wedgeLastTime !== null && ct !== this.wedgeLastTime;
     this.wedgeLastTime = ct;
     this.fireWedgeRung(nowMs, ct, quality, hole, false, aheadSec, false, generation);
   }
@@ -4003,7 +4046,7 @@ export class MseMediaSource implements MediaSourceLike {
         || ct - from < MseMediaSource.WEDGE_ADVANCING_MIN_SEC) return false;
     if (v.paused || (v.seeking && !ownSeek) || !this.playbackIntent || v.error !== null || v.ended
         || (v.readyState ?? 0) < 3) return false;
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return false;
+    if (this.isDocumentHidden()) return false;
     // Near the live edge the carry runs under a second behind the newest
     // video, so it needs less forward media than a stopped clock does.
     const min = MseMediaSource.WEDGE_ADVANCING_MIN_SEC;
@@ -4015,6 +4058,13 @@ export class MseMediaSource implements MediaSourceLike {
       hole: typeof this.wedgeVideoHole, wideHole: boolean, aheadSec: number, ownSeek: boolean,
       generation: number): void {
     const v = this.video;
+    const advancing = this.wedgeClockMoving || this.wedgeAdvancingStall || this.carriedNarrowStall();
+    if (advancing && this.isDocumentHidden()) { this.frameVisibilityChanged(); return; }
+    // A moving audio clock permits one nudge, never a ladder escalation.
+    if (this.wedgeClockMoving && (this.wedgeRung > 0 || hole === this.wedgeNudgedHole)) return;
+    if ((this.wedgeAdvancingStall || this.carriedNarrowStall()) && (!this.firstFrameFired
+        || (this.frameIntervals && (this.lastPresentedMediaTime === undefined
+          || hole !== null && this.lastPresentedMediaTime >= hole.start)))) return;
     const rung = wideHole && this.wedgeRung > 0 ? 4 : this.wedgeRung + 1;
     if (!wideHole) this.wedgeRung = rung;
 
@@ -4041,6 +4091,7 @@ export class MseMediaSource implements MediaSourceLike {
     // both native targets and the freeze before resetting every decoder.
     const currentQuality = wideHole ? this.getVideoPlaybackQuality() : quality;
     if (this.destroyed || generation !== this.bufferGen || !this.playbackIntent
+        || (advancing && this.isDocumentHidden())
         || v.paused || v.currentTime !== ct || this.wedgeLastTime !== ct || this.hasPendingNativeWork()) return;
     if (wideHole && (v.ended || v.error !== null || (v.seeking && !ownSeek) || this.appendQueueHold !== null
         || this.wedgeVideoHole !== hole || !this.hasPostHoleCoverage(ct, true)
@@ -4054,6 +4105,7 @@ export class MseMediaSource implements MediaSourceLike {
     switch (rung) {
       case 1: { // gentle nudge inside the containing range (hls.js-classic)
         const target = wideHole ? ct : Math.min(ct + 0.1, ct + aheadSec - 0.05);
+        if (hole !== null && this.wedgeClockMoving) this.wedgeNudgedHole = hole;
         if (wideHole) this.lastGapJumpAtMs = nowMs;
         if (wideHole || target > ct) { this.seekForWedge(target); }
         break;
@@ -4091,6 +4143,7 @@ export class MseMediaSource implements MediaSourceLike {
 
   private clearVideoHoleEvidence(): void {
     this.wedgeVideoHole = null;
+    this.wedgeNudgedHole = null;
     this.wedgeCoveredPosition = null;
     this.wedgeCarriedHole = null;
     this.wedgeFramelessRun = null;
@@ -4175,6 +4228,7 @@ export class MseMediaSource implements MediaSourceLike {
         if (audio) for (let j = 0; j < audio.length; j++) {
           if (audio.start(j) <= Math.min(coverageFrom, end) && audio.end(j) >= to) { covered = true; break; }
         }
+        if (this.frameIntervals && this.lastPresentedMediaTime !== undefined && this.lastPresentedMediaTime >= start) continue;
         if (covered) return same ? prior : { end, start, generation: this.bufferGen, videoBuffer, audioBuffer };
       }
     } catch { /* Detached, evicted or replaced ranges cannot retain a witness. */ }
@@ -4193,6 +4247,7 @@ export class MseMediaSource implements MediaSourceLike {
     this.wedgeLastTime = null;
     this.wedgeFrozenSinceMs = null;
     this.wedgeLastQuality = null;
+    this.clearAdvancingWedgeState();
     this.clearVideoHoleEvidence();
     this.disarmGap();
   };
@@ -4217,6 +4272,7 @@ export class MseMediaSource implements MediaSourceLike {
    * and the wedge could persist indefinitely behind periodic seeks.
    */
   private noteSelfSeek(): void {
+    this.clearAdvancingWedgeState();
     this.revokeSwitchRecovery();
     this.clearVideoHoleEvidence(); this.handleWatchdogSeeked();
     if (this.wedgeLastTime !== null) this.wedgeLastTime = this.video.currentTime;
@@ -4515,6 +4571,7 @@ export class MseMediaSource implements MediaSourceLike {
     this.clearReceivingGroups('video'); this.clearReceivingGroups('audio');
     this.clearVideoHoleEvidence(); this.handleWatchdogSeeked(); this.wedgeLastQuality = null;
     this.wedgeLastTime = null; this.wedgeFrozenSinceMs = null;
+    this.clearAdvancingWedgeState();
     this.lateAppendFloor.video.clear(); this.lateAppendFloor.audio.clear();
     this.videoTimelines.clear();
     this.audioTimelines.clear();

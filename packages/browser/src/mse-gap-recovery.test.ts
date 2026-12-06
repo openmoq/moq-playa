@@ -14,8 +14,19 @@ afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 const settle = async () => { for (let i = 0; i < 50; i++) await Promise.resolve(); };
 const segment = (pts: number) => buildChunk({ trackId: 1, bmdt: BigInt(pts * 1000),
   samples: [{ duration: 1000, size: 4, flags: SYNC_FLAGS }], mdat: Uint8Array.of(1, 2, 3, 4) });
-async function ready(gapJumpMs = 2000, options: { reorderWindowMs?: number; maxQueuedChunks?: number } = {}, atPlay?: () => void) {
+async function ready(gapJumpMs = 2000, options: { reorderWindowMs?: number; maxQueuedChunks?: number } = {}, atPlay?: () => void, callbacks = false, warmup = false) {
   const video = Object.assign(new MockVideoElement(), { duration: Infinity, ended: false }); video.buffered = makeTimeRanges([[0, 7]]);
+  let callback: VideoFrameRequestCallback | undefined;
+  let presented = 0;
+  if (callbacks) Object.assign(video, {
+    requestVideoFrameCallback: (cb: VideoFrameRequestCallback) => { callback = cb; return 1; },
+    cancelVideoFrameCallback: () => { callback = undefined; },
+  });
+  const present = (mediaTime: number) => {
+    // Only the metadata consumed by the adapter is modeled.
+    callback?.(performance.now(), { mediaTime, presentedFrames: ++presented,
+      presentationTime: performance.now() } as VideoFrameCallbackMetadata);
+  };
   if (atPlay) video.deferPlay = async () => { atPlay(); };
   const adapter = new MseMediaSource(video as unknown as HTMLVideoElement, { gapJumpMs, maxAheadSec: Infinity, ...options });
   const reports: unknown[] = [], jumps: unknown[] = [];
@@ -27,13 +38,14 @@ async function ready(gapJumpMs = 2000, options: { reorderWindowMs?: number; maxQ
   source.videoBuffer.buffered = makeTimeRanges([[0, 7]]); source.audioBuffer.buffered = makeTimeRanges([[0, 7]]);
   adapter.setPlaybackIntent(true); adapter.appendChunk('video', segment(0), 'video', 7n); await settle();
   expect(video.playCalls).toBe(1); expect(reports).toHaveLength(1);
+  if (!warmup) { video.fire('playing'); if (callbacks) present(0); }
   video.seekCount = 0;
   const setHole = () => {
     source.videoBuffer.buffered = makeTimeRanges([[0, 1], [2, 7]]);
     source.audioBuffer.buffered = makeTimeRanges([[0, 7]]);
     video.buffered = makeTimeRanges([[0, 1], [2, 7]]);
   };
-  return { adapter, video, jumps, setHole };
+  return { adapter, video, jumps, setHole, present };
 }
 
 it('a frozen native video-only hole with audio coverage eventually seeks', async () => {
@@ -244,11 +256,13 @@ it.each(['single hop', 'sampled inside hole', 'advances after crossing', 'health
       if (mode === 'sampled inside hole') {
         // The sample inside the hole saw the clock playing with frames flat,
         // a frameless carry, so rung 1 fires on the sample that sees the
-        // stop at readyState 2, and the normal deadline then applies to rung 2.
+        // slowing clock at readyState 2. Rung 2 waits from the frozen sample.
         expect(rungs).toEqual([1]);
         await vi.advanceTimersByTimeAsync(1000);
         expect(rungs).toEqual([1]);
         await vi.advanceTimersByTimeAsync(2000);
+        expect(rungs).toEqual([1]);
+        await vi.advanceTimersByTimeAsync(1000);
         expect(rungs).toEqual([1, 2]); expect(f.jumps).toHaveLength(0);
         return;
       }
@@ -508,8 +522,8 @@ it.each(['stall', 'frames', 'hidden', 'continuous', 'wide', 'creeping'] as Advan
       }
       if (mode === 'stall') {
         expect(firedAt).toBe(1); expect(rungs[0]).toBe(1);
-        // Rung 2 still waits the normal deadline after rung 1.
-        expect(rungs).toEqual([1, 2]);
+        // Clock movement permits only one nudge for this hole.
+        expect(rungs).toEqual([1]);
       } else {
         expect(rungs).toEqual([]); expect(f.video.seekCount).toBe(0);
       }
@@ -967,5 +981,290 @@ it.each([true, false])('owned asynchronous seeks (settles: %s) retain the post-h
     await vi.advanceTimersByTimeAsync(15000);
     expect(rungs).toEqual([1, 2, 3, 4]);
     expect(errors.map(error => error.name)).toEqual(['PlayheadWedgeError']);
+  } finally { f.adapter.destroy(); }
+});
+
+
+// Modeled native buffers and presentation callbacks; all timing is virtual.
+it.each(['running', 'creeping'] as const)('one nudge survives a %s clock until a stop', async mode => {
+  const f = await ready(), rungs: number[] = [], errors: Error[] = [];
+  f.adapter.onWedge = info => { rungs.push(info.rung); };
+  f.adapter.onError = error => { errors.push(error); };
+  source.videoBuffer.buffered = f.video.buffered = makeTimeRanges([[0, 1], [2, 60]]);
+  source.audioBuffer.buffered = makeTimeRanges([[0, 60]]);
+  try {
+    f.video.advancePlayback(0.9); await vi.advanceTimersByTimeAsync(1000);
+    for (let i = 0; i < 14; i++) {
+      f.video.readyState = mode === 'creeping' && i > 0 ? 2 : 4;
+      if (mode === 'creeping') source.videoBuffer.buffered = f.video.buffered = makeTimeRanges([[0, 1], [2, i === 0 ? 2.4 : 60]]);
+      f.video.advancePlayback(2.1 + i * (mode === 'creeping' ? 0.1 : 1));
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    expect(rungs).toEqual([1]); expect(f.video.seekCount).toBe(1);
+    expect(f.video.pauseCalls).toBe(0); expect(errors).toEqual([]);
+    f.video.readyState = 2;
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(rungs).toEqual([1, 2, 3, 4]); expect(errors).toHaveLength(1);
+  } finally { f.adapter.destroy(); }
+});
+
+it.each(['past', 'before', 'warmup', 'continuity'] as const)('presented media time governs recovery: %s', async mode => {
+  const f = await ready(2000, {}, undefined, true, mode === 'warmup'), rungs: number[] = [];
+  f.adapter.onWedge = info => { rungs.push(info.rung); };
+  try {
+    f.video.fire('playing');
+    f.setHole(); f.video.advancePlayback(0.9); await vi.advanceTimersByTimeAsync(1000);
+    if (mode === 'continuity') f.adapter.breakVideoContinuity();
+    for (let i = 0; i < 3; i++) {
+      f.video.advancePlayback(2.1 + i);
+      if (mode === 'past' || mode === 'before') f.present(mode === 'past' ? 2 : 0.9);
+      // Decoded counters can move without any output past the hole.
+      if (mode === 'before') f.video.frames += 30;
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    expect(rungs).toEqual(mode === 'before' ? [1] : []);
+    expect(f.video.seekCount).toBe(mode === 'before' ? 1 : 0);
+  } finally { f.adapter.destroy(); }
+});
+
+it('waits for playback evidence without frame callbacks during warm-up', async () => {
+  const f = await ready(2000, {}, undefined, false, true), rungs: number[] = [];
+  f.adapter.onWedge = info => { rungs.push(info.rung); };
+  try {
+    f.setHole(); f.video.advancePlayback(0.9); await vi.advanceTimersByTimeAsync(1000);
+    for (const ct of [2.1, 3.1, 4.1]) { f.video.advancePlayback(ct); await vi.advanceTimersByTimeAsync(1000); }
+    expect(rungs).toEqual([]); expect(f.video.seekCount).toBe(0);
+  } finally { f.adapter.destroy(); }
+});
+
+it.each(['sample', 'retry', 'shown'] as const)('visibility retires a pending episode: %s', async mode => {
+  const listeners = new Set<() => void>();
+  const doc = { visibilityState: 'visible', hidden: false,
+    addEventListener: (name: string, cb: () => void) => { if (name === 'visibilitychange') listeners.add(cb); },
+    removeEventListener: (_name: string, cb: () => void) => { listeners.delete(cb); } };
+  vi.stubGlobal('document', doc);
+  const f = await ready(), rungs: number[] = [];
+  f.adapter.onWedge = info => { rungs.push(info.rung); };
+  try {
+    f.setHole(); f.video.advancePlayback(0.9); await vi.advanceTimersByTimeAsync(1000);
+    f.video.advancePlayback(2.1); await vi.advanceTimersByTimeAsync(1000);
+    source.videoBuffer.autoComplete = false;
+    f.adapter.appendChunk('video', segment(1), 'video', 7n);
+    f.video.advancePlayback(3.1); await vi.advanceTimersByTimeAsync(1000);
+    doc.hidden = true; doc.visibilityState = 'hidden';
+    // A queued retry must check visibility even before the event is delivered.
+    if (mode !== 'retry') for (const listener of listeners) listener();
+    source.videoBuffer.updating = false; source.videoBuffer.fire('updateend'); await settle();
+    if (mode === 'shown') {
+      doc.hidden = false; doc.visibilityState = 'visible';
+      for (const listener of listeners) listener();
+    }
+    await vi.advanceTimersByTimeAsync(mode === 'retry' ? 300 : 1000);
+    expect(rungs).toEqual([]); expect(f.video.seekCount).toBe(0);
+  } finally { f.adapter.destroy(); }
+});
+
+it.each([false, true])('a distinct hole gets its own nudge (frames between: %s)', async framesBetween => {
+  const f = await ready(), rungs: number[] = [];
+  f.adapter.onWedge = info => { rungs.push(info.rung); };
+  try {
+    f.setHole(); f.video.advancePlayback(0.9); await vi.advanceTimersByTimeAsync(1000);
+    for (const ct of [2.1, 3.1, 3.2, 3.3]) {
+      f.video.readyState = ct === 2.1 ? 4 : 2;
+      source.videoBuffer.buffered = f.video.buffered = makeTimeRanges([[0, 1], [2, ct === 2.1 ? 2.4 : 7]]);
+      f.video.advancePlayback(ct); await vi.advanceTimersByTimeAsync(1000);
+    }
+    expect(rungs).toEqual([1]);
+    if (framesBetween) f.video.frames += 30;
+    f.video.readyState = 4;
+    f.video.advancePlayback(3.9); await vi.advanceTimersByTimeAsync(1000);
+    source.videoBuffer.buffered = f.video.buffered = makeTimeRanges([[0, 1], [2, 4], [5, 15]]);
+    source.audioBuffer.buffered = makeTimeRanges([[0, 15]]);
+    for (const ct of [5.1, 6.1]) { f.video.advancePlayback(ct); await vi.advanceTimersByTimeAsync(1000); }
+    expect(rungs).toEqual([1, 1]); expect(f.video.seekCount).toBe(2);
+  } finally { f.adapter.destroy(); }
+});
+
+
+it.each([false, true])('unshaped healthy playback has no advancing nudges (callbacks: %s)', async callbacks => {
+  const f = await ready(2000, {}, undefined, callbacks), rungs: number[] = [];
+  f.adapter.onWedge = info => { rungs.push(info.rung); };
+  try {
+    for (let i = 0; i < 30; i++) {
+      source.videoBuffer.buffered = source.audioBuffer.buffered = f.video.buffered = makeTimeRanges([[0, i + 8]]);
+      f.video.advancePlayback(i + 0.5); f.video.frames += 30;
+      if (callbacks) f.present(i + 0.5);
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    expect(rungs).toEqual([]); expect(f.video.seekCount).toBe(0); expect(f.video.pauseCalls).toBe(0);
+  } finally { f.adapter.destroy(); }
+});
+
+
+it.each([false, true])('ordinary recovery consumes frame progress once (callbacks: %s)', async callbacks => {
+  const f = await ready(2000, {}, undefined, callbacks), rungs: number[] = [], errors: Error[] = [];
+  f.adapter.onWedge = info => { rungs.push(info.rung); };
+  f.adapter.onError = error => { errors.push(error); };
+  try {
+    f.video.advancePlayback(1); if (callbacks) f.present(1);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(rungs).toEqual([1]);
+    await vi.advanceTimersByTimeAsync(9000);
+    expect(rungs).toEqual([1, 2, 3, 4]); expect(errors).toHaveLength(1);
+  } finally { f.adapter.destroy(); }
+});
+
+it.each([false, true])('an ordinary stopped episode survives hiding and showing (callbacks: %s)', async callbacks => {
+  const listeners = new Set<() => void>();
+  const doc = { visibilityState: 'visible', hidden: false,
+    addEventListener: (name: string, cb: () => void) => { if (name === 'visibilitychange') listeners.add(cb); },
+    removeEventListener: (_name: string, cb: () => void) => { listeners.delete(cb); } };
+  vi.stubGlobal('document', doc);
+  const f = await ready(2000, {}, undefined, callbacks), rungs: number[] = [];
+  f.adapter.onWedge = info => { rungs.push(info.rung); };
+  try {
+    f.video.advancePlayback(1.1); if (callbacks) f.present(1);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(rungs).toEqual([]);
+    doc.hidden = true; doc.visibilityState = 'hidden'; for (const cb of listeners) cb();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(rungs).toEqual([1]); expect(f.video.seekCount).toBe(1);
+    await vi.advanceTimersByTimeAsync(2000);
+    doc.hidden = false; doc.visibilityState = 'visible'; for (const cb of listeners) cb();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(rungs).toEqual([1, 2]); expect(f.video.pauseCalls).toBe(1);
+  } finally { f.adapter.destroy(); }
+});
+
+it.each([false, true])('a stopped clock waits a full deadline after its running-clock nudge (hidden: %s)', async hidden => {
+  const doc = Object.assign(new EventTarget(), { hidden: false, visibilityState: 'visible' });
+  vi.stubGlobal('document', doc);
+  const f = await ready(), rungs: number[] = [];
+  f.adapter.onWedge = info => { rungs.push(info.rung); };
+  source.videoBuffer.buffered = f.video.buffered = makeTimeRanges([[0, 1], [2, 30]]);
+  source.audioBuffer.buffered = makeTimeRanges([[0, 30]]);
+  try {
+    f.video.advancePlayback(0.9); await vi.advanceTimersByTimeAsync(1000);
+    for (const ct of [2.1, 3.1, 4.1, 5.1, 6.1, 7.1]) {
+      f.video.advancePlayback(ct); await vi.advanceTimersByTimeAsync(1000);
+    }
+    expect(rungs).toEqual([1]);
+    f.video.readyState = 2;
+    await vi.advanceTimersByTimeAsync(1000); // First observation of the stop.
+    expect(rungs).toEqual([1]);
+    if (hidden) { doc.hidden = true; doc.visibilityState = 'hidden'; doc.dispatchEvent(new Event('visibilitychange')); }
+    await vi.advanceTimersByTimeAsync(2499);
+    expect(rungs).toEqual([1]); expect(f.video.pauseCalls).toBe(0);
+    await vi.advanceTimersByTimeAsync(501); // First scheduled sample after the deadline.
+    expect(rungs).toEqual([1, 2]); expect(f.video.pauseCalls).toBe(1);
+  } finally { f.adapter.destroy(); }
+});
+
+it.each(['seek', 'reset', 'timeline'] as const)('a %s boundary cannot lend an old presented frame to a lower hole', async boundary => {
+  const f = await ready(2000, {}, undefined, true), rungs: number[] = [];
+  f.adapter.onWedge = info => { rungs.push(info.rung); };
+  try {
+    source.videoBuffer.buffered = source.audioBuffer.buffered = f.video.buffered = makeTimeRanges([[0, 12]]);
+    f.video.advancePlayback(8); f.present(8); await vi.advanceTimersByTimeAsync(1000);
+    f.video.advancePlayback(0.9);
+    if (boundary === 'seek') { f.video.fire('seeking'); f.video.fire('seeked'); }
+    else if (boundary === 'timeline') f.adapter.clearTimeline('video', 'video');
+    else {
+      f.adapter.reset();
+      expect(f.adapter.initialize({ video: { codec: 'avc1.640028', initData: buildInit({ trackId: 1, timescale: 1000, handler: 'vide' }) },
+        audio: { codec: 'mp4a.40.2', initData: buildInit({ trackId: 2, timescale: 1000, handler: 'soun' }) } })).toBe(true);
+      source.open(); await settle();
+      source.videoBuffer.buffered = source.audioBuffer.buffered = makeTimeRanges([[0, 7]]);
+      f.adapter.appendChunk('video', segment(0), 'video', 7n); await settle();
+      f.video.fire('playing'); f.video.seekCount = 0;
+    }
+    f.setHole(); await vi.advanceTimersByTimeAsync(1000);
+    f.video.advancePlayback(2.1); await vi.advanceTimersByTimeAsync(1000);
+    f.present(0.9);
+    for (const ct of [3.1, 4.1]) { f.video.advancePlayback(ct); await vi.advanceTimersByTimeAsync(1000); }
+    expect(rungs).toEqual([1]); expect(f.video.seekCount).toBe(1);
+  } finally { f.adapter.destroy(); }
+});
+
+it.each([false, true])('a wide stopped hole retains its bounded ladder while hidden (callbacks: %s)', async callbacks => {
+  const doc = Object.assign(new EventTarget(), { hidden: false, visibilityState: 'visible' });
+  vi.stubGlobal('document', doc);
+  const f = await ready(2000, {}, undefined, callbacks), rungs: number[] = [], errors: Error[] = [];
+  f.adapter.onWedge = info => { rungs.push(info.rung); };
+  f.adapter.onError = error => { errors.push(error); };
+  try {
+    source.videoBuffer.buffered = f.video.buffered = makeTimeRanges([[0, 1], [4, 12]]);
+    source.audioBuffer.buffered = makeTimeRanges([[0, 12]]);
+    f.video.advancePlayback(0.9); if (callbacks) f.present(0.9);
+    await vi.advanceTimersByTimeAsync(1000);
+    f.video.advancePlayback(4.1); f.video.readyState = 2;
+    await vi.advanceTimersByTimeAsync(2000);
+    doc.hidden = true; doc.visibilityState = 'hidden'; doc.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(13000);
+    expect(rungs).toEqual([1, 4]); expect(f.video.seekCount).toBe(1);
+    expect(f.video.currentTime).toBe(4.1); expect(f.video.pauseCalls).toBe(0); expect(errors).toHaveLength(1);
+  } finally { f.adapter.destroy(); }
+});
+
+
+it.each(['gap', 'nudge', 'long gap', 'long nudge'] as const)('recovery preserves measured presentation outage: %s', async kind => {
+  const f = await ready(2000, {}, undefined, true);
+  try {
+    f.video.modelSeekLifecycle = true;
+    f.video.advancePlayback(0.9);
+    for (let i = 0; i < 31; i++) {
+      await vi.advanceTimersByTimeAsync(33); f.video.frames++; f.present(0.9);
+    }
+    const began = performance.now();
+    if (kind.includes('gap')) { f.setHole(); f.video.readyState = 2; }
+    f.video.advancePlayback(1.4);
+    for (let i = 0; i < 60 && f.video.seekCount === 0; i++) await vi.advanceTimersByTimeAsync(100);
+    expect(f.video.seekCount).toBe(1);
+    expect(f.jumps).toHaveLength(kind.includes('gap') ? 1 : 0);
+    if (kind.startsWith('long')) await vi.advanceTimersByTimeAsync(6000);
+    f.video.frames++; f.present(f.video.currentTime);
+    const elapsed = (performance.now() - began) / 1000;
+    if (kind.startsWith('long')) {
+      expect(f.adapter.pauseCount).toBe(1); expect(f.adapter.totalPausesDuration).toBeCloseTo(elapsed);
+    } else {
+      expect(f.adapter.freezeCount).toBe(1); expect(f.adapter.totalFreezesDuration).toBeCloseTo(elapsed);
+    }
+  } finally { f.adapter.destroy(); }
+});
+
+it.each(['audio timeline', 'requested live jump'] as const)('%s preserves measured totals and later freeze sensitivity', async boundary => {
+  const f = await ready(2000, {}, undefined, true);
+  try {
+    f.video.modelSeekLifecycle = true;
+    f.video.advancePlayback(0.9);
+    for (let i = 0; i < 31; i++) {
+      await vi.advanceTimersByTimeAsync(33); f.video.frames++; f.present(0.9);
+    }
+    await vi.advanceTimersByTimeAsync(250); f.present(0.9);
+    expect(f.adapter.freezeCount).toBe(1); expect(f.adapter.totalFreezesDuration).toBeCloseTo(0.25);
+    if (boundary === 'audio timeline') f.adapter.clearTimeline('audio', 'audio');
+    else { expect(f.adapter.seekToLiveEdge()).toBe(true); expect(f.video.seekCount).toBe(1); }
+    await settle(); await vi.advanceTimersByTimeAsync(33); f.present(f.video.currentTime);
+    expect(f.adapter.freezeCount).toBe(1); expect(f.adapter.totalFreezesDuration).toBeCloseTo(0.25);
+    await vi.advanceTimersByTimeAsync(1000); f.present(f.video.currentTime);
+    expect(f.adapter.freezeCount).toBe(2); expect(f.adapter.totalFreezesDuration).toBeCloseTo(1.25);
+  } finally { f.adapter.destroy(); }
+});
+
+it.each([false, true])('a wide hole first crossed while hidden keeps its bounded ladder (callbacks: %s)', async callbacks => {
+  const doc = Object.assign(new EventTarget(), { hidden: false, visibilityState: 'visible' });
+  vi.stubGlobal('document', doc);
+  const f = await ready(2000, {}, undefined, callbacks), rungs: number[] = [], errors: Error[] = [];
+  f.adapter.onWedge = info => { rungs.push(info.rung); };
+  f.adapter.onError = error => { errors.push(error); };
+  try {
+    source.videoBuffer.buffered = f.video.buffered = makeTimeRanges([[0, 1], [4, 12]]);
+    source.audioBuffer.buffered = makeTimeRanges([[0, 12]]);
+    doc.hidden = true; doc.visibilityState = 'hidden'; doc.dispatchEvent(new Event('visibilitychange'));
+    f.video.advancePlayback(0.9); await vi.advanceTimersByTimeAsync(1000);
+    f.video.advancePlayback(4.1); f.video.readyState = 2;
+    await vi.advanceTimersByTimeAsync(15000);
+    expect(rungs).toEqual([1, 4]); expect(f.video.seekCount).toBe(1);
+    expect(f.video.currentTime).toBe(4.1); expect(f.video.pauseCalls).toBe(0); expect(errors).toHaveLength(1);
   } finally { f.adapter.destroy(); }
 });
