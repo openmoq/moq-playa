@@ -116,7 +116,9 @@ export interface Level {
   readonly id?: string;
   /** Ordered namespace fields; never a flattened display string. */
   readonly namespace?: readonly string[];
-  /** Human-readable label (e.g., "1080p", "720p", "4K"). */
+  /** Resolution label; differing rates disambiguate equal labels (e.g., "1080p59.94").
+   * Equal or undeclared rates retain the base label when no rate distinguishes them.
+   */
   readonly label: string;
   /** Codec string (e.g., "avc1.640028"). */
   readonly codec: string;
@@ -124,6 +126,8 @@ export interface Level {
   readonly width: number;
   /** Height in pixels. */
   readonly height: number;
+  /** Catalog frames per second; absent when undeclared (MSF §5.1.26). */
+  readonly framerate?: number;
   /** Bitrate in bits/sec. */
   readonly bitrate: number;
 }

@@ -59,14 +59,24 @@ export function mapLevels(catalog: MenuCatalog, videoAltGroup?: number, namespac
   const sorted = selectVideoAltGroup(videoTracks, videoAltGroup)
     .sort((a, b) => (b.bitrate ?? 0) - (a.bitrate ?? 0));
 
+  const ratesByLabel = new Map<string, Set<number | undefined>>();
+  for (const track of sorted) {
+    const label = resolutionLabel(track);
+    const rates = ratesByLabel.get(label) ?? new Set<number | undefined>();
+    rates.add(track.framerate);
+    ratesByLabel.set(label, rates);
+  }
+
   return sorted.map((track, index) => ({
     index,
     trackName: track.name,
-    label: resolutionLabel(track),
+    label: ratesByLabel.get(resolutionLabel(track))!.size > 1 && track.framerate !== undefined
+      ? `${resolutionLabel(track)}${track.framerate}` : resolutionLabel(track),
     codec: track.codec ?? 'unknown',
     width: track.width ?? 0,
     height: track.height ?? 0,
     bitrate: track.bitrate ?? 0,
+    ...(track.framerate === undefined ? {} : { framerate: track.framerate }),
     ...menuIdentity(track, namespace),
   }));
 }

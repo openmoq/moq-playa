@@ -70,3 +70,41 @@ describe('menu track identity', () => {
     ]);
   });
 });
+
+describe('catalog frame rates', () => {
+  function levels(rates: readonly (number | undefined)[], heights = rates.map(() => 1080)) {
+    return mapLevels(parseCatalogAuto(buildCatalog({ version: 1, tracks: rates.map((framerate, i) => ({
+      name: `video-${i}`, packaging: 'cmaf', isLive: true, codec: 'avc1.42c028', height: heights[i]!,
+      ...(framerate === undefined ? {} : { framerate }),
+    })) })));
+  }
+
+  it('copies declared rates and omits undeclared rates', () => {
+    const mapped = levels([60, undefined]);
+    expect(mapped[0]).toHaveProperty('framerate', 60);
+    expect(mapped[1]).not.toHaveProperty('framerate');
+  });
+
+  it('adds rates only to clashing resolution labels', () => {
+    expect(levels([60, 30, 60], [1080, 1080, 720]).map(level => level.label))
+      .toEqual(['1080p60', '1080p30', '720p']);
+  });
+
+  it('preserves fractional rates in clashing labels', () => {
+    expect(levels([59.94, 29.97]).map(level => level.label)).toEqual(['1080p59.94', '1080p29.97']);
+  });
+
+  it('keeps equal-rate labels unchanged while retaining their rates', () => {
+    expect(levels([30, 30]).map(level => [level.label, level.framerate]))
+      .toEqual([['1080p', 30], ['1080p', 30]]);
+  });
+
+  it('leaves an unknown rate unsuffixed beside a declared rate', () => {
+    expect(levels([60, undefined]).map(level => level.label)).toEqual(['1080p60', '1080p']);
+  });
+
+  it('keeps labels without clashes and labels with only unknown rates', () => {
+    expect(levels([60, 30], [1080, 720]).map(level => level.label)).toEqual(['1080p', '720p']);
+    expect(levels([undefined, undefined]).map(level => level.label)).toEqual(['1080p', '1080p']);
+  });
+});

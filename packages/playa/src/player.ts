@@ -965,7 +965,7 @@ export class Player {
 
   // Ordered public contents define equality; index is derived from the position.
   private levelsKey(): string {
-    return JSON.stringify(this._levels.map(t => [t.id, t.namespace, t.trackName, t.label, t.codec, t.width, t.height, t.bitrate]));
+    return JSON.stringify(this._levels.map(t => [t.id, t.namespace, t.trackName, t.label, t.codec, t.width, t.height, t.bitrate, t.framerate]));
   }
 
   private audioTracksKey(): string {

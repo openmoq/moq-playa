@@ -70,3 +70,18 @@ it('reports changed menus once through ordered catalog adoption', async () => {
     expect(h.tracks[2]!.audioTracks[0]!.label).toBe('Commentary');
   } finally { await h.close(); }
 });
+
+it('reports a rate-only catalog change once with an unchanged label', async () => {
+  const h = await fixture();
+  try {
+    await h.catalog([video, audio]);
+    await h.wire.accept(ref('video'), 200n); await h.wire.accept(ref('audio'), 201n);
+    const label = h.player.levels[0]!.label;
+    await h.catalog([{ ...video, framerate: 60 }, audio]);
+    expect(h.levels).toHaveLength(1);
+    expect(h.levels[0]!.levels[0]).toMatchObject({ label, framerate: 60 });
+    await h.catalog([{ ...video, framerate: 60 }, audio]);
+    expect(h.levels).toHaveLength(1);
+    expect(h.tracks).toEqual([]);
+  } finally { await h.close(); }
+});

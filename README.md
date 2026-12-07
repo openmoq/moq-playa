@@ -237,6 +237,12 @@ player.on('error',          ({ severity, code, message }) => console.error(sever
 player.on('statechange',    ({ state }) => console.log(state));
 ```
 
+Each `Level` includes optional `framerate` in catalog frames per second, absent when
+undeclared. Labels stay unchanged unless equal base labels have differing rates:
+then declared rates are appended without rounding (`1080p60`, `1080p29.97`).
+An undeclared rate stays unsuffixed; equal-rate duplicates remain equal, and labels
+are not identifiers. A change to `framerate` also triggers `levelschange`.
+
 `levelschange` and `audiotrackschange` report changed list contents after `ready`: an entry added, removed or moved, or a change to its identity or displayed fields (`index` follows position). A program or view selection can change the lists; a quality or audio switch that leaves the choices unchanged fires neither. The new list is already in `player.levels` or `player.audioTracks` when the event fires, and changes made during `ready` are reported after it. `levelsloaded` still fires once per catalog arrival.
 
 Register event listeners before `load()` to observe startup events. The lifecycle,
