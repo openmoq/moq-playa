@@ -541,11 +541,40 @@ export class MseMediaSource implements MediaSourceLike {
   private readonly originalAutoplay: boolean;
   private pendingElementPlays = 0;
 
+  private resumeEdge: number | null = null;
+
+  /** See {@link MediaSourceLike.setLiveResumePending}. */
+  setLiveResumePending(pending: boolean): void {
+    this.resumeEdge = null;
+    if (!pending) return;
+    if (this.destroyed || !this.playTriggered || !this.playbackIntent || this.seekResource || this.video.seeking) return;
+    try {
+      const ranges = this.video.buffered;
+      this.resumeEdge = ranges.length ? ranges.end(ranges.length - 1) : null;
+    } catch { /* Detached media cannot establish a resume edge. */ }
+  }
+
+  private maybeResumeLive(): void {
+    const edge = this.resumeEdge, v = this.video;
+    if (edge === null || !this.playbackIntent || v.seeking || v.error !== null) return;
+    let ranges: TimeRanges;
+    try { ranges = v.buffered; } catch { return; }
+    for (let i = 0; i < ranges.length; i++) {
+      if (ranges.end(i) <= edge) continue;
+      this.resumeEdge = null;
+      const start = ranges.start(i);
+      // Expected resume positioning uses self-seek accounting without recovery notification.
+      if (start > edge && start > v.currentTime) this.resyncToLiveEdge(start, null);
+      return;
+    }
+  }
+
   /**
    * Declare (or withdraw) playback intent. Withdrawing cancels an in-flight
    * startup so a late seek/play cannot begin playback afterwards.
    */
   setPlaybackIntent(intent: boolean): void {
+    if (!intent) this.resumeEdge = null;
     if (this.playbackIntent === intent) return;
     this.playbackIntent = intent;
     if (!intent && this.seekResource) this.seekResource.released = false;
@@ -1193,6 +1222,7 @@ export class MseMediaSource implements MediaSourceLike {
 
   /** Fresh native resource; source-clock policy belongs to the caller. */
   beginSeek(epoch: object): MediaSeekResource {
+    this.resumeEdge = null;
     if (this.destroyed) throw new DOMException('MediaSource destroyed', 'AbortError');
     const revision = ++this.resourceRevision;
     const reserved = () => !this.destroyed && this.resourceRevision === revision;
@@ -2345,6 +2375,7 @@ export class MseMediaSource implements MediaSourceLike {
   }
 
   private resetBuffers(): void {
+    this.resumeEdge = null;
     this.sampleFrameQuality();
     // Cancel any in-flight startup FIRST: a late seeked/play from the
     // superseded generation must not resurrect playback against new buffers.
@@ -4236,10 +4267,11 @@ export class MseMediaSource implements MediaSourceLike {
   }
 
   /** A native pause retires a point whose later range has not yet been observed. */
-  private handleCoveredPositionPause = (): void => { this.wedgeCoveredPosition = null; };
+  private handleCoveredPositionPause = (): void => { this.resumeEdge = null; this.wedgeCoveredPosition = null; };
 
   /** A user seek that settles between watchdog samples is not organic playback. */
   private handleWatchdogSeek = (): void => {
+    this.resumeEdge = null;
     if (this.wedgeSeekTarget !== null
         && Math.abs(this.video.currentTime - this.wedgeSeekTarget) <= MseMediaSource.GAP_MOVE_TOLERANCE_SEC) return;
     this.revokeSwitchRecovery();
@@ -4272,6 +4304,7 @@ export class MseMediaSource implements MediaSourceLike {
    * and the wedge could persist indefinitely behind periodic seeks.
    */
   private noteSelfSeek(): void {
+    this.resumeEdge = null;
     this.clearAdvancingWedgeState();
     this.revokeSwitchRecovery();
     this.clearVideoHoleEvidence(); this.handleWatchdogSeeked();
@@ -4330,10 +4363,10 @@ export class MseMediaSource implements MediaSourceLike {
     return true;
   }
 
-  private resyncToLiveEdge(target: number, reason: 'quota' | 'behind-live' | 'request'): void {
+  private resyncToLiveEdge(target: number, reason: 'quota' | 'behind-live' | 'request' | null): void {
     this.video.currentTime = target;
     this.noteSelfSeek();
-    this.onLiveEdgeResync?.(reason);
+    if (reason !== null) this.onLiveEdgeResync?.(reason);
   }
 
   /**
@@ -4717,6 +4750,7 @@ export class MseMediaSource implements MediaSourceLike {
     }
     if (this.destroyed || generation !== this.bufferGen) return;
     if (appended && this.liveStartupCushionUs !== null) void this.requestStartup();
+    if (appended) this.maybeResumeLive();
     // Behind-live cap: act on fresh data arrival (post-startup only).
     this.maybeChaseLiveEdge();
     this.drainQueue(mediaType);

@@ -653,6 +653,9 @@ export interface MediaSourceLike extends VideoPlayoutCounters {
    */
   seekToLiveEdge?(): boolean;
 
+  /** Arm or cancel a live resume across a pause hole; omission retains the current position. */
+  setLiveResumePending?(pending: boolean): void;
+
   /** Per-source replay state; display names remain unchanged when an opaque key is supplied. */
   getCommittedGroupFloor?(mediaType: 'video' | 'audio', trackName: string, sourceKey?: string): bigint | undefined;
   clearTimeline?(mediaType: 'video' | 'audio', trackName: string, sourceKey?: string): void;

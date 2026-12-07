@@ -1258,3 +1258,25 @@ describe.each([16, 18, 22] as const)('live downshift adoption, draft %s', draft 
   });
 
 });
+
+it('resumes across common buffered media while a video switch is still pending', async () => {
+  const f = await fixture(18, { controlledClock: true });
+  try {
+    await playOldPartial(f);
+    await f.pub.publish('video', 3n, 1n); await f.pub.publish('video', 3n, 2n, { closeGroup: true });
+    f.stallAt(4.5);
+    const arm = vi.spyOn(f.adapter, 'setLiveResumePending');
+    const switching = f.player.selectVideoTrack('nextVideo'); switching.catch(() => {});
+    await settle();
+    expect(f.pub.requestOf('nextVideo')).toBeDefined();
+    f.player.pause(); f.player.play();
+    expect.soft(arm).toHaveBeenCalledWith(true); await settle();
+    await f.pub.publishGroup('video', 7n); await f.advance(300);
+    expect(f.video.seekCount).toBe(0); // Audio still ends before the resumed video.
+    await f.pub.publishGroup('audio', 7n); await f.advance(300);
+    expect(f.elementRanges()).toContainEqual([9, 10.5]);
+    expect(f.video.currentTime).toBe(9); expect(f.video.seekCount).toBe(1);
+    expect(f.events.some(event => event.startsWith('quality_switched'))).toBe(false);
+    expect(f.jumps).toEqual([]); expect(f.fatal).toEqual([]);
+  } finally { await f.destroy(); }
+});

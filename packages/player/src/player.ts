@@ -5963,6 +5963,12 @@ export class MoqtPlayer {
       this.audioPipeline?.reset();
       this.resetMediaClock();
       this.recoveryController?.reset?.();
+      const tracks = (['video', 'audio'] as const).flatMap(role => {
+        const selected = this._selection[role];
+        return selected ? [this.catalogTrackFor(selected.name, selected.namespaceFields, role)] : [];
+      });
+      if (!this.commandDispatcher && !this.ownedSeekOutput && !this.activeMseSeek && !this.preparingMseSeek
+          && !this.hasCallerRange() && tracks.length > 0 && tracks.every(track => track?.isLive === true)) this.mediaSource?.setLiveResumePending?.(true);
     }
 
     // Liveness: drop stale arrival stamps — a pause (no delivery, no ticks)
@@ -18143,6 +18149,7 @@ export class MoqtPlayer {
       ended: new Set(), pump, completion: null, committed: false, positioned: false, retired: false };
     this.retireMseSeek(this.preparingMseSeek);
     this.preparingMseSeek = attempt;
+    source.setLiveResumePending?.(false);
     (this.seekPosition ??= new PlaybackPosition(() => {
       const state = this.stateMachine.state;
       return !this._destroyed && (state === PlayerState.PLAYING || state === PlayerState.PAUSED);
