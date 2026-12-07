@@ -56,7 +56,7 @@ export interface PlayerEventMap {
   /** Playback resumed after a stall. Not sent when the stall ends because of pause, seek,
    * destroy, a jump to the live edge or a late-audio slip, the end of the stream, or a media
    * gap that was already skipped, so not every `stall` is followed by an `unstall`. */
-  'unstall': Record<string, never>;
+  'unstall': UnstallEvent;
 
   /** Periodic stats update (~1Hz). Wire to stats overlay. */
   'stats': PlayerStats;
@@ -114,6 +114,11 @@ export interface AudiochangefailedEvent {
 }
 
 export interface StallEvent {
+  readonly durationMs: number;
+}
+
+export interface UnstallEvent {
+  /** Full outage length, from stall onset to recovery. */
   readonly durationMs: number;
 }
 

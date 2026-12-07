@@ -1066,9 +1066,9 @@ export class Player {
       this.emitter.emit('stall', { durationMs: e.durationMs });
     });
 
-    this.engine.on('stall_recovered', () => {
+    this.engine.on('stall_recovered', (e) => {
       if (this.presentationRetired) return;
-      this.emitter.emit('unstall', {});
+      this.emitter.emit('unstall', { durationMs: e.durationMs });
     });
 
     this.engine.on('state_changed', (e) => {

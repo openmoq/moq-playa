@@ -228,6 +228,7 @@ player.on('audiochangefailed', ({ trackId, message }) => console.warn(trackId, m
 player.on('programchange',  ({ program }) => console.log(program));
 player.on('viewchange',     ({ view }) => console.log(view));
 player.on('stall',          ({ durationMs }) => console.log(durationMs));
+player.on('unstall',        ({ durationMs }) => console.log(durationMs)); // Full outage from stall onset to recovery.
 player.on('error',          ({ severity, code, message }) => console.error(severity, code, message));
 player.on('statechange',    ({ state }) => console.log(state));
 ```

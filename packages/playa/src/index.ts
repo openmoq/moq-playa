@@ -28,6 +28,7 @@ export type {
   AudiochangeEvent,
   AudiochangefailedEvent,
   StallEvent,
+  UnstallEvent,
   ErrorEvent,
   StatechangeEvent,
 } from './events.js';

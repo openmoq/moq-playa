@@ -15,24 +15,24 @@ async function observe(run: (events: unknown[], engine: TypedEmitter<PlayerEvent
   try { run(events, engine.emitter); } finally { await player.destroy(); }
 }
 
-it('forwards stall and recovery once each in order with an empty recovery payload', async () => {
+it('forwards stall and recovery once each in order with the full outage duration', async () => {
   await observe((events, engine) => {
     engine.emit('stall', { type: 'stall', durationMs: 250 });
     expect(events).toEqual([['stall', { durationMs: 250 }]]);
     engine.emit('stall_recovered', { type: 'stall_recovered', durationMs: 7250 });
-    expect(events).toEqual([['stall', { durationMs: 250 }], ['unstall', {}]]);
+    expect(events).toEqual([['stall', { durationMs: 250 }], ['unstall', { durationMs: 7250 }]]);
   });
 });
 
 it('forwards two consecutive stall and recovery episodes in order', async () => {
   await observe((events, engine) => {
-    for (const durationMs of [250, 500]) {
+    for (const [durationMs, recoveryDurationMs] of [[250, 750], [500, 1750]] as const) {
       engine.emit('stall', { type: 'stall', durationMs });
-      engine.emit('stall_recovered', { type: 'stall_recovered', durationMs: 750 });
+      engine.emit('stall_recovered', { type: 'stall_recovered', durationMs: recoveryDurationMs });
     }
     expect(events).toEqual([
-      ['stall', { durationMs: 250 }], ['unstall', {}],
-      ['stall', { durationMs: 500 }], ['unstall', {}],
+      ['stall', { durationMs: 250 }], ['unstall', { durationMs: 750 }],
+      ['stall', { durationMs: 500 }], ['unstall', { durationMs: 1750 }],
     ]);
   });
 });
