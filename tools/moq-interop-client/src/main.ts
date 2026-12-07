@@ -221,6 +221,21 @@ export class Inbox {
   }
 }
 
+type DiagnosticRole = "client" | "publisher" | "subscriber";
+type SessionDiagnostic = {
+  moqt_version?: string;
+  transport?: "webtransport-h3" | "webtransport-h2" | "quic";
+  webtransport_protocol?: string;
+  alpn?: string;
+};
+
+// JSON escapes are YAML double-quoted escapes too. Escape YAML line separators
+// and the remaining control range so every scalar stays on one physical line.
+function yamlString(value: string): string {
+  return JSON.stringify(value).replace(/[\u007f-\u009f\u2028\u2029]/g,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 type Peer = { conn: any; transport: any; inbox: Inbox };
 
 /** Per-case fatal signal. onError, stray async faults and publisher-response
@@ -254,8 +269,24 @@ class Fatal {
 export class CaseScope {
   readonly fatal = new Fatal();
   private peers: Peer[] = [];
-  track(p: Peer) {
+  readonly sessions: Partial<Record<DiagnosticRole, SessionDiagnostic>> = {};
+  track(p: Peer, role?: DiagnosticRole) {
     if (!this.peers.includes(p)) this.peers.push(p);
+    if (role && !this.sessions[role]) {
+      const protocol: unknown = p.transport.protocol;
+      const native = p.transport.kind === "quic";
+      const session: SessionDiagnostic = {};
+      if (native) session.transport = "quic";
+      else if (p.transport.reliability === "supports-unreliable") session.transport = "webtransport-h3";
+      else if (p.transport.reliability === "reliable-only") session.transport = "webtransport-h2";
+      if (typeof protocol === "string" && protocol.length) {
+        if (/^moqt-(?:1[5-9]|[2-9][0-9])$/.test(protocol) || protocol === "moqt")
+          session.moqt_version = protocol;
+        if (native) session.alpn = protocol;
+        else session.webtransport_protocol = protocol;
+      }
+      this.sessions[role] = session;
+    }
     return p;
   }
   qlog: string[] = [];
@@ -273,8 +304,8 @@ export class CaseScope {
   }
 }
 
-export type ConnectFn = (draft: number, label: string, scope: CaseScope) => Promise<Peer>;
-let connectImpl: ConnectFn = (d, l, sc) => connectPeer(d, l, sc);
+export type ConnectFn = (draft: number, label: string, scope: CaseScope, role?: DiagnosticRole) => Promise<Peer>;
+let connectImpl: ConnectFn = (d, l, sc, role) => connectPeer(d, l, sc, CONNECT_PEER_DEFAULTS, role);
 export function __setConnect(f: ConnectFn) { connectImpl = f; }
 
 export interface ConnectPeerDependencies {
@@ -292,6 +323,7 @@ export async function connectPeer(
   label: string,
   scope: CaseScope,
   dependencies: ConnectPeerDependencies = CONNECT_PEER_DEFAULTS,
+  role?: DiagnosticRole,
 ): Promise<Peer> {
   const raw = await dependencies.makeTransport(RELAY_URL, draft);
   const transport = WIRE_TAP ? tapTransport(raw, label) : raw;
@@ -323,7 +355,7 @@ export async function connectPeer(
   const setupOptions = draft === 16
     ? { maxRequestId: varint(LEGACY_MAX_REQUEST_ID) }
     : {};
-  const peer = scope.track({ conn, transport, inbox });
+  const peer = scope.track({ conn, transport, inbox }, role);
   await conn.connect(transport, setupOptions);
   diag(`${label}: connected draft=${draft} negotiated protocol='${transport.protocol ?? ""}'`);
   return peer;
@@ -409,18 +441,18 @@ async function announceAccepted(peer: Peer, scope: CaseScope, label: string): Pr
 }
 
 export async function caseSetupOnly(draft: number, scope: CaseScope) {
-  scope.track(await connectImpl(draft, "setup", scope));
+  scope.track(await connectImpl(draft, "setup", scope, "client"), "client");
   // teardown happens in the case runner's finally; an error or unsettled close
   // there fails the case.
 }
 
 export async function caseAnnounceOnly(draft: number, scope: CaseScope) {
-  const p = scope.track(await connectImpl(draft, "announce", scope));
+  const p = scope.track(await connectImpl(draft, "announce", scope, "publisher"), "publisher");
   await announceAccepted(p, scope, "announce");
 }
 
 export async function casePublishNamespaceDone(draft: number, scope: CaseScope) {
-  const p = scope.track(await connectImpl(draft, "ns-done", scope));
+  const p = scope.track(await connectImpl(draft, "ns-done", scope, "publisher"), "publisher");
   const rid = await announceAccepted(p, scope, "ns-done");
   // draft-18 has no PUBLISH_NAMESPACE_DONE message: withdrawal cancels the
   // request stream and there is no peer ACK. The application-visible contract
@@ -434,7 +466,7 @@ export async function casePublishNamespaceDone(draft: number, scope: CaseScope) 
 }
 
 export async function caseSubscribeError(draft: number, scope: CaseScope) {
-  const p = scope.track(await connectImpl(draft, "sub-error", scope));
+  const p = scope.track(await connectImpl(draft, "sub-error", scope, "subscriber"), "subscriber");
   const id = await emitSubscribe(p, scope, MISSING_NAMESPACE, MISSING_TRACK, "sub-error");
   const msg = await scope.race(p.inbox.await(id, ["REQUEST_ERROR", "SUBSCRIBE_OK"], bound(8000), "subscribe to unknown namespace"));
   const t = (msg as any).type;
@@ -443,11 +475,11 @@ export async function caseSubscribeError(draft: number, scope: CaseScope) {
 }
 
 export async function caseAnnounceSubscribe(draft: number, scope: CaseScope) {
-  const pub = scope.track(await connectImpl(draft, "publisher", scope));
+  const pub = scope.track(await connectImpl(draft, "publisher", scope, "publisher"), "publisher");
   const acc = installPublisherAccept(pub, scope);   // installed BEFORE announcing
   await announceAccepted(pub, scope, "publisher");
 
-  const sub = scope.track(await connectImpl(draft, "subscriber", scope));
+  const sub = scope.track(await connectImpl(draft, "subscriber", scope, "subscriber"), "subscriber");
   const id = await emitSubscribe(sub, scope, NAMESPACE, TRACK, "subscriber");
   const msg = await scope.race(sub.inbox.await(id, ["SUBSCRIBE_OK", "REQUEST_ERROR"], bound(8000), "subscribe to announced track"));
   if ((msg as any).type !== "SUBSCRIBE_OK") throw new Error(`expected SUBSCRIBE_OK, got ${(msg as any).type}`);
@@ -459,7 +491,7 @@ export async function caseAnnounceSubscribe(draft: number, scope: CaseScope) {
 }
 
 export async function caseSubscribeBeforeAnnounce(draft: number, scope: CaseScope) {
-  const sub = scope.track(await connectImpl(draft, "subscriber", scope));
+  const sub = scope.track(await connectImpl(draft, "subscriber", scope, "subscriber"), "subscriber");
   const id = await emitSubscribe(sub, scope, NAMESPACE, TRACK, "subscriber");
   const early = sub.inbox.await(id, ["SUBSCRIBE_OK", "REQUEST_ERROR"], bound(12000), "subscribe before announce");
   early.catch(() => { /* consumed below; kept from becoming a stray rejection */ });
@@ -467,7 +499,7 @@ export async function caseSubscribeBeforeAnnounce(draft: number, scope: CaseScop
   // The publisher half runs regardless of an immediate rejection, or a relay
   // that rejects instantly would pass a case named for announcing.
   await new Promise((r) => setTimeout(r, bound(500)));
-  const pub = scope.track(await connectImpl(draft, "publisher", scope));
+  const pub = scope.track(await connectImpl(draft, "publisher", scope, "publisher"), "publisher");
   const acc = installPublisherAccept(pub, scope);
   await announceAccepted(pub, scope, "publisher");
 
@@ -549,12 +581,21 @@ async function main() {
     } else {
       failed++;
       out(`not ok ${i + 1} - ${name}`);
-      out("  ---");
-      out(`  message: ${String(verdict.message).replace(/\n/g, " ")}`);
-      if (cleanup.length) out(`  teardown: ${cleanup.join("; ").replace(/\n/g, " ")}`);
-      if (scope.qlog.length) out(`  qlog_control_events: ${scope.qlog.length}`);
-      out("  ...");
     }
+    out("  ---");
+    const sessions = Object.entries(scope.sessions);
+    out(sessions.length ? "  sessions:" : "  sessions: {}");
+    for (const [role, session] of sessions) {
+      out(Object.keys(session).length ? `    ${role}:` : `    ${role}: {}`);
+      for (const [field, value] of Object.entries(session))
+        out(`      ${field}: ${yamlString(value)}`);
+    }
+    if (verdict) {
+      out(`  message: ${yamlString(verdict.message)}`);
+      if (cleanup.length) out(`  teardown: ${yamlString(cleanup.join("; "))}`);
+      if (scope.qlog.length) out(`  qlog_control_events: ${scope.qlog.length}`);
+    }
+    out("  ...");
     for (const q of scope.qlog) diag(`qlog[${name}] ${q}`);
   }
   process.exit(failed === 0 ? 0 : 1);
