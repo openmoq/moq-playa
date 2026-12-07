@@ -28,8 +28,8 @@ const mseProgram = params.has('mseProgram') ? observeMseProgramSwitch() : undefi
 const abr = params.get('abr') === '1';
 canvas.width = 640;
 canvas.height = 360;
-const canvasObserver = frameOutput ? observeCanvas(canvas) : undefined;
 const audioObserver = webAudioOutput ? observeAudio() : undefined;
+const canvasObserver = frameOutput ? observeCanvas(canvas, () => audioObserver?.taps[0]?.context) : undefined;
 const decodedSource = frameOutput ? runtimeMedia ? observeProgramDecodedSource() : observeDecodedSource() : undefined;
 const pinHex = params.get('hash')!;
 if (!/^[a-f0-9]{64}$/.test(pinHex)) throw new Error('Missing local certificate pin');
@@ -210,6 +210,7 @@ function sample(): void {
     ...(canvasObserver ? { frameTimestampUs: canvasObserver.timestampUs } : {}),
     ...(canvasObserver?.lastDrawTimestampUs !== undefined ? { nativeDrawTimestampUs: canvasObserver.lastDrawTimestampUs } : {}),
     ...(canvasObserver?.lastDrawTimeMs !== undefined ? { nativeDrawTimeMs: canvasObserver.lastDrawTimeMs } : {}),
+    ...(canvasObserver?.lastDrawAudioTimeUs !== undefined ? { nativeDrawAudioTimeUs: canvasObserver.lastDrawAudioTimeUs } : {}),
     videoPresentation: presentation ? {
       frameTimestampUs: presentation.frameTimestampUs?.toString() ?? null,
       timestampDomain: presentation.timestampDomain,
