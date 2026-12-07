@@ -162,6 +162,7 @@ testImport('DevTools registry and carrier', `
   registry.dispose();
 `);
 testImport('@openmoq/devtools/player', `import { installPlayerDiagnostics } from '@openmoq/devtools/player'; if (typeof installPlayerDiagnostics !== 'function') throw new Error('Missing optional player adapter');`);
+testImport('@openmoq/devtools/connection', `import { installConnectionDiagnostics } from '@openmoq/devtools/connection'; if (typeof installConnectionDiagnostics !== 'function') throw new Error('Missing optional connection adapter');`);
 
 testImport('@openmoq/player/diagnostics', `import { createMediaDiagnostics } from '@openmoq/player/diagnostics'; void createMediaDiagnostics`);
 testImport('@openmoq/transport/trace-recorder', `import '@openmoq/transport/trace-recorder'`);
@@ -177,6 +178,7 @@ console.log('\nNamed exports from roots (must succeed):');
 
 testImport('DevTools protocol fixtures and cursor', `import { decodeMessage, encodeMessage, cursorFromSnapshot, advanceCursor } from '@openmoq/devtools-protocol'; import { snapshotFixture, batchFixture } from '@openmoq/devtools-protocol/fixtures'; const s = decodeMessage(encodeMessage(snapshotFixture)); const b = decodeMessage(encodeMessage(batchFixture)); if (!s.ok || s.message.kind !== 'snapshot' || !b.ok || b.message.kind !== 'batch') throw 1; const result = advanceCursor(cursorFromSnapshot(s.message), b.message); if (result.kind !== 'accept' || result.lost || result.cursor.watermark !== '6') throw 1;`);
 
+testImport('createConnectionStatsSource', `import { createConnectionStatsSource } from '@openmoq/webtransport/stats'; if (typeof createConnectionStatsSource !== 'function') throw 1;`);
 testImport('MoqtConnection',     `import { MoqtConnection } from '@openmoq/webtransport'; if (!MoqtConnection) throw 1;`);
 testImport('MoqtConnectionError', `import { MoqtConnectionError } from '@openmoq/webtransport'; if (!MoqtConnectionError) throw 1;`);
 testImport('connectQuic',         `import { connectQuic, parseMoqtUri } from '@openmoq/quic'; if (typeof connectQuic !== 'function') throw 1; if (parseMoqtUri('moqt://example.com/moq').setup.path !== '/moq') throw 1;`);
@@ -190,7 +192,9 @@ for (const pkg of ['webtransport', 'player', 'playa']) {
   ].join(' '));
 }
 testImport('checkSupport',       `import { checkSupport } from '@openmoq/player'; if (!checkSupport) throw 1;`);
-testImport('PlayerErrorCode',    `import { PlayerErrorCode } from '@openmoq/player'; if (!PlayerErrorCode) throw 1;`);
+for (const pkg of ['player', 'playa']) {
+  testImport(`PlayerErrorCode from @openmoq/${pkg}`, `import { PlayerErrorCode } from '@openmoq/${pkg}'; if (PlayerErrorCode.LOAD_FAILED !== 0x1301) throw 1;`);
+}
 testImport('varint',             `import { varint } from '@openmoq/transport'; if (!varint) throw 1;`);
 testImport('Session',            `import { Session } from '@openmoq/transport'; if (!Session) throw 1;`);
 testImport('parseCatalog',       `import { parseCatalog } from '@openmoq/msf'; if (!parseCatalog) throw 1;`);
@@ -225,6 +229,35 @@ console.log('\nTrimmed @openmoq/browser internals (must not be in root):');
 testImport('H264Strategy not in root', `import { H264Strategy } from '@openmoq/browser'; if (!H264Strategy) throw 1;`, false);
 testImport('isAnnexB not in root',     `import { isAnnexB } from '@openmoq/browser'; if (!isAnnexB) throw 1;`, false);
 testImport('readU32 not in root',      `import { readU32 } from '@openmoq/browser'; if (!readU32) throw 1;`, false);
+
+// Compile against the published declarations, without workspace source aliases.
+const statsConsumer = join(consumerDir, 'stats.mts');
+writeFileSync(statsConsumer, `
+import { MoqtPlayer } from '@openmoq/player';
+import * as root from '@openmoq/player';
+import { Player } from '@openmoq/playa';
+import { createStatsSource, type PlayerStatsReport } from '@openmoq/player/diagnostics';
+declare const engine: MoqtPlayer;
+declare const facade: Player;
+const report: Promise<PlayerStatsReport> = createStatsSource(engine).getStats();
+createStatsSource(facade.diagnosticSource).getStats();
+// @ts-expect-error Ordinary engines have no report method.
+engine.getStats();
+// @ts-expect-error Ordinary facades have no report method.
+facade.getStats();
+// @ts-expect-error The root does not import the optional implementation.
+root.createStatsSource(engine);
+// @ts-expect-error The root has no report method.
+root.getStats();
+void report;
+`);
+try {
+  execFileSync(process.execPath, [join(ROOT, 'node_modules/typescript/bin/tsc'), '--noEmit', '--strict',
+    '--skipLibCheck', '--target', 'ES2022', '--module', 'NodeNext', statsConsumer], { stdio: 'pipe' });
+  passed++; console.log('  PASS optional stats declarations');
+} catch (error) {
+  failed++; console.error('  FAIL optional stats declarations', error.stdout?.toString() ?? error);
+}
 
 // ── Summary ──────────────────────────────────────────────────────────
 

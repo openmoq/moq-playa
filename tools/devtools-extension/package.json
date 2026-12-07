@@ -6,7 +6,8 @@
   "scripts": {
     "build": "node build.mjs",
     "test": "cd ../.. && vitest run tools/devtools-extension/src",
-    "test:browser": "node test/real-panel.mjs",
+    "test:browser": "node test/panel-layout.mjs && node test/real-panel.mjs",
+    "test:browser:layout": "node test/panel-layout.mjs",
     "test:browser:negative": "node test/real-panel.mjs --mutate-row-cache",
     "test:browser:slow-frontend": "node test/real-panel.mjs --control=slow-frontend",
     "test:browser:tab": "node test/real-tab.mjs",

@@ -36,12 +36,212 @@ export interface Location {
   readonly objectId: bigint;
 }
 
+/** Experimental receive counts; snapshots contain no owner references. */
+export interface ReceiveStats {
+  /** Objects delivered to this subscription; duplicates count once. Session totals count every
+   * decoded Object (including duplicates, FETCH and fill), excluding end markers. Initially zero. */
+  readonly objectsReceived: number;
+  /** Object payload bytes only, excluding headers and properties; initially zero. */
+  readonly payloadBytesReceived: number;
+  /** Last complete receipt in performance.now() milliseconds; absent before receipt. */
+  readonly lastObjectReceivedMs?: number;
+  /** Peer-reset subgroup streams by numeric reset code; absent codes count as zero. */
+  readonly subgroupStreamResetsByCode: Readonly<Record<number, number>>;
+  /** Resets with codes beyond the first 16 distinct codes; initially zero. */
+  readonly subgroupStreamResetsOverflow: number;
+}
+
+/** @experimental Stable local causes, independent of the draft's control-stream topology. */
+export type SubscriptionEndedBy = 'unsubscribed' | 'publish-done' | 'request-error' | 'request-closed' | 'rollback' | 'session-closed';
+
+/** @experimental On-demand receive snapshot; totals include subgroup, datagram, FETCH and fill objects. */
+export interface SessionReceiveStats {
+  /** @experimental Absent when request accounting is unavailable. */
+  readonly requests?: import('./request-stats.js').SessionRequestStats;
+  readonly close: { readonly code: number; readonly reason: string } | null;
+  readonly totals: ReceiveStats;
+  readonly subscriptions: readonly SubscriptionReceiveStats[];
+  readonly endedSubscriptions: readonly SubscriptionReceiveStats[];
+}
+
+/** @experimental Detached send counts. Sent means handed to the transport, not delivered.
+ * Counters start at zero and include subgroup and datagram Objects, excluding FETCH/fill. */
+export interface SendStats {
+  /** Objects whose write fulfilled; failed writes do not count. */
+  readonly objectsSent: number;
+  /** Payload bytes of those Objects, excluding headers and properties. */
+  readonly payloadBytesSent: number;
+  /** Subgroup streams whose header write fulfilled. */
+  readonly subgroupStreamsOpened: number;
+  /** Subgroup streams whose FIN fulfilled; resets do not count. */
+  readonly subgroupStreamsClosed: number;
+  /** Proven subgroup resets sent, by wire code (0 for uncoded reasons); absent codes count as zero. */
+  readonly subgroupStreamResetsSentByCode: Readonly<Record<number, number>>;
+  /** Resets beyond the first 16 distinct sent codes; initially zero. */
+  readonly subgroupStreamResetsSentOverflow: number;
+  /** Object send refusals: ended (terminated/terminating), paused (Forward State 0),
+   * outside-filter (Location Filter). Absent keys count as zero; stream opens and caller errors are excluded. */
+  readonly objectsRefusedByReason: Readonly<Partial<Record<'ended' | 'paused' | 'outside-filter', number>>>;
+  /** Refusals beyond the first 16 distinct reasons; initially zero, reserved for keys added later. */
+  readonly objectsRefusedOverflow: number;
+  /** Datagram writes that fulfilled; absent on drafts 14 and 16. */
+  readonly datagramsSent?: number;
+  /** Last fulfilled Object write in performance.now() milliseconds; absent before sending. */
+  readonly lastObjectSentMs?: number;
+}
+
+/** @experimental Detached identity, counts and end cause for a served subscription. */
+export interface PublicationSendStats extends SendStats {
+  /** Current subscription state; absent for ended publications. */
+  readonly state?: SubscriptionStateValue;
+  /** Current header-written streams until FIN fulfills or a reset attempt settles; absent when unmeasured or ended.
+   * Rejected resets also count out; outside open cleanup, an unproven reset closes the session unless FIN fulfilled.
+   * STOP_SENDING is not watched: counted until the next failed write or stream end is observed.
+   * Streams settling after publication removal appear only in session sendGauges. */
+  readonly openSubgroupStreams?: number;
+  /** Current unsettled subgroup/datagram Object writes; absent when unmeasured or ended. */
+  readonly objectsInFlight?: number;
+  /** Current forwarding state (1 forwarding, 0 paused); absent for ended publications. */
+  readonly forwardState?: ForwardStateValue;
+  /** Current subscriber priority (lower is more urgent); absent when unknown or ended. */
+  readonly subscriberPriority?: Varint;
+  readonly requestId: bigint;
+  readonly trackAlias: bigint | undefined;
+  readonly trackNamespace: readonly (readonly number[])[] | undefined;
+  readonly trackName: readonly number[] | undefined;
+  readonly initiatedBy: 'subscribe' | 'publish';
+  /** Null while live; otherwise the protocol cause or local removal cause. */
+  readonly endedBy: SubscriptionEndedBy | null;
+  /** PUBLISH_DONE status; present with undefined unless ended by PUBLISH_DONE. */
+  readonly terminationCode: bigint | undefined;
+  /** Refusal code; present with undefined unless ended by REQUEST_ERROR. */
+  readonly errorCode: bigint | undefined;
+  /** Terminal message reason; present with undefined without a terminal message. */
+  readonly errorReason: string | undefined;
+}
+
+/** @experimental On-demand snapshot; reads change nothing and retain no owner references. */
+export interface SessionStats extends SessionReceiveStats {
+  /** Current values across all publications, including writes settling after removal; not cumulative totals.
+   * Absent without adapter measurements; excludes FETCH/fill. Members have the publication gauge semantics. */
+  readonly sendGauges?: Pick<PublicationSendStats, 'openSubgroupStreams' | 'objectsInFlight'>;
+  /** Counts across all publications, including ended publications, accumulated at each send. */
+  readonly sendTotals: SendStats & {
+    /** FETCH/fill Objects whose write resolved: handed to the transport, not delivered. Absent before draft 18. */
+    readonly fetchObjectsSent?: number;
+    /** Payload bytes of those Objects, excluding headers/properties and failed writes. Absent before draft 18. */
+    readonly fetchPayloadBytesSent?: number;
+  };
+  /** Accepted inbound SUBSCRIBEs and our outbound PUBLISHes; ended publications are absent. */
+  readonly publications: readonly PublicationSendStats[];
+  /** Most recent 32 ended publications, oldest first; retained at removal, independently of receive history.
+   * Includes writes and resets proven after removal; reads never change retention.
+   * Current gauges are omitted because an ended publication no longer has live state. */
+  readonly endedPublications: readonly PublicationSendStats[];
+}
+
+/** @internal Mutable storage owned by a publication or its session. */
+export class SendCounters {
+  objectsSent = 0;
+  payloadBytesSent = 0;
+  subgroupStreamsOpened = 0;
+  subgroupStreamsClosed = 0;
+  subgroupStreamResetsSentByCode: Record<number, number> = {};
+  subgroupStreamResetsSentOverflow = 0;
+  objectsRefusedByReason: Partial<Record<keyof SendStats['objectsRefusedByReason'], number>> = Object.create(null);
+  objectsRefusedOverflow = 0;
+  datagramsSent = 0;
+  lastObjectSentMs: number | undefined;
+
+  object(bytes: number, atMs: number): void {
+    this.objectsSent++;
+    this.payloadBytesSent += bytes;
+    this.lastObjectSentMs = Math.max(this.lastObjectSentMs ?? atMs, atMs);
+  }
+
+  reset(code: number): void {
+    const prior = this.subgroupStreamResetsSentByCode[code];
+    if (prior === undefined && Object.keys(this.subgroupStreamResetsSentByCode).length >= 16) {
+      this.subgroupStreamResetsSentOverflow++;
+    } else this.subgroupStreamResetsSentByCode[code] = (prior ?? 0) + 1;
+  }
+
+  refuse(reason: keyof SendStats['objectsRefusedByReason']): void {
+    const prior = this.objectsRefusedByReason[reason];
+    if (prior === undefined && Object.keys(this.objectsRefusedByReason).length >= 16) {
+      this.objectsRefusedOverflow++;
+    } else this.objectsRefusedByReason[reason] = (prior ?? 0) + 1;
+  }
+
+  snapshot(datagrams: boolean): SendStats {
+    const { datagramsSent, lastObjectSentMs, ...counts } = this;
+    return { ...counts, objectsRefusedByReason: { ...this.objectsRefusedByReason }, subgroupStreamResetsSentByCode: { ...this.subgroupStreamResetsSentByCode }, ...(datagrams ? { datagramsSent } : {}),
+      ...(lastObjectSentMs !== undefined ? { lastObjectSentMs } : {}) };
+  }
+}
+
+/** Experimental detached subscription identity, receive counts, and known end cause. */
+export interface SubscriptionReceiveStats extends ReceiveStats {
+  readonly requestId: bigint;
+  readonly trackAlias: bigint | undefined;
+  readonly trackNamespace: readonly (readonly number[])[] | undefined;
+  readonly trackName: readonly number[] | undefined;
+  /** Null while live; otherwise the protocol cause or the local removal cause. */
+  readonly endedBy: SubscriptionEndedBy | null;
+  readonly errorCode: bigint | undefined;
+  readonly terminationCode: bigint | undefined;
+  readonly errorReason: string | undefined;
+}
+
+/** @internal Mutable storage shared by subscription and session owners. */
+export class ReceiveCounters {
+  objectsReceived = 0;
+  payloadBytesReceived = 0;
+  lastObjectReceivedMs: number | undefined;
+  subgroupStreamResetsByCode: Record<number, number> = {};
+  subgroupStreamResetsOverflow = 0;
+
+  object(bytes: number, atMs: number): void {
+    this.objectsReceived++;
+    this.payloadBytesReceived += bytes;
+    this.lastObjectReceivedMs = Math.max(this.lastObjectReceivedMs ?? atMs, atMs);
+  }
+
+  reset(code: number): void {
+    const prior = this.subgroupStreamResetsByCode[code];
+    // Cover ordinary protocol codes while bounding peer-controlled storage.
+    if (prior === undefined && Object.keys(this.subgroupStreamResetsByCode).length >= 16) {
+      this.subgroupStreamResetsOverflow++;
+    } else this.subgroupStreamResetsByCode[code] = (prior ?? 0) + 1;
+  }
+
+  snapshot(): ReceiveStats {
+    const { lastObjectReceivedMs, ...counts } = this;
+    return { ...counts, ...(lastObjectReceivedMs !== undefined ? { lastObjectReceivedMs } : {}),
+      subgroupStreamResetsByCode: { ...this.subgroupStreamResetsByCode } };
+  }
+}
+
 /**
  * Manages the state machine for a single subscription.
  * Priority and filter retain initial values or the last accepted update; draft 14
  * updates apply inline. These values do not prove remote scheduling or a data cutoff.
  */
 export class SubscriptionStateMachine {
+  /** @internal Send accounting by the binding; independent of protocol streamCount. */
+  readonly sent = new SendCounters();
+  private readonly received = new ReceiveCounters();
+  private receiveEnded = false;
+  /** @experimental Counts delivered subgroup objects and datagrams only; FETCH and fill objects belong to session totals. */
+  get receiveStats(): ReceiveStats { return this.received.snapshot(); }
+  /** @internal Receipt accounting by the session's binding; no protocol transition. */
+  recordObjectReceived(bytes: number, atMs: number): void { if (!this.receiveEnded && !this.isTerminated) this.received.object(bytes, atMs); }
+  /** @internal Peer reset accounting by the session's binding. */
+  recordSubgroupReset(code: number): void { this.received.reset(code); }
+
+  /** @internal Freeze counters when the receiver leaves the session, even without a protocol transition. */
+  endReceiveStats(): void { this.receiveEnded = true; }
+
   requestedGroupOrder: GroupOrder | undefined;
   publisherGroupOrder: GroupOrder = 'ascending';
   locationWindow: SubscriptionWindow | undefined;

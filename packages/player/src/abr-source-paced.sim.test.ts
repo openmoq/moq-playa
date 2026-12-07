@@ -56,11 +56,11 @@ const LADDER: readonly Rung[] = [
   { name: 'v400', bitrateBps: 400_000 },
 ];
 
-function frameBytes(bitrateBps: number, frameIndex: number): number {
-  const gopBytes = bitrateBps * (GOP_FRAMES / FPS) / 8;
-  return Math.round(frameIndex % GOP_FRAMES === 0
-    ? gopBytes * KEYFRAME_SHARE
-    : gopBytes * (1 - KEYFRAME_SHARE) / (GOP_FRAMES - 1));
+function frameBytes(bitrateBps: number, frameIndex: number, groupFrames = GOP_FRAMES, keyframeShare = KEYFRAME_SHARE): number {
+  const gopBytes = bitrateBps * (groupFrames / FPS) / 8;
+  return Math.round(frameIndex % groupFrames === 0
+    ? gopBytes * keyframeShare
+    : gopBytes * (1 - keyframeShare) / (groupFrames - 1));
 }
 
 function catalogJson(packaging: 'loc' | 'cmaf', cmafHeader: 'real' | 'opaque' = 'real'): string {
@@ -141,6 +141,7 @@ class SourcePacedRelay {
   /** Bytes the link carried — the ground truth an estimator should approach. */
   carriedBits = 0;
   /** Every SUBSCRIBE the player sent, in order. */
+  readonly unsubscribes: { atUs: number; requestId: bigint }[] = [];
   readonly subscribes: { atUs: number; requestId: bigint; trackName: string; options: any }[] = [];
   /** Every REQUEST_UPDATE the player sent, in order. */
   readonly updates: { atUs: number; requestId: bigint; options: any }[] = [];
@@ -170,6 +171,8 @@ class SourcePacedRelay {
     private readonly joiningFetchMode: 'serve' | 'refuse' | 'stall' = 'serve',
     /** Draft 22: the past comes as a fill on the SUBSCRIBE (§3.4), and there is no Joining FETCH. */
     private readonly draft: 14 | 16 | 18 | 22 = 16,
+    private readonly groupFrames = GOP_FRAMES,
+    private readonly keyframeShare = KEYFRAME_SHARE,
   ) {
     const relay = this;
     // The mock implements only the player-facing surface; expose typed delivery callbacks here.
@@ -190,12 +193,12 @@ class SourcePacedRelay {
           return varint(requestId);
         }
         relay.addSubscription(requestId, new TextDecoder().decode(name), opts?.subscriptionFilter, opts?.subscriberPriority);
-        const fillStart = opts?.fill?.filter?.type === 'AbsoluteStart' ? Number(opts.fill.filter.startGroup) * GOP_FRAMES : undefined;
+        const fillStart = opts?.fill?.filter?.type === 'AbsoluteStart' ? Number(opts.fill.filter.startGroup) * this.groupFrames : undefined;
         const sub = relay.subs.get(requestId)!;
         if ((relay.draft === 22) && fillStart !== undefined && fillStart <= sub.joiningFrame) {
           // The fill stream bears the SUBSCRIBE's Request ID.
           relay.fills.push({ atUs: relay.nowUs, requestId, startGroup: BigInt(opts.fill.filter.startGroup) });
-          relay.fetches.push({
+          if (relay.joiningFetchMode === 'serve') relay.fetches.push({
             requestId, streamId: requestId * 1_000_000n + 999_999n, sub, nextFrame: fillStart, lastFrame: sub.joiningFrame,
             releaseAtUs: relay.nowUs + 2 * PATH_DELAY_US, priority: Number(opts.fill.subscriberPriority ?? sub.priority), started: false, fill: true,
           });
@@ -210,12 +213,13 @@ class SourcePacedRelay {
         if (sub !== undefined && opts?.forward !== undefined) {
           const forward = Number(opts.forward);
           // Resuming a live track starts at the next group; what was held back is skipped.
-          if (sub.paused && forward === 1) sub.nextFrame = Math.max(sub.nextFrame, Number(relay.liveGroup() + 1n) * GOP_FRAMES);
+          if (sub.paused && forward === 1) sub.nextFrame = Math.max(sub.nextFrame, Number(relay.liveGroup() + 1n) * this.groupFrames);
           sub.paused = forward === 0;
         }
         return varint(relay.allocateRequestId());
       }),
       unsubscribe: vi.fn(async (id: bigint) => {
+        relay.unsubscribes.push({ atUs: relay.nowUs, requestId: BigInt(id) });
         const sub = relay.subs.get(BigInt(id));
         if (sub) sub.active = false;
       }),
@@ -228,7 +232,7 @@ class SourcePacedRelay {
         opts?.onRequestId?.(requestId);
         relay.joiningFetches.push({ atUs: relay.nowUs, requestId, options: opts });
         const sub = relay.subs.get(BigInt(opts.joiningRequestId));
-        const first = Number(opts.joiningStart) * GOP_FRAMES;
+        const first = Number(opts.joiningStart) * this.groupFrames;
         if ((relay.draft === 22)) throw new Error('draft-22 has no Joining FETCH');
         if (relay.joiningFetchMode === 'refuse') throw new Error('REQUEST_ERROR NOT_SUPPORTED');
         if (relay.joiningFetchMode === 'stall') return varint(requestId);
@@ -255,7 +259,7 @@ class SourcePacedRelay {
   }
 
   liveGroup(): bigint {
-    return BigInt(Math.floor(this.nowUs / FRAME_US / GOP_FRAMES));
+    return BigInt(Math.floor(this.nowUs / FRAME_US / this.groupFrames));
   }
 
   private addSubscription(requestId: bigint, trackName: string, filter: any, subscriberPriority?: unknown): void {
@@ -264,12 +268,12 @@ class SourcePacedRelay {
     // filter may name a start in the past, but nothing before the Largest
     // Object is sent. The past comes by FETCH.
     const largestFrame = Math.floor(this.nowUs / FRAME_US);
-    const nextGroupStart = Number(this.liveGroup() + 1n) * GOP_FRAMES;
+    const nextGroupStart = Number(this.liveGroup() + 1n) * this.groupFrames;
     const nextFrame = filter?.type === 'LargestObject' ? largestFrame + 1
-      : filter?.type === 'AbsoluteStart' ? Math.max(Number(filter.startGroup) * GOP_FRAMES, largestFrame + 1)
+      : filter?.type === 'AbsoluteStart' ? Math.max(Number(filter.startGroup) * this.groupFrames, largestFrame + 1)
         : nextGroupStart;
     this.subs.set(requestId, {
-      requestId, alias: requestId + 1000n, trackName, startGroup: BigInt(Math.floor(nextFrame / GOP_FRAMES)),
+      requestId, alias: requestId + 1000n, trackName, startGroup: BigInt(Math.floor(nextFrame / this.groupFrames)),
       nextFrame, joiningFrame: largestFrame, priority: Number(subscriberPriority ?? 128),
       acked: false, ackAtUs: this.nowUs + 2 * PATH_DELAY_US, active: true, paused: false,
     });
@@ -312,7 +316,7 @@ class SourcePacedRelay {
         type: 'SUBSCRIBE_OK', requestId: varint(sub.requestId), trackAlias: varint(sub.alias),
         // LARGEST_OBJECT (0x09): the track has content once the source starts.
         parameters: new Map(sub.joiningFrame >= 0 ? [[0x09n, [{
-          group: BigInt(Math.floor(sub.joiningFrame / GOP_FRAMES)), object: BigInt(sub.joiningFrame % GOP_FRAMES),
+          group: BigInt(Math.floor(sub.joiningFrame / this.groupFrames)), object: BigInt(sub.joiningFrame % this.groupFrames),
         }]]] : []),
         trackExtensions: new Map(),
       } as unknown as ControlMessage);
@@ -350,7 +354,7 @@ class SourcePacedRelay {
     const rung = (name: string) => LADDER.find(r => r.name === name)!;
     const released: Array<{ sub: Subscription; frameIndex: number; releaseUs: number; fetch?: JoiningFetch }> = [...due, ...fetched];
     for (const d of released.sort((a, b) => a.releaseUs - b.releaseUs)) {
-      const bytes = Math.round(frameBytes(rung(d.sub.trackName).bitrateBps, d.frameIndex) * this.contentScale);
+      const bytes = Math.round(frameBytes(rung(d.sub.trackName).bitrateBps, d.frameIndex, this.groupFrames, this.keyframeShare) * this.contentScale);
       this.queued.push({ sub: d.sub, frameIndex: d.frameIndex, bytes, releaseUs: d.releaseUs,
         ...(d.fetch !== undefined ? { fetch: d.fetch } : {}) });
     }
@@ -365,8 +369,8 @@ class SourcePacedRelay {
       if (f.fetch ? this.cancelledFetches.has(f.fetch.requestId) : !f.sub.active) continue;
       setClock(Math.max(f.arrivalUs, this.nowUs));
       this.carriedBits += f.bytes * 8;
-      const groupId = BigInt(Math.floor(f.frameIndex / GOP_FRAMES));
-      const objectId = f.frameIndex % GOP_FRAMES;
+      const groupId = BigInt(Math.floor(f.frameIndex / this.groupFrames));
+      const objectId = f.frameIndex % this.groupFrames;
       const streamId = f.fetch ? f.fetch.streamId : f.sub.requestId * 1_000_000n + groupId;
       if (f.fetch && !f.fetch.started) {
         f.fetch.started = true;
@@ -396,10 +400,10 @@ class SourcePacedRelay {
           : new Uint8Array(0),
       };
       this.adapter.onObject?.(streamId, frame);
-      if (this.packaging === 'loc' && objectId === GOP_FRAMES - 1) {
+      if (this.packaging === 'loc' && objectId === this.groupFrames - 1) {
         const groupEnd: MoqtObject = {
           kind: 'gap', trackAlias: wireAlias, groupId, subgroupId: 0n,
-          objectId: BigInt(GOP_FRAMES), status: ObjectStatus.END_OF_GROUP,
+          objectId: BigInt(this.groupFrames), status: ObjectStatus.END_OF_GROUP,
         };
         this.adapter.onObject?.(streamId, groupEnd);
       }
@@ -440,6 +444,12 @@ const PLAYOUT_DELAY_US = 500_000;
 const REBUFFER_US = 500_000;
 
 interface Scenario {
+  readonly suppressStallCallbacks?: boolean;
+  readonly groupFrames?: number;
+  readonly keyframeShare?: number;
+  readonly allowLiveRestart?: boolean;
+  /** Application actions triggered by a committed quality switch. */
+  readonly onSwitch?: (player: MoqtPlayer, nowUs: number, reason: string) => void;
   readonly congestedUntilUs?: number;
   /** Public manual selections on an ample link to exercise ladder boundaries. */
   readonly selections?: readonly { atUs: number; track: string }[];
@@ -490,6 +500,7 @@ interface Scenario {
 }
 
 interface Run {
+  readonly qualitySwitchCount: number;
   readonly elementRates: number[];
   /** Rung playing at the end of the run. */
   readonly finalTrack: string | undefined;
@@ -504,6 +515,7 @@ interface Run {
   /** Switches that failed and rolled back. */
   readonly failedSwitches: readonly { atUs: number; from: string; to: string; error: string }[];
   /** Requests the player sent, as the relay saw them. */
+  readonly unsubscribes: SourcePacedRelay['unsubscribes'];
   readonly subscribes: SourcePacedRelay['subscribes'];
   readonly updates: SourcePacedRelay['updates'];
   /** Requests the player attempted after the relay closed the session. */
@@ -528,12 +540,13 @@ async function runScenario(s: Scenario): Promise<Run> {
   // any of them fired.
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
   const relay = new SourcePacedRelay(s.capacityBps, catalogJson(s.packaging, s.cmafHeader), s.packaging, s.contentScale, s.captureTimestamps,
-    s.relayPriority, s.joiningFetch, s.draft);
+    s.relayPriority, s.joiningFetch, s.draft, s.groupFrames, s.keyframeShare);
   relay.congestedUntilUs = s.congestedUntilUs ?? Infinity;
   let clockUs = 0;
   let firstVideoUs: number | null = null;
   const clock = { now: () => clockUs };
   const setClock = (us: number) => { clockUs = us; relay.nowUs = us; };
+  const performanceClock = s.groupFrames === undefined ? undefined : vi.spyOn(performance, 'now').mockImplementation(() => clockUs / 1000);
 
   const renderer = {
     enqueue: vi.fn(), flush: vi.fn(), destroy: vi.fn(),
@@ -559,7 +572,7 @@ async function runScenario(s: Scenario): Promise<Run> {
     onError: null as ((e: Error) => void) | null,
     onStall: null as ((ms: number) => void) | null,
     changeType: vi.fn(() => Promise.resolve()),
-    reserveSwitchRecovery: vi.fn(() => null),
+    reserveSwitchRecovery: vi.fn(() => s.allowLiveRestart ? { activate: vi.fn(), revoke: vi.fn() } : null),
     setPlaybackRate: vi.fn((rate: number) => { elementRates.push(rate); }),
     getBufferAheadUs: vi.fn(() => firstVideoUs === null ? null : s.bufferAheadUs?.(clockUs) ?? null),
     // The highest group handed to the assembler stands in for what MSE committed.
@@ -605,7 +618,10 @@ async function runScenario(s: Scenario): Promise<Run> {
   player.on('error', event => { errors.push(event.error); });
   const lastDeliveryUs = new Map<string, number>();
   const switches: Array<{ atUs: number; from: string; to: string; reason: string }> = [];
-  player.on('quality_switched', e => switches.push({ atUs: clockUs, from: e.fromTrackName, to: e.toTrackName, reason: e.reason }));
+  player.on('quality_switched', e => {
+    switches.push({ atUs: clockUs, from: e.fromTrackName, to: e.toTrackName, reason: e.reason });
+    s.onSwitch?.(player, clockUs, e.reason);
+  });
   const failedSwitches: Array<{ atUs: number; from: string; to: string; error: string }> = [];
   player.on('quality_switch_failed', e => failedSwitches.push({ atUs: clockUs, from: e.fromTrackName, to: e.toTrackName, error: e.error.message }));
 
@@ -630,7 +646,7 @@ async function runScenario(s: Scenario): Promise<Run> {
       stallsAtUs.push(clockUs);
       const stallMs = (lateUs + REBUFFER_US) / 1000;
       if (s.packaging === 'loc') renderer.onStall?.(stallMs);
-      else mediaSource.onStall?.(stallMs);
+      else if (!s.suppressStallCallbacks) mediaSource.onStall?.(stallMs);
     }
     if (rendered === 0n) {
       if (s.packaging === 'loc') renderer.onFirstFrame?.();
@@ -667,13 +683,14 @@ async function runScenario(s: Scenario): Promise<Run> {
     }
     return {
       errors, elementRates, lastDeliveryUs, latency, jumps, recoveryReservations: mediaSource.reserveSwitchRecovery.mock.calls.length,
+      qualitySwitchCount: player.stats.qualitySwitchCount,
       finalTrack: internals.subscribedTrack('video')?.name,
       switches,
       stallsAtUs,
       estimateKbps: internals.readVideoReceivedRate() ?? 0,
       carriedKbps: relay.carriedBits / (s.durationUs / 1_000_000) / 1000,
       failedSwitches,
-      subscribes: relay.subscribes,
+      unsubscribes: [...relay.unsubscribes], subscribes: relay.subscribes,
       updates: relay.updates,
       rejectedAfterClose: relay.rejectedAfterClose,
       joiningFetches: relay.joiningFetches,
@@ -681,6 +698,7 @@ async function runScenario(s: Scenario): Promise<Run> {
     };
   } finally {
     await player.destroy();
+    performanceClock?.mockRestore();
     vi.useRealTimers();
   }
 }
@@ -941,6 +959,59 @@ describe('when the source is gone', () => {
 });
 
 describe('after a downshift', () => {
+  // A committed CMAF downshift begins at the new rung's next keyframe, and its
+  // first media takes a moment to append. Until then the playhead sits at the
+  // old rung's edge with nothing visible ahead, so the buffer reads empty. In
+  // the lab that reading started a second downshift 7-60 ms after the first
+  // committed; the two switch holes back to back then froze video.
+  it('cmaf: the empty reading before a committed downshift appends starts no second downshift', async () => {
+    const run = await runScenario({
+      packaging: 'cmaf', capacityBps: AMPLE_BPS, durationUs: SECONDS(14), startLevel: 0,
+      bufferAheadUs: now => now >= SECONDS(10) && now < SECONDS(10.8) ? 0 : 300_000,
+    });
+    const downs = run.switches.filter(sw => rungIndex(sw.to) > rungIndex(sw.from));
+    expect(downs).toHaveLength(1);
+    expect(downs[0]!.atUs).toBeLessThan(SECONDS(10.6));
+    expect(run.stallsAtUs).toEqual([]);
+  });
+
+  it('cmaf: a manual commit clears the previous downshift append grace', async () => {
+    let downshiftUs = 0;
+    let manualUs = 0;
+    const selectionErrors: unknown[] = [];
+    const run = await runScenario({
+      packaging: 'cmaf', capacityBps: AMPLE_BPS, durationUs: SECONDS(12), startLevel: 0,
+      bufferAheadUs: now => {
+        if (manualUs) return 0;
+        if (downshiftUs) return 300_000;
+        return now >= SECONDS(10) ? 0 : 300_000;
+      },
+      onSwitch: (player, now, reason) => {
+        if (!downshiftUs && reason === 'bandwidth') {
+          downshiftUs = now;
+          void player.selectVideoTrack('v6000').catch(error => selectionErrors.push(error));
+        } else if (reason === 'manual') {
+          manualUs = now;
+          player.setAutoQuality(true);
+        }
+      },
+    });
+    expect(selectionErrors).toEqual([]);
+    expect(run.switches.slice(0, 2)).toEqual([
+      { atUs: downshiftUs, from: 'v6000', to: 'v3000', reason: 'bandwidth' },
+      { atUs: manualUs, from: 'v3000', to: 'v6000', reason: 'manual' },
+    ]);
+    expect(downshiftUs).toBeGreaterThan(0);
+    expect(manualUs).toBeGreaterThan(downshiftUs);
+    expect(manualUs - downshiftUs).toBeLessThan(SECONDS(1));
+    const next = run.subscribes.find(request => request.atUs > manualUs && request.trackName === 'v3000');
+    expect(next).toBeDefined();
+    // Empty coverage on the replacement rendition must act on the next tick.
+    expect(next!.atUs - manualUs).toBeLessThanOrEqual(TICK_US);
+    expect(run.failedSwitches).toEqual([]);
+    expect(run.stallsAtUs).toEqual([]);
+  });
+
   it('cmaf: a sustained empty buffer allows another downshift without a stall', async () => {
     const run = await runScenario({
       packaging: 'cmaf', capacityBps: AMPLE_BPS, durationUs: SECONDS(13), startLevel: 0,
@@ -980,4 +1051,75 @@ describe('a short video hole ahead of the playhead', () => {
     });
     expect(run.switches.filter(sw => rungIndex(sw.to) > rungIndex(sw.from)).length).toBeGreaterThanOrEqual(1);
   });
+});
+
+
+describe('downshift across a congested six-second Group', () => {
+  it.each([18, 22] as const)('draft %s keeps one target request through the first timeout', async draft => {
+    const run = await runScenario({ packaging: 'cmaf', draft, capacityBps: 1_000_000,
+      groupFrames: 180, joiningFetch: 'stall', allowLiveRestart: true, durationUs: SECONDS(18),
+      startLevel: 2, bufferAheadUs: now => now >= SECONDS(7) && now < SECONDS(13) ? 0 : 2_000_000,
+      onSwitch: player => player.setAutoQuality(false),
+    });
+    const requests = run.subscribes.filter(sub => sub.trackName.startsWith('v')).slice(1);
+    expect(requests).toHaveLength(1);
+    const target = requests[0]!;
+    expect(run.switches).toHaveLength(1);
+    expect(run.qualitySwitchCount).toBe(1);
+    const landing = run.switches[0]!;
+    expect(target.atUs % SECONDS(6)).toBeLessThan(SECONDS(3));
+    expect(landing.atUs - target.atUs).toBeGreaterThan(SECONDS(3));
+    expect(landing.atUs - target.atUs).toBeLessThan(SECONDS(6));
+    const nextGroupUs = (Math.floor(target.atUs / (180 * FRAME_US)) + 1) * 180 * FRAME_US;
+    expect(landing.atUs).toBeGreaterThanOrEqual(nextGroupUs);
+    expect(run.failedSwitches).toEqual([]);
+    expect(run.errors).toEqual([]);
+    expect(draft === 22 ? run.fills.filter(fill => fill.requestId === target.requestId)
+      : run.joiningFetches.filter(fetch => fetch.options.joiningRequestId === target.requestId)).toHaveLength(1);
+  });
+});
+
+
+describe('delivery trend across six-second Groups', () => {
+  it.each([18, 22] as const)('draft %s withdraws a lag-led target until the attempt cooldown ends', async draft => {
+    const durationUs = SECONDS(12.5);
+    const run = await runScenario({ packaging: 'cmaf', draft, capacityBps: 2_000_000,
+      groupFrames: 180, keyframeShare: 0.02, joiningFetch: 'stall', allowLiveRestart: true, durationUs,
+      startLevel: 1, bufferAheadUs: () => 2_000_000, suppressStallCallbacks: true,
+    });
+    const requests = run.subscribes.filter(sub => sub.trackName.startsWith('v')).slice(1);
+    expect(requests).toHaveLength(1);
+    const target = requests[0]!;
+    expect(target.trackName).toBe('v1500');
+    // Observe almost the full default five-second cooldown, including the next Group start.
+    expect(durationUs - target.atUs).toBeGreaterThan(SECONDS(4.8));
+    expect(durationUs - target.atUs).toBeLessThan(SECONDS(5));
+    const retirements = run.unsubscribes.filter(r => r.requestId === target.requestId);
+    expect(retirements).toHaveLength(1);
+    expect(retirements[0]!.atUs - target.atUs).toBeGreaterThanOrEqual(SECONDS(3));
+    expect(retirements[0]!.atUs - target.atUs).toBeLessThanOrEqual(SECONDS(3) + TICK_US);
+    expect(run.switches).toEqual([]);
+    expect(run.qualitySwitchCount).toBe(0);
+    expect.soft(run.failedSwitches).toEqual([]);
+    expect.soft(run.errors).toEqual([]);
+  });
+
+  it.each([18, 22] as const)('draft %s withdraws when the delivery trend clears', async draft => {
+    const run = await runScenario({ packaging: 'cmaf', draft, capacityBps: 2_000_000,
+      groupFrames: 180, keyframeShare: 0.02, joiningFetch: 'stall', allowLiveRestart: true,
+      durationUs: SECONDS(14), congestedUntilUs: SECONDS(8.5),
+      startLevel: 1, bufferAheadUs: () => 2_000_000, suppressStallCallbacks: true,
+    });
+    const requests = run.subscribes.filter(sub => sub.trackName.startsWith('v')).slice(1);
+    expect(requests).toHaveLength(1);
+    const target = requests[0]!;
+    const retirements = run.unsubscribes.filter(r => r.requestId === target.requestId);
+    expect(retirements).toHaveLength(1);
+    expect(retirements[0]!.atUs - target.atUs).toBeGreaterThanOrEqual(SECONDS(3));
+    expect(retirements[0]!.atUs - target.atUs).toBeLessThan(SECONDS(3.05));
+    expect(run.switches).toEqual([]);
+    expect(run.failedSwitches).toEqual([]);
+    expect(run.errors).toEqual([]);
+  });
+
 });

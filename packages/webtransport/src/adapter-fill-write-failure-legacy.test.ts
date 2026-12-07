@@ -9,6 +9,8 @@ const hex = (data: Uint8Array) => Array.from(data, byte => byte.toString(16).pad
 async function subscribeFill22(failFin = false) {
   const conn = new MoqtConnection(22), transport = new TransportSim(), resets: string[] = [];
   conn.onError = () => {};
+  conn.onSubscribe = () => {};
+  conn.onFetch = () => {};
   (transport as WebTransportLike).resetSendStream = async writer => {
     resets.push(hex(transport.uniOut.at(-1)!.writtenBytes())); await writer.abort();
   };
@@ -92,6 +94,8 @@ for (const kind of ['object', 'range'] as const) it(`ordinary draft22 FETCH ${ki
   const conn = new MoqtConnection(22), transport = new TransportSim();
   let resets = 0;
   conn.onError = () => {};
+  conn.onSubscribe = () => {};
+  conn.onFetch = () => {};
   (transport as WebTransportLike).resetSendStream = async writer => { resets++; await writer.abort(); };
   try {
     transport.openIncomingUni().push(bytes('af000000')); await conn.connect(transport);
@@ -128,6 +132,8 @@ for (const kind of ['object', 'range'] as const) it(`ordinary draft22 FETCH ${ki
 async function healthyFetchFin() {
   const conn = new MoqtConnection(22), transport = new TransportSim();
   conn.onError = () => {};
+  conn.onSubscribe = () => {};
+  conn.onFetch = () => {};
   try {
     transport.openIncomingUni().push(bytes('af000000')); await conn.connect(transport);
     transport.pushIncomingBidi().push(createControlCodec(22).encode({ type: 'FETCH', requestId: 1n,

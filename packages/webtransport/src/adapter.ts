@@ -1,3 +1,4 @@
+import { freezeStats } from './stats-teardown.js';
 import { setSendOrder, schedulingWarnings } from './scheduling.js';
 import { PublisherTerminalFailure, type PublisherTerminalOptions } from './topology/publisher-terminal.js';
 import { RequestUpdateFailure, RequestUpdateError } from './request-update-confirmation.js';
@@ -86,6 +87,7 @@ import type {
   TrackProperties,
   TrackPropertyValue,
   SubscriptionStateMachine,
+  SessionStats,
 } from '@openmoq/transport';
 import type { SetupOptions, AuthorizationOptions, SubscribeOptions, RequestUpdateOptions, FetchOptions, JoiningFetchOptions, FetchAcceptOptions, TrackStatusAcceptOptions } from '@openmoq/transport';
 import { AuthorizationSession, AuthorizationError, type ConnectionAuthorization, type AuthorizationContext } from './authorization.js';
@@ -228,6 +230,7 @@ function windowCoversGroup(window: SubscriptionWindow, group: bigint): boolean {
 
 type PendingAliasEvent = {
   readonly kind: 'object';
+  readonly receivedAtMs?: number | undefined;
   readonly streamId: bigint;
   readonly object: MoqtObject;
   readonly ownerGeneration: bigint;
@@ -475,6 +478,47 @@ export class MoqtConnection {
   get transportInfo(): { readonly kind: 'webtransport' | 'quic'; readonly protocol: string | null } | null {
     return this.transport ? { kind: this.transportKind, protocol: this.transport.protocol || null } : null;
   }
+
+  /** @experimental Optional on-demand browser statistics; see WebTransportLike.getConnectionStats.
+   * Absent when the binding cannot read them; never exposes the transport handle. */
+  readonly getConnectionStats?: WebTransportLike['getConnectionStats'];
+
+  /**
+   * @experimental Detached receive and send snapshot, built only on call; omission means unavailable.
+   * Totals count every decoded object (subgroup, datagram, standalone/joining FETCH and fill),
+   * including receipts without a live owner, and peer-reset subgroup streams once.
+   * Subscriptions count only their delivered subgroup objects and datagrams; FETCH/fill stay in totals.
+   * Ended summaries retain the latest 32 removals; totals never lose their contributions.
+   * Requests count constructed sends and received requests, with at most one outcome each;
+   * refusal and PUBLISH_DONE code maps retain 16 names per direction plus overflow.
+   * Send totals include ended publications; publications count fulfilled writes (handed to
+   * transport, not delivered), payload bytes, header writes, FINs, resets sent and Object refusals.
+   * On drafts 18+, sendTotals also includes fetchObjectsSent and fetchPayloadBytesSent.
+   * Publications and objectsSent/payloadBytesSent exclude FETCH and fill.
+   * Live publications also expose current state, forwarding, priority and backlog gauges.
+   * sendGauges holds current session backlog, including streams/writes settling after removal;
+   * ended publications omit gauges. Send totals can still grow as writes settle after close.
+   * Close is null until the final report, or local close; reads never change state.
+   */
+  readonly getStats?: () => SessionStats = () => {
+    const stats = { ...this.session.getReceiveStats(), ...this.session.getSendStats() };
+    const open = new Map<bigint, number>();
+    let openSubgroupStreams = 0;
+    for (const state of this.gaugedSubgroups) {
+      if (!state.headerFulfilled || state.finFulfilled || !state.sendOwner) continue;
+      const id = state.sendOwner.requestId;
+      open.set(id, (open.get(id) ?? 0) + 1);
+      openSubgroupStreams++;
+    }
+    for (const publication of stats.publications) {
+      const owner = this.session.publicationSendOwner(publication.requestId)!;
+      Object.assign(publication, { openSubgroupStreams: open.get(publication.requestId) ?? 0,
+        objectsInFlight: this.publicationObjectsInFlight.get(owner) ?? 0 });
+    }
+    return { ...stats, sendGauges: { openSubgroupStreams, objectsInFlight: this.objectsInFlight },
+      close: this._closeEmitted && this._terminalReport
+        ? { code: this._terminalReport.code, reason: this._terminalReport.reason } : null };
+  };
 
   /** Wire format codec for the active negotiated draft version. Set by {@link configureForVersion}. */
   private codec!: ControlCodec;
@@ -809,6 +853,7 @@ export class MoqtConnection {
       }
       return;
     }
+    freezeStats(this);
     this._terminated = true;
     if (this.session.state !== SessionState.CLOSED) {
       if (opts.closeSession) {
@@ -825,6 +870,7 @@ export class MoqtConnection {
     // Clear every bounded timer + routing map exactly once.
     this.clearTerminalState();
     this._terminalReport = { code, reason, authoritative: opts.authoritative ?? false };
+    this.notifyCloseObservers();
     if (opts.authoritative) {
       this.emitClose(); // the peer's real reason — report immediately
     } else if (opts.preliminary) {
@@ -956,7 +1002,10 @@ export class MoqtConnection {
     }
     this.dataStreamReaders.clear();
     // Outgoing data-stream / fetch / namespace writers — abort each, then drop.
-    for (const st of this.outgoingStreams.values()) this.swallow(() => st.writer.abort(reason));
+    for (const st of this.outgoingStreams.values()) {
+      st.cancelDeliveryTimer?.();
+      this.swallow(() => this.observePublisherReset(st, reason, () => st.writer.abort(reason)));
+    }
     this.outgoingStreams.clear();
     for (const st of this.fetchOutgoingStreams.values()) this.swallow(() => st.writer.abort(reason));
     this.fetchOutgoingStreams.clear();
@@ -1092,17 +1141,19 @@ export class MoqtConnection {
   }
 
   /** Fire `onError` for a request/stream failure at most once per Error instance. */
-  private reportStreamError(error: Error): void {
+  private reportStreamError(error: Error, source: 'control' | 'data' = 'control'): void {
     if (this.reportedStreamErrors.has(error)) return;
     this.reportedStreamErrors.add(error);
-    this.onError?.(error);
-    // A protocol violation on an OUTBOUND request stream (e.g. a message after
-    // the terminal PUBLISH_DONE, §10.11) is session-fatal — via the SAME
-    // centralized cleanup as every other fatal path, so unrelated pending
-    // promises are rejected rather than left hanging.
-    if (error instanceof ProtocolViolationError) {
-      this.closeSessionFatal(error.message, this.violationCode(error.code));
-    }
+    const isFatal = error instanceof ProtocolViolationError;
+    const protocolCode = isFatal ? this.violationCode(error.code)
+      : (error as Error & { streamErrorCode?: number }).streamErrorCode;
+    // Draft 18 §3.3.2 / draft 22 §6.4.2.3: a reset ends only its request.
+    // Commit a violation close before application code can replace it (§3.5).
+    if (isFatal) this.closeSessionFatal(error.message, protocolCode);
+    this.onError?.(new MoqtConnectionError(error.message, {
+      errorSource: isFatal ? 'control' : source, isFatal, cause: error,
+      ...(typeof protocolCode === 'number' ? { protocolCode } : {}),
+    }));
   }
 
   /** Called when a data stream header is decoded (§10.4). */
@@ -1161,6 +1212,9 @@ export class MoqtConnection {
    * Called when a SUBSCRIBE arrives from a remote subscriber.
    * The publisher should respond via acceptSubscribe() or rejectSubscribe().
    * @see draft-ietf-moq-transport-16 §9.5
+   * If unset, an unanswered request is refused with NOT_SUPPORTED when delivered.
+   * To answer later, set this hook (even just to record the request), then use
+   * the accept or reject calls above.
    */
   onSubscribe?: (
     requestId: bigint,
@@ -1186,12 +1240,18 @@ export class MoqtConnection {
    * Called when a PUBLISH arrives on a new inbound bidi stream (draft-18 §10.10).
    * Set `publish.onObject` to receive the track's objects, then respond via
    * acceptSubscribe(publish.requestId, publish.trackAlias) / rejectSubscribe().
+   * If unset, an unanswered request is refused with NOT_SUPPORTED when delivered.
+   * To answer later, set this hook (even just to record the request), then use
+   * the accept or reject calls above.
    */
   onPublish?: (publish: IncomingPublish) => void;
 
   /**
    * Called when a FETCH arrives on a new inbound bidi stream (draft-18 §10.12).
    * Inspect the Fetch and respond via acceptFetch(requestId, …) / rejectFetch().
+   * If unset, an unanswered request is refused with NOT_SUPPORTED when delivered.
+   * To answer later, set this hook (even just to record the request), then use
+   * the accept or reject calls above.
    */
   onFetch?: (requestId: bigint, fetch: Fetch) => void;
 
@@ -1199,6 +1259,9 @@ export class MoqtConnection {
    * Called when a TRACK_STATUS arrives on a new inbound bidi stream (draft-18
    * §10.14). One-shot: respond via acceptTrackStatus(requestId, params?) /
    * rejectTrackStatus(requestId, errorCode, reason); the stream then FINs.
+   * If unset, an unanswered request is refused with NOT_SUPPORTED when delivered.
+   * To answer later, set this hook (even just to record the request), then use
+   * the accept or reject calls above.
    */
   onTrackStatus?: (requestId: bigint, msg: TrackStatus) => void;
 
@@ -1220,6 +1283,9 @@ export class MoqtConnection {
    * (draft-18 §10.18) after validation. We are the publisher — answer via
    * acceptSubscribeNamespace / rejectSubscribeNamespace, then announce matching
    * namespaces with sendNamespace / sendNamespaceDone on the same stream.
+   * If unset, an unanswered request is refused with NOT_SUPPORTED when delivered.
+   * To answer later, set this hook (even just to record the request), then use
+   * the accept or reject calls above.
    */
   onSubscribeNamespace?: (requestId: bigint, msg: SubscribeNamespace) => void;
 
@@ -1234,6 +1300,9 @@ export class MoqtConnection {
    * (draft-18 §10.19) after validation. We are the publisher — answer via
    * acceptSubscribeTracks / rejectSubscribeTracks, then optionally report
    * unservable tracks with sendPublishBlocked on the same stream.
+   * If unset, an unanswered request is refused with NOT_SUPPORTED when delivered.
+   * To answer later, set this hook (even just to record the request), then use
+   * the accept or reject calls above.
    */
   onSubscribeTracks?: (requestId: bigint, msg: SubscribeTracks) => void;
 
@@ -1363,6 +1432,26 @@ export class MoqtConnection {
     };
   }
 
+  private closeObservers: Set<() => void> | undefined;
+  /** @experimental Notify once, synchronously after terminal cleanup, with the session closed.
+   * Listeners may safely call close(); they never replace onClose, and exceptions are contained.
+   * Unsubscribe releases the listener. Registration after terminal entry is a no-op.
+   */
+  observeClose(listener: () => void): () => void {
+    if (typeof listener !== 'function') throw new TypeError('Expected a close observer');
+    if (this._terminated || this.session.state === SessionState.CLOSED) return () => {};
+    const observers = this.closeObservers ??= new Set();
+    observers.add(listener);
+    return () => { observers.delete(listener); };
+  }
+  private notifyCloseObservers(): void {
+    const observers = this.closeObservers;
+    this.closeObservers = undefined;
+    for (const listener of observers ?? []) {
+      try { listener(); } catch { /* Observers cannot interrupt terminal cleanup. */ }
+    }
+  }
+
   /**
    * Add an independent observation channel without replacing application qlog
    * callbacks. Each listener receives its own copy; failure cannot affect the
@@ -1416,6 +1505,8 @@ export class MoqtConnection {
     hasExtensions: boolean;
     previousObjectId: bigint;
     isFirstObject: boolean;
+    /** Captured owner survives removal while a write or FIN is pending. */
+    sendOwner?: SubscriptionStateMachine;
     /** The subscription this stream serves, when its alias is associated. */
     subscriptionRequestId?: bigint;
     /** The in-flight FIN, if one has been initiated. While set, the stream
@@ -1426,7 +1517,50 @@ export class MoqtConnection {
     closing?: Promise<void>;
     resetting?: Promise<void>;
     fin?: Promise<void>;
+    finFulfilled?: boolean;
+    headerFulfilled?: boolean;
+    /** A failed write cannot complete an SDK reset that is still settling. */
+    resetObserved?: boolean;
+    publisherSubgroupTimeoutMs: number;
+    timeoutPropertiesRead?: boolean;
+    cancelDeliveryTimer?: () => void;
+    deliveryFailure?: MoqtConnectionError;
   }>();
+
+  /** Gauge ownership survives removal from the operational stream registry. */
+  private readonly gaugedSubgroups = new Set<{ headerFulfilled?: boolean; finFulfilled?: boolean; sendOwner?: SubscriptionStateMachine }>();
+  private objectsInFlight = 0;
+  private readonly publicationObjectsInFlight = new WeakMap<SubscriptionStateMachine, number>();
+
+  private changeObjectsInFlight(owner: SubscriptionStateMachine | undefined, delta: number): void {
+    if (!owner) return;
+    this.objectsInFlight += delta;
+    this.publicationObjectsInFlight.set(owner, (this.publicationObjectsInFlight.get(owner) ?? 0) + delta);
+  }
+
+  private readonly publisherResetProofs = new WeakSet<WritableStreamDefaultWriter<Uint8Array>>();
+
+  private observePublisherReset(state: { writer: WritableStreamDefaultWriter<Uint8Array>; sendOwner?: SubscriptionStateMachine; finFulfilled?: boolean; resetObserved?: boolean }, reason: unknown, reset: () => Promise<void>): Promise<void> {
+    // Errored/erroring writers and released locks cannot prove a new reset.
+    let healthy = false;
+    try { healthy = state.writer.desiredSize !== null; } catch { /* released lock */ }
+    const counted = healthy && !this.publisherResetProofs.has(state.writer);
+    // W3C WebTransport uses 0 when the abort reason has no stream error code.
+    const code = counted && reason && typeof reason === 'object' && 'streamErrorCode' in reason
+      && typeof reason.streamErrorCode === 'number' ? reason.streamErrorCode : 0;
+    if (counted) this.publisherResetProofs.add(state.writer);
+    state.resetObserved = true;
+    let proof: Promise<void>;
+    try { proof = reset(); }
+    catch (error) { this.gaugedSubgroups.delete(state); throw error; }
+    void proof.then(() => {
+      this.gaugedSubgroups.delete(state);
+      if (counted && state.sendOwner && !state.finFulfilled) this.session.recordSubgroupResetSent(state.sendOwner, code);
+    }, () => { this.gaugedSubgroups.delete(state); });
+    return proof;
+  }
+
+  private readonly publisherSubgroupTimeouts = new WeakMap<SubscriptionStateMachine, number>();
 
   /** Counter for synthetic outgoing stream IDs. */
   private nextOutgoingStreamId = 0n;
@@ -1690,11 +1824,11 @@ export class MoqtConnection {
       this.framer = new ControlStreamFramer(this.codec);
       this.dataCodec = createDataCodec(version);
       this.uniPair = createUniPairTopology(this.session);
-      this.uniPair.onSetupCreated = (message, length) => this.containObserver(() => this.observedQlogEvent?.({
+      this.uniPair.onSetupCreated = (message, length) => this.containObserver('onQlogEvent', () => this.observedQlogEvent?.({
         type: 'control_message_created', stream_id: MoqtConnection.CONTROL_STREAM_QLOG_ID,
         message: structuredClone(message), length,
       }));
-      this.uniPair.onSetupParsed = message => this.containObserver(() => this.observedQlogEvent?.({
+      this.uniPair.onSetupParsed = message => this.containObserver('onQlogEvent', () => this.observedQlogEvent?.({
         type: 'control_message_parsed', stream_id: MoqtConnection.CONTROL_STREAM_QLOG_ID,
         message: structuredClone(message) as ControlMessage,
       }));
@@ -1781,6 +1915,7 @@ export class MoqtConnection {
     // connect() owns the supplied transport from entry, including preflight
     // failures. A caller can always tear it down through close().
     this.transport = transport;
+    Object.assign(this, { getConnectionStats: transport.getConnectionStats?.bind(transport) });
     const transportKind = transport.kind ?? 'webtransport';
     let selectedVersion = this.session.draftVersion;
     let nativeRouting: MoqtSetupRouting | undefined;
@@ -1966,7 +2101,7 @@ export class MoqtConnection {
           for (const { message } of frames) {
             // Closed before the observer ran: not an observation-driven close.
             if (this._terminated) throw new Error('Connection closed during setup');
-            this.containObserver(() => this.observedQlogEvent?.({ type: 'control_message_parsed',
+            this.containObserver('onQlogEvent', () => this.observedQlogEvent?.({ type: 'control_message_parsed',
               stream_id: MoqtConnection.CONTROL_STREAM_QLOG_ID, message: structuredClone(message) as ControlMessage }));
             if (this._terminated) throw new Error('Connection closed during setup observation');
             await this.executeActions(this.session.handleControlMessage(message));
@@ -1977,7 +2112,7 @@ export class MoqtConnection {
         await this.executeActions(this.session.completeSetup(cleanOptions));
       } catch (error) {
         if (this.session.draftVersion === 16) {
-          this.containObserver(() => {
+          this.containObserver('setup failure handler', () => {
             if (replying) this.closeSessionInternalError(`SERVER_SETUP failed: ${error instanceof Error ? error.message : String(error)}`);
             else this.closeSessionFatal(`CLIENT_SETUP failed: ${error instanceof Error ? error.message : String(error)}`);
           });
@@ -2001,7 +2136,7 @@ export class MoqtConnection {
         for (const { message } of this.framer.drain()) {
           // Closed before the observer ran: not an observation-driven close.
           if (this._terminated) throw new Error('Connection closed during setup');
-          this.containObserver(() => this.observedQlogEvent?.({ type: 'control_message_parsed',
+          this.containObserver('onQlogEvent', () => this.observedQlogEvent?.({ type: 'control_message_parsed',
             stream_id: MoqtConnection.CONTROL_STREAM_QLOG_ID, message: structuredClone(message) as ControlMessage }));
           if (this._terminated) throw new Error('Connection closed during setup observation');
           await this.executeActions(this.session.handleControlMessage(message));
@@ -2272,6 +2407,7 @@ export class MoqtConnection {
     // Associate the advertised alias with this publish for §10.11 Stream Count
     // accounting and terminal enforcement on the data-plane APIs.
     this.addPublisherAliasRequest(trackAlias, requestId);
+    this.rememberPublisherSubgroupTimeout(requestId, actions);
     if (isRequestStreamDraft(this.session.draftVersion)) {
       const publishMsg = (actions.find((a) => a.type === 'send_control') as SendControlAction).message;
       // Roll back the publisher-alias authority too (so openSubgroup can't publish
@@ -2376,7 +2512,7 @@ export class MoqtConnection {
     if (raw?.reject) {
       raw.reject(new MoqtConnectionError(
         `Request ${err.requestId} received GOAWAY on its request stream; re-issue is application policy (automatic reissue not implemented)`,
-        { errorSource: 'control' },
+        { errorSource: 'control', isFatal: false },
       ));
       raw.resolve = null;
       raw.reject = null;
@@ -2386,7 +2522,7 @@ export class MoqtConnection {
     this.settlePendingAliasOwnership(err.requestId);
     // Surface the GOAWAY to the application (same channel as control-stream
     // GOAWAY), then the scoped notice.
-    this.containObserver(() => this.onMessage?.(err.goaway as ControlMessage));
+    this.containObserver('onMessage', () => this.onMessage?.(err.goaway as ControlMessage));
     this.deliverGoawayNotice(notice);
   }
 
@@ -2446,6 +2582,17 @@ export class MoqtConnection {
       MoqtConnection.minNonzeroMs(pubObj, subObj),
       MoqtConnection.minNonzeroMs(pubSub, subSub),
     );
+  }
+
+  /** d18 §8, d22/d23 §5.2: retain the publisher property in the emitted response/PUBLISH. */
+  private rememberPublisherSubgroupTimeout(requestId: bigint, actions: SessionOutboundAction[]): void {
+    if (!isRequestStreamDraft(this.session.draftVersion)) return;
+    const sub = this.publisherSubscriptionForRequest(requestId);
+    const action = actions.find(a => a.type === 'send_control'
+      && (a.message.type === 'SUBSCRIBE_OK' || a.message.type === 'PUBLISH'));
+    if (sub && action?.type === 'send_control') {
+      this.publisherSubgroupTimeouts.set(sub, this.trackPropMs(this.trackPropsOf(action.message), 0x06n) ?? 0);
+    }
   }
 
   /** Read a varint delivery-timeout Message Parameter (ms) from a Parameters map. */
@@ -2568,9 +2715,7 @@ export class MoqtConnection {
 
   /** Report a Forward-State observer failure without letting `onError` escape. */
   private reportPublishForwardObserverError(err: unknown): void {
-    try {
-      this.onError?.(err instanceof Error ? err : new Error(String(err)));
-    } catch { /* application observers cannot interrupt protocol processing */ }
+    this.reportCallbackError('onPublishForwardStateChange', err);
   }
 
   /** Deliver a Forward-State transition without letting observers poison I/O. */
@@ -3056,7 +3201,7 @@ export class MoqtConnection {
       // subscribe has resolved/rejected (resolve+reject are nulled out then).
       raw.reject?.(new MoqtConnectionError(
         `Request ${requestId} stream closed before completion`,
-        { errorSource: 'control' },
+        { errorSource: 'control', isFatal: false },
       ));
     }
     this.pendingGenericSubscriptions.delete(requestId);
@@ -3103,7 +3248,7 @@ export class MoqtConnection {
       this.notifyClose(closeAction, 'control-stream GOAWAY violation');
       return;
     }
-    this.containObserver(() => this.onMessage?.(message as ControlMessage));
+    this.containObserver('onMessage', () => this.onMessage?.(message as ControlMessage));
     if (notice) this.deliverGoawayNotice(notice);
   }
 
@@ -3114,7 +3259,7 @@ export class MoqtConnection {
    */
   private deliverGoawayNotice(notice: GoawayNotice): void {
     if (this._terminated) return;
-    this.containObserver(() => this.onGoawayNotice?.(notice, this));
+    this.containObserver('onGoawayNotice', () => this.onGoawayNotice?.(notice, this));
   }
 
   /**
@@ -3134,11 +3279,20 @@ export class MoqtConnection {
   private qlogGoaway(goaway: Goaway): void {
     if (!this.observedQlogEvent) return;
     const snapshot: Goaway = { ...goaway };
-    this.containObserver(() => this.observedQlogEvent?.({
+    this.containObserver('onQlogEvent', () => this.observedQlogEvent?.({
       type: 'control_message_parsed',
       stream_id: MoqtConnection.CONTROL_STREAM_QLOG_ID,
       message: snapshot as ControlMessage,
     }));
+  }
+
+  private reportCallbackError(name: string, err: unknown): void {
+    const cause = err instanceof Error ? err : new Error(String(err));
+    try {
+      this.onError?.(new MoqtConnectionError(`${name}: ${cause.message}`, {
+        errorSource: 'control', isFatal: false, cause,
+      }));
+    } catch { /* application observers cannot interrupt protocol processing */ }
   }
 
   /**
@@ -3148,12 +3302,11 @@ export class MoqtConnection {
    * swallow the GOAWAY notice that follows it, and on a request stream the
    * topology's cancellation catch would absorb the exception silently.
    */
-  private containObserver(fn: () => void): void {
+  private containObserver(name: string, fn: () => void): void {
     try {
       fn();
     } catch (err) {
-      try { this.onError?.(err instanceof Error ? err : new Error(String(err))); }
-      catch { /* an onError that throws is the application's own problem */ }
+      this.reportCallbackError(name, err);
     }
   }
 
@@ -3242,7 +3395,7 @@ export class MoqtConnection {
         () => request !== undefined && this.session.getSubscription(reqIdBigint) === request);
       const subscription = this.session.getSubscription(reqIdBigint);
       if (this._terminated || this.rawSubscriptions.get(reqIdBigint) !== raw || !subscription || subscription !== request || subscription.isTerminated) {
-        throw new MoqtConnectionError('Subscription retired before request emission', { errorSource: 'control' });
+        throw new MoqtConnectionError('Subscription retired before request emission', { errorSource: 'control', isFatal: false });
       }
       await this.emitRequestOrRollback(reqIdBigint, () => this.sendSubscribeActions(actions));
     } catch (err) {
@@ -3421,7 +3574,7 @@ export class MoqtConnection {
     return true;
   }
 
-  private deliverPublishEvent(pub: IncomingPublish, event: PendingAliasEvent): void {
+  private deliverPublishEvent(pub: IncomingPublish, event: PendingAliasEvent, owners?: readonly SubscriptionStateMachine[]): void {
     if (this.retainPublishEvent(pub.trackAlias, event, pub)) return;
     if (this._terminated || !this.publishAliasMaps.get(pub.trackAlias)?.includes(pub)) return;
     if (isDraft22(this.session.draftVersion)) {
@@ -3433,7 +3586,11 @@ export class MoqtConnection {
         if (this.hasDeliveredObject(owner, event.object)) return;
       } else if (window && !windowCoversGroup(window, event.header.groupId)) return;
     }
-    if (event.kind === 'object') pub.onObject?.(event.object);
+    if (event.kind === 'object') {
+      const owner = owners ? owners.find(sub => sub.requestId === pub.requestId) : this.session.getIncomingSubscription(pub.requestId);
+      if (owner && event.receivedAtMs !== undefined) owner.recordObjectReceived(event.object.kind === 'data' ? event.object.payload.byteLength : 0, event.receivedAtMs);
+      pub.onObject?.(event.object);
+    }
     else pub.onSubgroupClosed?.(event.header);
   }
 
@@ -3527,7 +3684,7 @@ export class MoqtConnection {
     this.drainConfigs.delete(requestId);
     try { cfg?.onDrained?.(requestId); }
     catch (err) {
-      try { this.onError?.(err instanceof Error ? err : new Error(String(err))); } catch { /* observer failure */ }
+      this.reportCallbackError('onDrained', err);
     }
   }
 
@@ -3546,7 +3703,7 @@ export class MoqtConnection {
    * subscriptions; each receives it when its filter matches, at most once (the
    * publisher sends one copy per matching subscription).
    */
-  private deliverToSharedAlias(group: readonly RawSubState[], obj: MoqtObject): void {
+  private deliverToSharedAlias(group: readonly RawSubState[], obj: MoqtObject, atMs?: number, owners: readonly SubscriptionStateMachine[] = []): void {
     const groupId = BigInt(obj.groupId);
     const objectId = BigInt(obj.objectId);
     const key = `${groupId}/${String(obj.subgroupId ?? '')}/${objectId}`;
@@ -3558,6 +3715,7 @@ export class MoqtConnection {
       if (seen.has(key)) continue;
       seen.add(key);
       if (seen.size > SHARED_ALIAS_SEEN_LIMIT) seen.delete(seen.values().next().value!);
+      this.countDeliveredObject(obj, atMs, owners, raw.requestId);
       raw.sub.onObject?.(obj);
     }
   }
@@ -3616,7 +3774,16 @@ export class MoqtConnection {
       && (!owner.locationWindow || windowContains(owner.locationWindow, group, object)));
   }
 
-  private routeToTrackSubscription(streamId: bigint, obj: MoqtObject): boolean {
+  private countDeliveredObject(obj: MoqtObject, atMs: number | undefined,
+    owners: readonly SubscriptionStateMachine[], requestId?: bigint): void {
+    if (atMs === undefined || this._terminated) return; // Synthetic group-end events are not decoded objects.
+    const bytes = obj.kind === 'data' ? obj.payload.byteLength : 0;
+    for (const owner of owners) {
+      if (requestId === undefined || owner.requestId === requestId) owner.recordObjectReceived(bytes, atMs);
+    }
+  }
+
+  private routeToTrackSubscription(streamId: bigint, obj: MoqtObject, atMs?: number, owners: readonly SubscriptionStateMachine[] = []): boolean {
     const alias = BigInt(obj.trackAlias);
     if (!this.reboundAllowsObject(alias, obj.groupId, obj.objectId)) {
       this.objectReceiptObservers?.discard(obj, 'subscription policy');
@@ -3625,7 +3792,7 @@ export class MoqtConnection {
     const replay = this.pendingAliasReplays.get(alias);
     if (replay) {
       return this.appendPendingAliasReplay(replay, {
-        kind: 'object', streamId, object: obj, ownerGeneration: 0n,
+        kind: 'object', streamId, object: obj, ownerGeneration: 0n, receivedAtMs: atMs,
       });
     }
     if (isDraft22(this.session.draftVersion)) {
@@ -3638,11 +3805,12 @@ export class MoqtConnection {
           if (window && !windowContains(window, obj.groupId, obj.objectId)) continue;
           if (member.isPublishInitiated) {
             const pub = this.publishAliasMaps.get(alias)?.find(pub => pub.requestId === member.requestId);
-            if (pub) this.deliverPublishEvent(pub, { kind: 'object', streamId, object: obj, ownerGeneration: 0n });
+            if (pub) this.deliverPublishEvent(pub, { kind: 'object', streamId, object: obj, ownerGeneration: 0n, receivedAtMs: atMs }, owners);
             continue;
           }
           if (this.hasDeliveredObject(member, obj)) continue;
           const raw = this.rawSubscriptions.get(member.requestId);
+          this.countDeliveredObject(obj, atMs, owners, member.requestId);
           if (raw) raw.sub.onObject?.(obj);
           else generic.push(member);
         }
@@ -3653,19 +3821,19 @@ export class MoqtConnection {
     }
     const shared = this.sharedAliasSubs.get(alias);
     if (shared) {
-      this.deliverToSharedAlias(shared, obj);
+      this.deliverToSharedAlias(shared, obj, atMs, owners);
       return true;
     }
     const rawSub = this.rawAliasMaps.get(alias);
     if (rawSub) {
-      if (isDraft22(this.session.draftVersion)) this.deliverToSharedAlias([rawSub], obj);
-      else rawSub.sub.onObject?.(obj);
+      if (isDraft22(this.session.draftVersion)) this.deliverToSharedAlias([rawSub], obj, atMs, owners);
+      else { this.countDeliveredObject(obj, atMs, owners, rawSub.requestId); rawSub.sub.onObject?.(obj); }
       return true;
     }
     // draft-18 §10.10: objects for an accepted inbound PUBLISH route by alias.
     const pub = this.publishAliasMaps.get(alias)?.[0];
     if (pub) {
-      this.deliverPublishEvent(pub, { kind: 'object', streamId, object: obj, ownerGeneration: 0n });
+      this.deliverPublishEvent(pub, { kind: 'object', streamId, object: obj, ownerGeneration: 0n, receivedAtMs: atMs }, owners);
       return true;
     }
     // §11.1: the alias is tombstoned — its route was torn down synchronously,
@@ -3681,7 +3849,7 @@ export class MoqtConnection {
     }
     // An established generic subscribe() intentionally uses the connection-wide
     // onObject callback. A pending raw subscription elsewhere must not steal it.
-    if (this.session.getTrackByAlias(alias) !== undefined) return false;
+    if (this.session.getTrackByAlias(alias) !== undefined) { this.countDeliveredObject(obj, atMs, owners); return false; }
     // The publisher may deliver objects before its SUBSCRIBE_OK is processed
     // (control and data streams are not ordered relative to each other, §10.4);
     // dropping them would permanently starve the subscription of anything it
@@ -3690,8 +3858,8 @@ export class MoqtConnection {
     // while any is pending and replay once the alias binds — see
     // {@link bufferPendingAlias} for why this refuses aliases already claimed
     // by a torn-down subscription (§11.1) and fails closed on any limit.
-    if (this.bufferPendingAlias(alias, obj, undefined, streamId)) return true;
-    this.retainPublishEvent(alias, { kind: 'object', streamId, object: obj, ownerGeneration: 0n });
+    if (this.bufferPendingAlias(alias, obj, undefined, streamId, atMs)) return true;
+    this.retainPublishEvent(alias, { kind: 'object', streamId, object: obj, ownerGeneration: 0n, receivedAtMs: atMs });
     return false;
   }
 
@@ -3802,11 +3970,12 @@ export class MoqtConnection {
     obj: MoqtObject | undefined,
     closeHeader: SubgroupHeader | undefined,
     streamId: bigint = 0n,
+    atMs?: number,
   ): boolean {
     const replay = this.pendingAliasReplays.get(alias);
     if (replay) {
       const event: PendingAliasEvent = obj !== undefined
-        ? { kind: 'object', streamId, object: obj, ownerGeneration: 0n }
+        ? { kind: 'object', streamId, object: obj, ownerGeneration: 0n, receivedAtMs: atMs }
         : { kind: 'close', header: closeHeader!, ownerGeneration: 0n };
       return this.appendPendingAliasReplay(replay, event);
     }
@@ -3835,7 +4004,7 @@ export class MoqtConnection {
     }
     const pending = this.pendingAliasEvents.get(alias) ?? [];
     pending.push(obj !== undefined
-      ? { kind: 'object', streamId, object: obj, ownerGeneration }
+      ? { kind: 'object', streamId, object: obj, ownerGeneration, receivedAtMs: atMs }
       : { kind: 'close', header: closeHeader!, ownerGeneration });
     this.pendingAliasEvents.set(alias, pending);
     this.pendingAliasBytes.set(alias, currentAliasBytes + objectBytes);
@@ -3969,6 +4138,7 @@ export class MoqtConnection {
             this.objectReceiptObservers?.discard(event.object, 'subscription policy');
             continue;
           }
+          this.countDeliveredObject(event.object, event.receivedAtMs, this.session.getSubscriberRequestsForAlias(alias), replay.requestId);
           if (replay.raw) replay.raw.sub.onObject?.(event.object);
           else this.onObject?.(event.streamId, event.object);
         } else if (replay.raw) {
@@ -3977,7 +4147,7 @@ export class MoqtConnection {
       }
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
-      try { this.reportStreamError(error); } catch { /* application error handlers are isolated from the replay task */ }
+      try { this.reportStreamError(error, 'data'); } catch { /* application error handlers are isolated from the replay task */ }
     } finally {
       if (this.pendingAliasReplays.get(alias) === replay) {
         this.pendingAliasReplays.delete(alias);
@@ -4230,9 +4400,7 @@ export class MoqtConnection {
     try {
       cfg?.onDrained?.(state.requestId);
     } catch (err) {
-      try {
-        this.onError?.(err instanceof Error ? err : new Error(String(err)));
-      } catch { /* a throwing error consumer must not escape the timer task */ }
+      this.reportCallbackError('onDrained', err);
     }
   }
 
@@ -4463,7 +4631,7 @@ export class MoqtConnection {
   private admitUpdate(id: bigint, admit?: (id: bigint) => void): void {
     try { admit?.(id); }
     catch (error) {
-      if (!this.session.rollbackRequestUpdate(id) && this.draftVersion <= 16) this.closeSessionInternalError('Unsent update ID cannot be reclaimed after reentrant allocation');
+      if (!this.session.rollbackRequestUpdate(id, true) && this.draftVersion <= 16) this.closeSessionInternalError('Unsent update ID cannot be reclaimed after reentrant allocation');
       throw error;
     }
   }
@@ -4703,8 +4871,10 @@ export class MoqtConnection {
     if (this._terminated) return;
     // Mark terminated + emitted FIRST so the transport-close watcher stays quiet
     // (a quiet local close fires no onClose, and cannot be upgraded into one).
+    freezeStats(this);
     this._terminated = true;
     this._closeEmitted = true;
+    this._terminalReport = { code: Number(error ?? 0n), reason: reason ?? '', authoritative: true };
     this.localCloseIsGraceful = error === undefined || BigInt(error) === 0n;
     const actions = this.session.close(error, reason);
     this.failPendingRawSubscriptions(reason ?? 'Session closed');
@@ -4713,6 +4883,7 @@ export class MoqtConnection {
     const transportClose = this.executeActions(actions);
     // Clean local close leaves control streams to the transport's termination.
     this.clearTerminalState(this.localCloseIsGraceful);
+    this.notifyCloseObservers();
     await transportClose;
   }
 
@@ -4731,12 +4902,12 @@ export class MoqtConnection {
 
     if (isRequestStreamDraft(this.session.draftVersion)) {
       if (this._role === EndpointRole.CLIENT && newSessionUri.length > 0) {
-        throw new MoqtConnectionError(`sendGoaway (draft-${this.session.draftVersion}): a client MUST send a zero-length New Session URI`, { errorSource: 'control' });
+        throw new MoqtConnectionError(`sendGoaway (draft-${this.session.draftVersion}): a client MUST send a zero-length New Session URI`, { errorSource: 'control', isFatal: false });
       }
       let requestId: bigint | undefined;
       if (!isDraft22(this.session.draftVersion)) {
         if (options.requestId === undefined) {
-          throw new MoqtConnectionError('sendGoaway (draft-18): a control-stream GOAWAY requires a Request ID', { errorSource: 'control' });
+          throw new MoqtConnectionError('sendGoaway (draft-18): a control-stream GOAWAY requires a Request ID', { errorSource: 'control', isFatal: false });
         }
         // Draft 18 refers to the receiver's requests: server-to-client is even,
         // client-to-server is odd. Draft 22 has no Request ID in GOAWAY.
@@ -4744,7 +4915,7 @@ export class MoqtConnection {
         if ((options.requestId & 1n) !== expectedParity) {
           throw new MoqtConnectionError(
             `sendGoaway (draft-18): Request ID ${options.requestId} has the wrong parity for the peer (expected ${expectedParity === 0n ? 'even' : 'odd'})`,
-            { errorSource: 'control' },
+            { errorSource: 'control', isFatal: false },
           );
         }
         requestId = options.requestId;
@@ -4838,7 +5009,8 @@ export class MoqtConnection {
       }
       this.onError?.(new MoqtConnectionError(
         err instanceof Error ? err.message : String(err),
-        { errorSource: 'control', ...(err instanceof Error ? { cause: err } : {}) },
+        { errorSource: 'control', isFatal: false, ...(err instanceof Error ? { cause: err } : {}),
+          ...(err instanceof Error && 'streamErrorCode' in err && typeof err.streamErrorCode === 'number' ? { protocolCode: err.streamErrorCode } : {}) },
       ));
     } finally {
       await this.executeActions(this.session.handleNamespaceStreamClosed(requestId));
@@ -4895,7 +5067,8 @@ export class MoqtConnection {
       }
       this.onError?.(new MoqtConnectionError(
         err instanceof Error ? err.message : String(err),
-        { errorSource: 'control', ...(err instanceof Error ? { cause: err } : {}) },
+        { errorSource: 'control', isFatal: false, ...(err instanceof Error ? { cause: err } : {}),
+          ...(err instanceof Error && 'streamErrorCode' in err && typeof err.streamErrorCode === 'number' ? { protocolCode: err.streamErrorCode } : {}) },
       ));
     }
   }
@@ -5403,7 +5576,7 @@ export class MoqtConnection {
     if (isPublishInitiated && incoming?.trackAlias !== undefined && trackAlias !== incoming.trackAlias) {
       throw new MoqtConnectionError(
         `acceptSubscribe alias ${trackAlias} does not match the PUBLISH's advertised alias ${incoming.trackAlias}`,
-        { errorSource: 'control' },
+        { errorSource: 'control', isFatal: false },
       );
     }
     const actions = this.session.acceptSubscribe(requestId, trackAlias, options);
@@ -5425,7 +5598,10 @@ export class MoqtConnection {
     // §10.11: authorize publisher data-plane ops (openSubgroup / sendObject /
     // sendDatagram) on this alias ONLY for an inbound SUBSCRIBE we serve — never for
     // an inbound PUBLISH, where we are the subscriber.
-    if (!isPublishInitiated) this.addPublisherAliasRequest(trackAlias, requestId);
+    if (!isPublishInitiated) {
+      this.addPublisherAliasRequest(trackAlias, requestId);
+      this.rememberPublisherSubgroupTimeout(requestId, actions);
+    }
     // §8: for an inbound PUBLISH (we are the subscriber), COMPUTE the effective
     // timeout by combining the publisher's Track-Property timeouts (captured at bind)
     // with OUR PUBLISH_OK Message Parameters — but DEFER committing it until the
@@ -5600,6 +5776,7 @@ export class MoqtConnection {
     if (pubAlias !== undefined) this.removePublishAliasMember(pubAlias, requestId);
     if (ownsRoute) this.armTerminatedAlias(pubAlias, null, /* strict */ false);
     const actions = this.session.rejectSubscribe(requestId, errorCode, reason);
+    this.inboundPublishTimeouts.delete(requestId);
     if (await this.writeInboundRequestResponse(requestId, actions)) {
       // §10.8: REQUEST_ERROR is the subscription's first AND terminal response
       // — flush deferred update acknowledgements behind it, then close BOTH
@@ -6174,7 +6351,7 @@ export class MoqtConnection {
     if ((open && open.size > 0) || inFlight > 0) {
       throw new MoqtConnectionError(
         `publishDone: ${(open?.size ?? 0)} open + ${inFlight} in-flight data operation(s) for request ${requestId} — finish them before PUBLISH_DONE (§10.11)`,
-        { errorSource: 'control' },
+        { errorSource: 'control', isFatal: false },
       );
     }
     const actions = this.session.publishDone(requestId, statusCode, reason);
@@ -6311,6 +6488,14 @@ export class MoqtConnection {
     }
   }
 
+  private readonly publisherRefusals = new WeakMap<Error, { reason: keyof SessionStats['sendTotals']['objectsRefusedByReason']; requestId: bigint }>();
+
+  /** Preserve the guard's error; only Object callers consume its refusal metadata. */
+  private publisherRefusal(error: MoqtConnectionError, reason: keyof SessionStats['sendTotals']['objectsRefusedByReason'] | undefined, requestId: bigint): MoqtConnectionError {
+    if (reason) this.publisherRefusals.set(error, { reason, requestId });
+    return error;
+  }
+
   /**
    * Begin a publisher data-plane operation on `trackAlias`: refuse if the
    * subscription is terminated, terminating, or has Forward State 0, else
@@ -6334,22 +6519,25 @@ export class MoqtConnection {
       );
     }
     if (!assoc.sub) {
-      throw new MoqtConnectionError(
+      const known = this.publisherAliasRequests.get(trackAlias)?.has(assoc.requestId)
+        || this.retiredPublisherAliases.get(trackAlias) === assoc.requestId
+        || this.session.publicationSendOwner(assoc.requestId)?.trackAlias === trackAlias;
+      throw this.publisherRefusal(new MoqtConnectionError(
         `${what}: the subscription for track alias ${trackAlias} is terminated — no further objects (§10.11)`,
         { errorSource: 'data' },
-      );
+      ), known ? 'ended' : undefined, assoc.requestId);
     }
     if (this.publisherOpsTerminal || this.terminatingPublisherRequests.has(assoc.requestId)) {
-      throw new MoqtConnectionError(
+      throw this.publisherRefusal(new MoqtConnectionError(
         `${what}: the subscription for track alias ${trackAlias} is terminating — no further objects (§10.11)`,
         { errorSource: 'data' },
-      );
+      ), 'ended', assoc.requestId);
     }
     if (assoc.sub.forwardState !== ForwardState.ACTIVE) {
-      throw new MoqtConnectionError(
+      throw this.publisherRefusal(new MoqtConnectionError(
         `${what}: the subscription for track alias ${trackAlias} has Forward State 0 — no Objects may be sent (§5.1)`,
         { errorSource: 'data' },
-      );
+      ), 'paused', assoc.requestId);
     }
     this.pendingPublishOps.set(assoc.requestId, (this.pendingPublishOps.get(assoc.requestId) ?? 0) + 1);
     // Capture the generation now — and SEED the entry so that a later missing
@@ -6454,8 +6642,10 @@ export class MoqtConnection {
       for (const sid of [...open]) {
         const st = this.outgoingStreams.get(sid) ?? this.fetchOutgoingStreams.get(sid);
         if (st) {
+          if ('cancelDeliveryTimer' in st) st.cancelDeliveryTimer?.();
           if ('resetting' in st && st.resetting) {
-            aborts.push(st.resetting.then(() => true, () => false));
+            // §5.1.1: fulfilled FIN also proves the stream closed.
+            aborts.push(st.resetting.then(() => true, () => Boolean('finFulfilled' in st && st.finFulfilled)));
             continue;
           }
           this.outgoingStreams.delete(sid);
@@ -6467,10 +6657,10 @@ export class MoqtConnection {
           const reason = this.publisherResetReasons.get(requestId) ?? new Error('subscription cancelled — RESET_STREAM (§5.1.1)');
           try {
             aborts.push(
-              (this.transport?.resetSendStream
+              this.observePublisherReset(st, reason, () => this.transport?.resetSendStream
                 ? this.transport.resetSendStream(st.writer, reason, 'fin' in st ? st.fin : st.closing)
                 : st.writer.abort(reason))
-                .then(() => true, () => false),
+                .then(() => true, () => Boolean('finFulfilled' in st && st.finFulfilled)),
             );
           } catch {
             aborts.push(Promise.resolve(false));
@@ -6566,12 +6756,13 @@ export class MoqtConnection {
 
       // A cancellation or Forward=0 transition while the transport open was
       // pending makes this operation stale. Abort the fresh writer and reject
-      // WITHOUT writing a header, registering the stream, or counting it.
+      // WITHOUT writing a header, registering the stream, or counting it as opened.
       if (assoc && !this.publisherOpCurrent(assoc.requestId, assoc.generation)) {
         const paused = this.publisherSubscriptionForRequest(assoc.requestId)?.forwardState === ForwardState.PAUSED;
         const reason = this.publisherResetReasons.get(assoc.requestId) ?? new Error('subgroup open no longer permitted before header (§5.1)');
         try {
-          await (this.transport.resetSendStream ? this.transport.resetSendStream(writer, reason) : writer.abort(reason));
+          await this.observePublisherReset({ writer, sendOwner: assoc.sub }, reason,
+            () => this.transport!.resetSendStream ? this.transport!.resetSendStream(writer, reason) : writer.abort(reason));
         } catch {
           if (this.failedUpdateTerminations.has(assoc.requestId) || this.malformedTerminations.has(assoc.requestId)) {
             this.closeSessionInternalError('Late publisher allocation could not be reset');
@@ -6597,10 +6788,11 @@ export class MoqtConnection {
       this.outgoingStreams.set(streamId, {
         orderWritable, writer,
         groupId,
+        publisherSubgroupTimeoutMs: assoc?.sub ? this.publisherSubgroupTimeouts.get(assoc.sub) ?? 0 : 0,
         hasExtensions: opts?.hasExtensions ?? false,
         previousObjectId: 0n,
         isFirstObject: true,
-        ...(assoc ? { subscriptionRequestId: assoc.requestId } : {}),
+        ...(assoc ? { subscriptionRequestId: assoc.requestId, sendOwner: assoc.sub } : {}),
       });
       if (assoc?.sub) {
         assoc.sub.incrementStreamCount();
@@ -6612,8 +6804,11 @@ export class MoqtConnection {
         open.add(streamId);
       }
 
+      const state = this.outgoingStreams.get(streamId)!;
+      this.gaugedSubgroups.add(state);
       const dropStreamKeepingCount = async (err: unknown): Promise<void> => {
-        try { await writer.abort(err instanceof Error ? err : new Error(String(err))); } catch { /* already gone */ }
+        const reason = err instanceof Error ? err : new Error(String(err));
+        try { await this.observePublisherReset(state, reason, () => writer.abort(reason)); } catch { /* already gone */ }
         if (assoc) {
           const open = this.openSubgroupsByRequest.get(assoc.requestId);
           if (open) {
@@ -6650,6 +6845,8 @@ export class MoqtConnection {
 
         const headerBytes = d18 ? encodeSubgroupHeader18(header) : encodeSubgroupHeader(header);
         await writer.write(headerBytes);
+        state.headerFulfilled = true;
+        if (assoc) this.session.recordSubgroupSent(assoc.sub, false);
 
         // A cancellation or pause racing the header write must not leave a live
         // stream authorized to carry Objects. Recheck AFTER the write; if stale,
@@ -6719,6 +6916,7 @@ export class MoqtConnection {
     if (this.publisherOpsTerminal
         || (state.subscriptionRequestId !== undefined
           && this.terminatingPublisherRequests.has(state.subscriptionRequestId))) {
+      this.session.recordObjectRefused(state.sendOwner, 'ended');
       throw new MoqtConnectionError(
         `sendObject: stream ${streamId} belongs to a terminating subscription — no further objects (§10.11)`,
         { errorSource: 'data' },
@@ -6727,27 +6925,47 @@ export class MoqtConnection {
     if (state.subscriptionRequestId !== undefined) {
       const sub = this.publisherSubscriptionForRequest(state.subscriptionRequestId);
       if (!sub || sub.state === SubscriptionState.TERMINATED) {
+        this.session.recordObjectRefused(state.sendOwner, 'ended');
         throw new MoqtConnectionError(
           `sendObject: stream ${streamId} belongs to a terminated subscription — no further Objects (§10.11)`,
           { errorSource: 'data' },
         );
       }
       if (sub.forwardState !== ForwardState.ACTIVE) {
+        this.session.recordObjectRefused(state.sendOwner, 'paused');
         throw new MoqtConnectionError(
           `sendObject: stream ${streamId} belongs to a subscription with Forward State 0 — no Objects may be sent (§5.1)`,
           { errorSource: 'data' },
         );
       }
-      this.assertPublisherLocation(sub, state.groupId, objectId);
+      try { this.assertPublisherLocation(sub, state.groupId, objectId); }
+      catch (error) { this.session.recordObjectRefused(state.sendOwner, 'outside-filter'); throw error; }
     }
 
     this.assertLocalObjectProperties(extensions);
+    const payloadBytes = payload.byteLength;
     const obj = { objectId, extensions, payload, status: undefined };
     const objectBytes = isRequestStreamDraft(this.session.draftVersion)
       ? encodeSubgroupObject18(obj, state.hasExtensions, state.previousObjectId, state.isFirstObject)
       : encodeSubgroupObject(obj, state.hasExtensions, varint(state.previousObjectId), state.isFirstObject);
 
-    await state.writer.write(objectBytes);
+    // d22/d23 §5.2: only the first Object overrides the publisher's Track Property.
+    if (isDraft22(this.session.draftVersion) && !state.timeoutPropertiesRead) {
+      state.timeoutPropertiesRead = true;
+      if (extensions && state.hasExtensions) {
+        const { entries } = decodePropertyBlock(extensions, 0, { profile: 'd18-delta-vi64' });
+        const value = entries.find(entry => entry.id === 0x06n)?.value;
+        if (typeof value === 'bigint') state.publisherSubgroupTimeoutMs = Number(value);
+      }
+    }
+
+    // d18 §8, d22/d23 §5.2: Object age cannot accumulate here; hand-off to
+    // the transport is synchronous with application hand-off (no SDK queue).
+    this.changeObjectsInFlight(state.sendOwner, 1);
+    try { await state.writer.write(objectBytes); }
+    catch (error) { if (!state.resetObserved && !state.resetting) this.gaugedSubgroups.delete(state); throw error; }
+    finally { this.changeObjectsInFlight(state.sendOwner, -1); }
+    if (state.sendOwner) this.session.recordObjectSent(state.sendOwner, payloadBytes, performance.now());
 
     state.previousObjectId = objectId as bigint;
     state.isFirstObject = false;
@@ -6780,9 +6998,17 @@ export class MoqtConnection {
     }
     // §10.11: no datagrams for a terminated subscription; reserve the operation
     // synchronously so a concurrent publishDone refuses (see openSubgroup).
-    const assoc = this.beginPublishOp(trackAlias, 'sendDatagram', opts?.requestId);
+    let assoc: ReturnType<MoqtConnection['beginPublishOp']>;
+    try { assoc = this.beginPublishOp(trackAlias, 'sendDatagram', opts?.requestId); }
+    catch (error) {
+      const refusal = error instanceof Error ? this.publisherRefusals.get(error) : undefined;
+      if (refusal) this.session.recordObjectRefused(refusal.requestId, refusal.reason);
+      throw error;
+    }
     try {
-      if (assoc?.sub) this.assertPublisherLocation(assoc.sub, groupId, objectId);
+      try { if (assoc?.sub) this.assertPublisherLocation(assoc.sub, groupId, objectId); }
+      catch (error) { this.session.recordObjectRefused(assoc.sub, 'outside-filter'); throw error; }
+      const payloadBytes = payload.byteLength;
       const bytes = encodeObjectDatagram18({
         typeByte: 0x00, // plain OBJECT_DATAGRAM: priority present, no flags
         trackAlias,
@@ -6798,9 +7024,14 @@ export class MoqtConnection {
       if (!writer) {
         throw new MoqtConnectionError('Transport datagrams are not writable', { errorSource: 'transport' });
       }
+      this.changeObjectsInFlight(assoc?.sub, 1);
       try {
+        // d18 §8, d22/d23 §5.2: synchronous hand-off leaves no SDK queue
+        // in which the Object could age before it reaches the transport.
         await writer.write(bytes);
+        if (assoc) this.session.recordObjectSent(assoc.sub, payloadBytes, performance.now(), true);
       } finally {
+        this.changeObjectsInFlight(assoc?.sub, -1);
         writer.releaseLock();
       }
     } finally {
@@ -6817,30 +7048,38 @@ export class MoqtConnection {
   /**
    * Reset one open outgoing subgroup with CANCELLED (0x1), on every supported
    * draft (14, 16, 18, 22). Other streams and the subscription remain usable.
-   * Further sends reject; closeSubgroup and repeated resets join the active reset.
+   * Further sends reject; repeated resets join the active reset. closeSubgroup
+   * joins an in-flight close first, otherwise the active reset.
    * Resolves after local reset completion, not peer acknowledgement. The stream
    * still counts in PUBLISH_DONE. An unproven reset closes the session with
-   * INTERNAL_ERROR; an absent or throwing createStreamError rejects before mutation.
+   * INTERNAL_ERROR unless FIN fulfilled; an absent or throwing createStreamError
+   * rejects before mutation.
    * @see draft-ietf-moq-transport-14 §10.4.3
    * @see draft-ietf-moq-transport-16 §10.4.3
    * @see draft-ietf-moq-transport-18 §11.4.3
    * @see draft-ietf-moq-transport-22 §11.3.2
    */
   resetSubgroup(streamId: bigint): Promise<void> {
+    return this.resetSubgroupWithCode(streamId, 1, new Error('Subgroup cancelled'));
+  }
+
+  private resetSubgroupWithCode(streamId: bigint, code: number, cause: Error): Promise<void> {
     const state = this.outgoingStreams.get(streamId);
     if (!state) return Promise.reject(new Error(`Unknown outgoing stream ${streamId}`));
     if (state.resetting) return state.resetting;
     let reason: Error;
     try {
       if (!this.transport?.createStreamError) throw new Error('createStreamError is unavailable');
-      reason = this.transport.createStreamError(1, new Error('Subgroup cancelled'));
+      reason = this.transport.createStreamError(code, cause);
     } catch (error) { return Promise.reject(error); }
+    state.cancelDeliveryTimer?.();
     state.resetting = Promise.resolve().then(async () => {
-      const reset = Promise.resolve().then(() => this.transport?.resetSendStream
+      const reset = Promise.resolve().then(() => this.observePublisherReset(state, reason, () => this.transport?.resetSendStream
         ? this.transport.resetSendStream(state.writer, reason, state.fin)
-        : state.writer.abort(reason)).then(() => true, () => false);
+        : state.writer.abort(reason))).then(() => true, () => false);
       if (!await this.allFulfilledWithin([reset], MoqtConnection.PUBLISHER_ABORT_DEADLINE_MS)) {
-        this.closeSessionInternalError('Could not prove subgroup reset');
+        // d18 §8, d22/d23 §5.2: a fulfilled FIN already proves commitment.
+        if (!state.finFulfilled) this.closeSessionInternalError('Could not prove subgroup reset');
         throw new Error('Could not prove subgroup reset');
       }
       this.outgoingStreams.delete(streamId);
@@ -6853,6 +7092,9 @@ export class MoqtConnection {
 
   /**
    * Close an outgoing subgroup stream (sends FIN).
+   * A delivery timeout rejects with MoqtConnectionError, errorSource 'data',
+   * protocolCode 0x2 and this streamId. An unprovable reset closes the session
+   * unless FIN fulfilled; a fulfilled FIN resolves the close instead.
    *
    * @param streamId Stream ID from openSubgroup()
    * @see draft-ietf-moq-transport-16 §10.4.2
@@ -6865,8 +7107,8 @@ export class MoqtConnection {
     // so a second caller stays pending until the FIN settles and observes the
     // same outcome (a caller must not be told the group was delivered while its
     // FIN is still pending, nor miss a later FIN failure).
-    if (state.resetting) return state.resetting;
     if (state.closing) return state.closing;
+    if (state.resetting) return state.resetting;
 
     const fin = (async () => {
       let closed = false;
@@ -6882,16 +7124,44 @@ export class MoqtConnection {
         // caller whose success criterion is "the group was delivered" (catalog
         // publication announcing readiness, for one) MUST be able to observe it.
         // Callers for whom the close is genuinely best-effort contain it locally.
-        await (state.fin = state.writer.close());
+        // d18 §8, d22/d23 §5.2: the application has finished the subgroup.
+        // The drafts are silent on later updates; sample once at application close.
+        const sub = state.subscriptionRequestId === undefined ? undefined
+          : this.publisherSubscriptionForRequest(state.subscriptionRequestId);
+        const timeoutMs = isRequestStreamDraft(this.session.draftVersion)
+          ? MoqtConnection.minNonzeroMs(state.publisherSubgroupTimeoutMs, sub?.requestedSubgroupDeliveryTimeoutMs ?? 0) : 0;
+        const deadline = timeoutMs > 0 ? new Promise<never>((_resolve, reject) => {
+          state.cancelDeliveryTimer = this.armGuardTimer(timeoutMs, () => {
+            state.deliveryFailure = new MoqtConnectionError('Subgroup delivery timeout', {
+              errorSource: 'data', protocolCode: 0x2, streamId,
+            });
+            void this.resetSubgroupWithCode(streamId, 0x2, state.deliveryFailure)
+              .then(() => reject(state.deliveryFailure), reject);
+          });
+        }) : undefined;
+        state.fin = state.writer.close().then(() => {
+          state.finFulfilled = true;
+          this.gaugedSubgroups.delete(state);
+          if (state.sendOwner) this.session.recordSubgroupSent(state.sendOwner, true);
+        });
+        await (deadline ? Promise.race([state.fin, deadline]) : state.fin);
         closed = true;
       } catch (error) {
-        try { if (this.outgoingStreams.has(streamId)) await this.resetSubgroup(streamId); }
-        catch { this.closeSessionInternalError('Could not prove subgroup reset'); }
-        throw error;
+        try {
+          if (state.deliveryFailure) {
+            if (!state.resetting) throw error;
+            await state.resetting;
+          } else if (this.outgoingStreams.has(streamId)) await this.resetSubgroup(streamId);
+        } catch { if (!state.finFulfilled) this.closeSessionInternalError('Could not prove subgroup reset'); }
+        if (state.finFulfilled) { closed = true; return; }
+        throw state.deliveryFailure ?? error;
       } finally {
+        // Precision is limited by transport close; W3C WebTransport §7.4 waits
+        // for all data committed, whereas the native binding awaits writer.end().
+        state.cancelDeliveryTimer?.();
         // Retain failed FIN ownership so a terminal must prove its reset.
-        if (closed && !state.resetting) this.outgoingStreams.delete(streamId);
-        if (closed && !state.resetting && state.subscriptionRequestId !== undefined) {
+        if (closed) this.outgoingStreams.delete(streamId);
+        if (closed && state.subscriptionRequestId !== undefined) {
           const open = this.openSubgroupsByRequest.get(state.subscriptionRequestId);
           if (open) {
             open.delete(streamId);
@@ -7125,9 +7395,11 @@ export class MoqtConnection {
       throw new MoqtConnectionError(`Object ${fields.groupId}/${fields.objectId} is outside the fill range`, { errorSource: 'data' });
     }
     this.assertLocalObjectProperties(fields.extensions);
+    const payloadBytes = fields.payload?.byteLength ?? 0;
     const { bytes, nextPrior } = encodeFetchObject18(fields, state.prior, state.isFirstObject, state.groupOrder,
       this.requestStreamDraft());
     await this.writeFetchStream(streamId, () => state.writer.write(bytes));
+    this.session.recordFetchObjectSent(payloadBytes);
     state.prior = nextPrior;
     state.isFirstObject = false;
   }
@@ -7320,6 +7592,7 @@ export class MoqtConnection {
           break;
         }
         case 'close_connection': {
+          freezeStats(this);
           // WebTransport.close() is specified to return undefined, but on an
           // already failed or closed session a non-conforming implementation
           // may throw (InvalidStateError) or return a rejected thenable
@@ -7412,7 +7685,7 @@ export class MoqtConnection {
           // Surface as error rather than silently dropping.
           this.onError?.(new MoqtConnectionError(
             `Unhandled session action type: "${action.type}"`,
-            { errorSource: 'control' },
+            { errorSource: 'control', isFatal: false },
           ));
           break;
         }
@@ -7578,18 +7851,18 @@ export class MoqtConnection {
           // Fire AFTER session processing so incomingSubscriptions is populated
           // when acceptSubscribe is called (§5.1: admission = a NEW SM identity,
           // and the session did not close on this message).
-          if (message.type === 'SUBSCRIBE' && this.onSubscribe) {
+          if (message.type === 'SUBSCRIBE') {
             const sub = message as Subscribe;
             const subAfter = this.session.getIncomingSubscription(sub.requestId);
             if (subAfter !== undefined && subAfter !== subBefore
                 && this.session.state !== SessionState.CLOSED) {
-              this.onSubscribe(sub.requestId, sub.trackNamespace, sub.trackName, sub.parameters as Map<bigint, any>);
+              await this.deliverRequest(this.onSubscribe, [sub.requestId, sub.trackNamespace, sub.trackName, sub.parameters as Map<bigint, unknown>], sub.requestId, this.rejectSubscribe);
             }
           }
           // draft-14/16: an inbound PUBLISH rides the CONTROL stream — surface
           // it to the application when the session admitted it, with the same
           // alias-routed IncomingPublish handle the draft-18 path builds.
-          if (message.type === 'PUBLISH' && this.onPublish) {
+          if (message.type === 'PUBLISH') {
             const pub = message as Publish;
             if (this.session.getIncomingSubscription(pub.requestId as bigint) !== undefined
                 && this.session.state !== SessionState.CLOSED) {
@@ -7602,7 +7875,7 @@ export class MoqtConnection {
                 onSubgroupClosed: null,
               });
               this.bindPublishAlias(incoming);
-              this.onPublish(incoming);
+              await this.deliverRequest(this.onPublish, [incoming], incoming.requestId, this.rejectSubscribe);
             }
           }
           // draft-14/16: an inbound FETCH rides the CONTROL stream — surface
@@ -7639,7 +7912,7 @@ export class MoqtConnection {
                   parkedJoin = true;
                 }
               }
-              if (!parkedJoin) this.onFetch?.(fReqId, f);
+              if (!parkedJoin) await this.deliverRequest(this.onFetch, [fReqId, f], fReqId, this.rejectFetch);
             }
           }
           // §5.1.1 (draft-14/16): an inbound UNSUBSCRIBE cancels the
@@ -7665,7 +7938,7 @@ export class MoqtConnection {
       if (!this._terminated) {
         this.onError?.(new MoqtConnectionError(
           message,
-          { errorSource: 'control', ...(err instanceof Error ? { cause: err } : {}) },
+          { errorSource: 'control', isFatal: true, ...(err instanceof Error ? { cause: err } : {}) },
         ));
       }
       this.terminate(0x2, message, { preliminary: true });
@@ -7749,7 +8022,11 @@ export class MoqtConnection {
             continue;
           }
           const { datagram } = this.dataCodec!.decodeObjectDatagram(bytes, 0);
-          for (const owner of this.session.getSubscriberRequestsForAlias(datagram.trackAlias)) {
+          const owners = this.session.getSubscriberRequestsForAlias(datagram.trackAlias);
+          const receivedAtMs = datagramRead?.at ?? performance.now();
+          const receiveGeneration = this.session.receiveOwnerGeneration;
+          this.session.recordObjectReceived(datagram.payload.byteLength, receivedAtMs);
+          for (const owner of owners) {
             owner.updateLargestLocation(datagram.groupId, datagram.objectId);
           }
           // A whole datagram is one complete receive, whatever routing decides next.
@@ -7795,6 +8072,9 @@ export class MoqtConnection {
             await this.cancelMalformedObjectOwners(propertyFault, datagram.trackAlias);
             continue;
           }
+          const deliveredOwners = receiveGeneration === this.session.receiveOwnerGeneration ? owners
+            : this.session.getSubscriberRequestsForAlias(datagram.trackAlias);
+          for (const owner of deliveredOwners) owner.recordObjectReceived(datagram.payload.byteLength, receivedAtMs);
           this.onDatagram?.(datagram);
         } catch (err) {
           // §10.3.1, §10: Protocol violations (invalid flags, zero-length
@@ -7840,7 +8120,7 @@ export class MoqtConnection {
         if (this._terminated || this.draft16NamespaceContexts.size >= 128) {
           this.swallow(() => stream.readable.cancel());
           this.swallow(() => stream.writable.abort());
-          if (!this._terminated) this.containObserver(() => this.closeSessionInternalError('Pending namespace stream capacity exhausted'));
+          if (!this._terminated) this.containObserver('closeSessionInternalError', () => this.closeSessionInternalError('Pending namespace stream capacity exhausted'));
           break;
         }
         this.setSendOrder(stream.writable, 512);
@@ -7849,7 +8129,7 @@ export class MoqtConnection {
           onFailure: (error, context) => {
             this.draft16NamespaceContexts.delete(context);
             this.swallow(() => context.abort());
-            if (error instanceof ProtocolViolationError) this.containObserver(() => this.closeSessionFatal(error.message));
+            if (error instanceof ProtocolViolationError) this.containObserver('closeSessionFatal', () => this.closeSessionFatal(error.message));
           },
           onClosed: context => {
             this.draft16NamespaceContexts.delete(context);
@@ -7860,7 +8140,7 @@ export class MoqtConnection {
         ctx.start();
       }
     } catch (error) {
-      if (!this._terminated) this.containObserver(() => this.closeSessionInternalError(error instanceof Error ? error.message : String(error)));
+      if (!this._terminated) this.containObserver('closeSessionInternalError', () => this.closeSessionInternalError(error instanceof Error ? error.message : String(error)));
     } finally {
       if (reader && this.draft16NamespaceReader === reader) this.draft16NamespaceReader = null;
       try { reader?.releaseLock(); } catch { /* terminal shutdown released it */ }
@@ -7872,7 +8152,7 @@ export class MoqtConnection {
     if (message.type !== 'SUBSCRIBE_NAMESPACE') {
       throw new ProtocolViolationError('Additional draft-16 bidi streams must begin with SUBSCRIBE_NAMESPACE (3.3)');
     }
-    this.containObserver(() => this.onMessage?.(structuredClone(message)));
+    this.containObserver('onMessage', () => this.onMessage?.(structuredClone(message)));
     if (this._terminated || ctx.cancelled) return;
     try {
       const actions = this.session.handleNamespaceStreamRequest(message);
@@ -8086,7 +8366,8 @@ export class MoqtConnection {
     }
     this.onError?.(new MoqtConnectionError(
       err.message,
-      { errorSource: 'control', cause: err },
+      { errorSource: 'control', isFatal: false, cause: err,
+        ...('streamErrorCode' in err && typeof err.streamErrorCode === 'number' ? { protocolCode: err.streamErrorCode } : {}) },
     ));
   }
 
@@ -8173,7 +8454,7 @@ export class MoqtConnection {
       const discard = !aliasDraining && doneAlias !== undefined
         ? this.applyTerminalStreamCount(doneAlias, BigInt(streamCount), originalId)
         : Promise.resolve();
-      await this.executeActions(this.session.handleInboundPublishDone(originalId));
+      await this.executeActions(this.session.handleInboundPublishDone(originalId, message.statusCode));
       this.onMessage?.(stamped);
       ctx.seal();
       this.inboundRequestContexts.delete(originalId);
@@ -8183,7 +8464,10 @@ export class MoqtConnection {
     }
 
     if (message.type === 'REQUEST_UPDATE') {
-      if (this.inboundRequestContexts.get(originalId) !== ctx) return; // DONE crossed an in-flight update.
+      if (this.inboundRequestContexts.get(originalId) !== ctx) { // DONE crossed an in-flight update.
+        this.session.recordDiscardedRequestUpdate(message.requestId, originalId);
+        return;
+      }
       // §10.14: TRACK_STATUS is one-shot — no REQUEST_UPDATE may follow it.
       if (ctx.openerKind === 'track-status') {
         throw new ProtocolViolationError('REQUEST_UPDATE is not valid on a TRACK_STATUS request stream');
@@ -8305,6 +8589,29 @@ export class MoqtConnection {
     this.terminate(Number(closeAction.error), closeAction.reason ?? fallbackReason);
   }
 
+  private deliverRequest<Args extends unknown[]>(
+    handler: ((...args: Args) => void) | undefined,
+    args: Args,
+    requestId: bigint,
+    reject: (requestId: bigint, errorCode: bigint, reason: string) => Promise<void>,
+  ): void | Promise<void> {
+    if (handler) {
+      handler.apply(this, args);
+      return;
+    }
+    // An observer may already have answered or cancelled before hook delivery.
+    const pending = this.session.getIncomingSubscription(requestId)?.isPending
+      || this.session.getIncomingFetch(requestId)?.isPending
+      || this.session.getIncomingTrackStatus(requestId) !== undefined
+      || this.session.getIncomingNamespaceSubscription(requestId)?.isPending
+      || this.session.getIncomingTrackSubscription(requestId)?.state === 'pending';
+    if (!pending) return;
+    // d14/16/18 §4; d22/23 §1.6: unsupported requests get NOT_SUPPORTED (0x3).
+    // Existing rejectors select the wire response and release state; request
+    // streams also FIN (d18 §3.3.2; d22/23 §6.4.2.3), without app processing.
+    return reject.call(this, requestId, 0x3n, 'Request is not supported');
+  }
+
   /** Validate + bind an inbound PUBLISH (§10.10). */
   private async bindInboundPublish(pub: Publish, ctx: InboundRequestStreamContext): Promise<void> {
     const requestId = pub.requestId as bigint;
@@ -8350,6 +8657,7 @@ export class MoqtConnection {
     // revoke the context before publishing mutable application callbacks.
     await Promise.resolve();
     if (ctx.cancelled) return;
+    if (!this.onPublish && !this.session.getIncomingSubscription(requestId)) return;
     // §11.1: refuse an inbound PUBLISH that reuses a Track Alias still guarded by
     // a terminating prior generation — binding it would risk misdelivering an old
     // late stream to this new track. Reject with REQUEST_ERROR (not a session
@@ -8385,11 +8693,11 @@ export class MoqtConnection {
     const props = this.trackPropsOf(pub);
     const pubObj = this.trackPropMs(props, 0x02n) ?? 0;
     const pubSub = this.trackPropMs(props, 0x06n) ?? 0;
-    this.inboundPublishTimeouts.set(requestId, { obj: pubObj, sub: pubSub });
+    if (this.session.getIncomingSubscription(requestId)?.isPending) this.inboundPublishTimeouts.set(requestId, { obj: pubObj, sub: pubSub });
     this.aliasPublisherTimeout.set(pubAlias, { obj: pubObj, sub: pubSub });
     const provisional = this.combineDeliveryTimeoutMs(pubObj, pubSub, 0, 0);
     if (provisional > 0) this.aliasDeliveryTimeoutMs.set(pubAlias, provisional);
-    this.onPublish?.(incoming);
+    await this.deliverRequest(this.onPublish, [incoming], requestId, this.rejectSubscribe);
   }
 
   /**
@@ -8445,7 +8753,7 @@ export class MoqtConnection {
     if (isDraft22(this.session.draftVersion) && sub.parameters.has(FILL_PARAMETERS)) {
       if (!this.rememberInboundFill(requestId, requestId, sub.parameters)) return;
     }
-    this.onSubscribe?.(requestId, sub.trackNamespace, sub.trackName, sub.parameters as Map<bigint, unknown>);
+    await this.deliverRequest(this.onSubscribe, [requestId, sub.trackNamespace, sub.trackName, sub.parameters as Map<bigint, unknown>], requestId, this.rejectSubscribe);
   }
 
   /**
@@ -8494,7 +8802,7 @@ export class MoqtConnection {
         return;
       }
     }
-    this.onFetch?.(requestId, fetch);
+    await this.deliverRequest(this.onFetch, [requestId, fetch], requestId, this.rejectFetch);
   }
 
   /** Timeout for a parked Joining Fetch (§10.12.2 "or the request times out"). */
@@ -8547,7 +8855,13 @@ export class MoqtConnection {
           continue;
         }
       }
-      this.onFetch?.(entry.requestId, entry.fetch);
+      const handler = this.onFetch;
+      try {
+        await this.deliverRequest(handler, [entry.requestId, entry.fetch], entry.requestId, this.rejectFetch);
+      } catch (error) {
+        if (handler) throw error;
+        // The default refusal must not strand other joins if this stream is gone.
+      }
     }
   }
 
@@ -8574,7 +8888,7 @@ export class MoqtConnection {
     this.inboundRequestContexts.set(requestId, ctx);
     await this.executeActions(actions);
     if (ctx.cancelled) return;
-    this.onTrackStatus?.(requestId, ts);
+    await this.deliverRequest(this.onTrackStatus, [requestId, ts], requestId, this.rejectTrackStatus);
   }
 
   /**
@@ -8645,7 +8959,7 @@ export class MoqtConnection {
     this.inboundRequestContexts.set(requestId, ctx);
     await this.executeActions(actions); // replenish only
     if (ctx.cancelled) return;
-    this.onSubscribeNamespace?.(requestId, sn);
+    await this.deliverRequest(this.onSubscribeNamespace, [requestId, sn], requestId, this.rejectSubscribeNamespace);
   }
 
   /**
@@ -8685,7 +8999,7 @@ export class MoqtConnection {
     this.inboundRequestContexts.set(requestId, ctx);
     await this.executeActions(actions); // replenish only
     if (ctx.cancelled) return;
-    this.onSubscribeTracks?.(requestId, st);
+    await this.deliverRequest(this.onSubscribeTracks, [requestId, st], requestId, this.rejectSubscribeTracks);
   }
 
   /**
@@ -8746,6 +9060,7 @@ export class MoqtConnection {
     let buf: Uint8Array = initial;
     let fetchReceiver: FetchReceiverState | undefined;
     let readTerminal: DataStreamReadTerminal = 'peer-fin';
+    let subgroupStream = false;
 
     try {
       // Phase 1: Accumulate bytes and decode the stream header
@@ -8781,6 +9096,7 @@ export class MoqtConnection {
       }
 
       if (headerResult.type === 'subgroup') {
+        subgroupStream = true;
         const header = headerResult.header as SubgroupHeader;
         const subgroupAlias = header.trackAlias as bigint;
         const discardReason = this.admitSubscriberStream(subgroupAlias);
@@ -8963,6 +9279,10 @@ export class MoqtConnection {
       const terminal: DataStreamTerminal = locallyDiscarded
         ? 'local-discard'
         : streamErrorCode !== undefined ? 'reset' : 'error';
+      const alias = this.incomingSubgroupAliases.get(streamId);
+      if (subgroupStream && terminal === 'reset' && !terminated && alias !== undefined) {
+        this.session.recordSubgroupReset(this.session.getSubscriberRequestsForAlias(alias), streamErrorCode!);
+      }
       // An attempt cut off here ends before the error and stream-close notifications.
       this.objectReception?.interrupt(reader,
         locallyDiscarded ? 'local-discard' : terminated ? 'connection-closed' : terminal === 'reset' ? 'reset' : 'error',
@@ -9146,8 +9466,21 @@ export class MoqtConnection {
     // d16/d18 §5.1.2: receipt starts at the first Object byte. A carrier
     // that predates its binding never acquires head authority retroactively.
     const streamBinding = this.session.getTrackByAlias(header.trackAlias);
-    let objectOwners: SubscriptionStateMachine[] | undefined;
+    let objectOwners: readonly SubscriptionStateMachine[] | undefined;
     let headObserved = false;
+    let receiveGeneration = -1, receiveToken: number | undefined;
+    let receiveOwners: readonly SubscriptionStateMachine[] = [];
+    let headBindingCurrent = false;
+    const refreshOwners = () => {
+      if (receiveGeneration === this.session.receiveOwnerGeneration) return;
+      receiveGeneration = this.session.receiveOwnerGeneration;
+      const token = this.session.receiveOwnerToken(header.trackAlias);
+      if (token !== receiveToken) {
+        receiveToken = token;
+        receiveOwners = this.session.getSubscriberRequestsForAlias(header.trackAlias);
+      }
+      headBindingCurrent = !!streamBinding && this.session.getTrackByAlias(header.trackAlias) === streamBinding;
+    };
     this.objectReception?.objectsBegin(reader, buf.length, () => this.subgroupReceptionCarrier(streamId, header, true));
 
     while (true) {
@@ -9155,8 +9488,8 @@ export class MoqtConnection {
       if (this.locallyDiscardedReaders.has(reader)) return 'local-discard';
       // Try to decode an object from the buffer
       if (buf.length > 0) {
-        objectOwners ??= streamBinding && this.session.getTrackByAlias(header.trackAlias) === streamBinding
-          ? this.session.getSubscriberRequestsForAlias(header.trackAlias) : [];
+        refreshOwners();
+        objectOwners ??= headBindingCurrent ? receiveOwners : [];
         if (!headObserved) {
           try {
             const head = this.dataCodec!.decodeSubgroupObjectHeader(buf, 0, header.hasExtensions, previousObjectId, isFirstObject);
@@ -9172,6 +9505,8 @@ export class MoqtConnection {
             previousObjectId,
             isFirstObject,
           );
+          const receivedAtMs = performance.now();
+          this.session.recordObjectReceived(object.payload.byteLength, receivedAtMs);
           const objectStart = buf;
           buf = buf.subarray(bytesRead);
           objectOwners = undefined;
@@ -9252,7 +9587,8 @@ export class MoqtConnection {
             receipts?.discard(delivered, 'late');
             return 'local-discard';
           }
-          if (!this.routeToTrackSubscription(streamId, delivered)) {
+          refreshOwners();
+          if (!this.routeToTrackSubscription(streamId, delivered, receivedAtMs, receiveOwners)) {
             this.onObject?.(streamId, delivered);
           }
           previousObjectId = object.objectId;
@@ -9348,6 +9684,7 @@ export class MoqtConnection {
 
           // Distinguish between FetchObject and FetchEndOfRange
           if ('payload' in item) {
+            this.session.recordFetchedObjectReceived(item.payload.byteLength, performance.now());
             // FetchObject
             const delivered: MoqtObjectData = {
               kind: 'data',
@@ -9528,6 +9865,7 @@ export class MoqtConnection {
           isFirstObject = false;
 
           if ('payload' in item) {
+            this.session.recordFetchedObjectReceived(item.payload.byteLength, performance.now());
             const delivered: MoqtObjectData = {
               kind: 'data',
               trackAlias: 0n, // fetch objects carry no track alias
@@ -9657,7 +9995,8 @@ export class MoqtConnection {
     } catch (err) {
       this.onError?.(new MoqtConnectionError(
         err instanceof Error ? err.message : String(err),
-        { errorSource: 'control', ...(err instanceof Error ? { cause: err } : {}) },
+        { errorSource: 'control', isFatal: false, ...(err instanceof Error ? { cause: err } : {}),
+          ...(err instanceof Error && 'streamErrorCode' in err && typeof err.streamErrorCode === 'number' ? { protocolCode: err.streamErrorCode } : {}) },
       ));
     }
   }
@@ -9704,7 +10043,8 @@ export class MoqtConnection {
       if (!(this._terminated || this.session.state === SessionState.CLOSED)) {
         this.onError?.(new MoqtConnectionError(
           err instanceof Error ? err.message : String(err),
-          { errorSource: 'control', ...(err instanceof Error ? { cause: err } : {}) },
+          { errorSource: 'control', isFatal: false, ...(err instanceof Error ? { cause: err } : {}),
+          ...(err instanceof Error && 'streamErrorCode' in err && typeof err.streamErrorCode === 'number' ? { protocolCode: err.streamErrorCode } : {}) },
         ));
       }
     } finally {

@@ -183,7 +183,21 @@ export interface VideoFrameObservation {
 }
 export type VideoFrameObserver = (event: VideoFrameObservation) => void | Promise<void>;
 
-export interface VideoRendererLike {
+/** Optional lifetime display counters. Durations use seconds; omitted means unmeasured. */
+export interface VideoPlayoutCounters {
+  readonly freezeCount?: number | undefined;
+  readonly totalFreezesDuration?: number | undefined;
+  readonly pauseCount?: number | undefined;
+  readonly totalPausesDuration?: number | undefined;
+}
+
+export interface VideoRendererLike extends VideoPlayoutCounters {
+  /** Drop display history and restart warm-up for a viewer pause or seek; preserve totals.
+   * Omit when display intervals are not measured. Flush is not a continuity break. */
+  breakVideoContinuity?(): void;
+  /** Instance lifetime frames discarded as late at display time with a newer frame waiting.
+   * Survives flush; omitted members contribute zero to player drop stats. */
+  readonly lateFramesDiscarded?: number;
   /** Preserves producing timing in actual queue/draw outcomes. */
   readonly supportsOutputTiming?: true;
   /** Most recent successful render observation; null when draw order or timing is unavailable. */
@@ -257,6 +271,29 @@ export interface AudioScheduleObservation {
 export type AudioScheduleObserver = (event: AudioScheduleObservation) => void | Promise<void>;
 
 export interface AudioOutputLike {
+  /** On-demand copy of AudioContext.playbackStats; absent if unsupported, invalid or reading fails.
+   * Context-wide: every output on that context sees the same values.
+   * Totals run since context creation; latencies run since creation or since anyone
+   * holding the context last called resetLatency().
+   * Seconds except underrunEvents (count). Updated by the browser at most once per second,
+   * only while running and the page is fully active and visible or has microphone permission.
+   * Never calls resetLatency(). */
+  readonly audioContextPlaybackStats?: {
+    readonly underrunDuration: number; readonly underrunEvents: number; readonly totalDuration: number;
+    readonly averageLatency: number; readonly minimumLatency: number; readonly maximumLatency: number;
+  } | undefined;
+  /** Instance lifetime run-dry events: a buffer starts after its predecessor ended while running.
+   * Totals survive flush; starvation ending in a player flush (pause, seek) is not counted.
+   * Source silence (e.g. DTX) is indistinguishable from starvation.
+   * Omitted counters remain unavailable in diagnostics. */
+  readonly runDryCount?: number | undefined;
+  /** Instance lifetime run-dry silence in milliseconds of context time, through the new start. */
+  readonly runDrySilenceMs?: number | undefined;
+  /** Instance lifetime scheduled duration in milliseconds of context time at the rate when scheduled.
+   * Includes queued audio later cancelled by flush: scheduled, not audible duration.
+   * Each buffer contributes once; later retiming of queued audio is not reflected.
+   * Survives flush. */
+  readonly scheduledDurationMs?: number | undefined;
   /** Producing timing, decoded PCM trim and owned head sampling. */
   readonly supportsOutputTiming?: true;
   /** Explicit activation may enable producing timing later; this is not readiness or a playhead. */
@@ -425,7 +462,18 @@ export interface MediaSeekResource {
  * @see draft-ietf-moq-cmsf-00 §3.3 (Object Packaging — moof+mdat)
  * @see draft-ietf-moq-cmsf-00 §3.5.1 (packaging: "cmaf" in catalog)
  */
-export interface MediaSourceLike {
+export interface MediaSourceLike extends VideoPlayoutCounters {
+  /** Whether startup is held before playback; omission means not pending. */
+  isStartupPending?(): boolean;
+  /** Drop display history for a viewer pause or seek; preserve totals. Recovery is not a break.
+   * Omit when display intervals are not measured. */
+  breakVideoContinuity?(): void;
+  /** Instance lifetime native dropped video frames across owned element loads.
+   * Absent until a quality read succeeds; unavailable values do not add to player totals. */
+  readonly cumulativeDroppedVideoFrames?: number | undefined;
+  /** Instance lifetime native total video frames, including drops, across owned element loads.
+   * Absent until a quality read succeeds; unavailable values do not add to the native denominator. */
+  readonly cumulativeTotalVideoFrames?: number | undefined;
   /**
    * Replace the native MediaSource with a fresh resource, retiring old append
    * work with existing terminal observations. Keeps element/DRM ownership and
@@ -597,6 +645,16 @@ export interface MediaSourceLike {
    * False, an absent method, or a thrown exception keeps fatal escalation.
    */
   tryRecoverBufferedGap?(error: Error): boolean;
+
+  /**
+   * Seek playing live media into the newest buffered range, crossing any hole,
+   * without flushing. False when paused, not yet started, or already within the
+   * adapter's live-edge target of that range's end.
+   */
+  seekToLiveEdge?(): boolean;
+
+  /** Arm or cancel a live resume across a pause hole; omission retains the current position. */
+  setLiveResumePending?(pending: boolean): void;
 
   /** Per-source replay state; display names remain unchanged when an opaque key is supplied. */
   getCommittedGroupFloor?(mediaType: 'video' | 'audio', trackName: string, sourceKey?: string): bigint | undefined;

@@ -87,6 +87,7 @@ COPY packages/quic/test/native-smoke.mjs /local/packages/quic/test/native-smoke.
 RUN npx tsc -p tsconfig.test.json
 RUN node dist-test/test/teardown.test.js \
  && node dist-test/test/cases.test.js \
+ && node --test dist-test/test/tap.test.js \
  && node dist-test/test/transport-factory.test.js \
  && mkdir -p /tmp/native-quic-smoke \
  && openssl req -x509 -newkey rsa:2048 -nodes -days 1 \

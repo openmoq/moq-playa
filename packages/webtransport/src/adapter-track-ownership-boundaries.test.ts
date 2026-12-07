@@ -92,3 +92,23 @@ it('draft22 retained raw member drains independently while a same-alias peer and
     expect(f.errors).toEqual([]);
   } finally { await f.close(); vi.useRealTimers(); }
 });
+
+it('reports a parked replay callback failure as non-fatal data with its cause', async () => {
+  const f = await pair(18, false), cause = new Error('object callback failed');
+  const pending = f.client.subscribeTrack(ns, name, { onObject: () => { throw cause; } });
+  try {
+    await flush(128);
+    const response = f.a.bidiOut[0]!.in;
+    response.faults.hold = true;
+    await f.server.acceptSubscribe(f.requests[0]!, 77n);
+    const stream = await f.server.openSubgroup(77n, 1n, 0n);
+    await f.server.sendObject(stream, 0n, Uint8Array.of(1));
+    await f.server.closeSubgroup(stream);
+    await flush(128);
+    response.releaseHeld(); await pending; await turn();
+    expect(f.errors).toEqual([expect.objectContaining({
+      message: cause.message, cause, errorSource: 'data', isFatal: false,
+    })]);
+    expect(f.client.session.state).toBe('established');
+  } finally { await f.close(); }
+});

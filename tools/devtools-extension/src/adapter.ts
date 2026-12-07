@@ -91,7 +91,42 @@ export function formatMetric(value: number, unit: string): string {
   }
 }
 export interface Spark { readonly name: string; readonly now: string; readonly na?: string; readonly definition?: string; readonly range?: string; readonly bars: readonly { h: number; color: string; op: number }[] }
+interface StatsEntryView { readonly type: string; readonly id: string; readonly fields: readonly { field: string; value: string; unit: string }[] }
+const reportOrder = ['moq-transport', 'moq-session', 'moq-subscription', 'moq-publication', 'media-source', 'video-encoder', 'audio-encoder', 'publish-queue', 'video-playout', 'audio-playout', 'audio-context', 'playback', 'moq-codec'];
+const reportCharts: Record<string, readonly [string, string, F<'metric'>['unit']][]> = {
+  'moq-transport': [['smoothedRtt', 'round_trip_time', 'ms']],
+  'moq-session': [['objectsReceived', 'session_objects_received', 'count'], ['payloadBytesReceived', 'session_payload_bytes_received', 'bytes'], ['objectsSent', 'session_objects_sent', 'count'], ['payloadBytesSent', 'session_payload_bytes_sent', 'bytes']],
+  'moq-publication': [['objectsInFlight', 'objects_in_flight', 'count'], ['openSubgroupStreams', 'open_subgroup_streams', 'count']],
+  'moq-subscription': [['jitterEmaMs', 'frame_transit_jitter', 'ms'], ['groupsBehind', 'groups_behind', 'count']],
+  'video-playout': [['framesDecoded', 'video_decode_submissions', 'count'], ['framesRendered', 'frames_rendered', 'count'], ['framesDropped', 'frames_dropped', 'count']],
+  'audio-playout': [['runDryCount', 'run_dry_count', 'count']],
+  playback: [['avSkewMs', 'av_skew', 'ms'], ['videoBufferDepth', 'video_buffer_depth', 'seconds']],
+};
+function reportFields(entry: F<'stats_report'>['entries'][number]): StatsEntryView {
+  const fields: { field: string; value: string; unit: string }[] = [];
+  const visit = (value: unknown, field: string) => {
+    if (value !== null && typeof value === 'object') {
+      const nested = Object.entries(value);
+      if (nested.length) for (const [key, item] of nested) visit(item, `${field}.${key}`);
+      else fields.push({ field, value: Array.isArray(value) ? '[]' : '{}', unit: '' });
+      return;
+    }
+    const key = field.split('.').at(-1)!;
+    const epoch = ['timestamp', 'connectionStatsReadMs', 'lastObjectReceivedMs', 'lastObjectSentMs'].includes(key);
+    const ms = key.endsWith('Ms') || ['smoothedRtt', 'minRtt', 'rttVariation'].includes(key);
+    const seconds = ['videoBufferDepth', 'totalFreezesDuration', 'totalPausesDuration', 'totalSamplesDuration'].includes(key) || (entry.type === 'audio-context' && key !== 'underrunEvents' && typeof value === 'number' && !epoch);
+    const identity = /^(draft|code|requestId|trackAlias|groupId|objectId|errorCode|terminationCode|width|height|frameWidth|frameHeight|forwardState)$/.test(key);
+    const count = typeof value === 'number' && !identity || key === 'groupsBehind';
+    const breakdown = /^(requests|datagrams|subgroupStreamResetsByCode|subgroupStreamResetsSentByCode|objectsRefusedByReason|objectsDroppedByReason|qualitySwitchCountByDirection|qualitySwitchCountByReason)\./.test(field);
+    const unit = breakdown ? 'count' : epoch ? 'epoch ms' : ms ? 'ms' : seconds ? 's' : ['targetBitrate', 'estimatedSendRate'].includes(key) ? 'bps' : ['payloadBytesReceived', 'payloadBytesSent', 'fetchPayloadBytesSent', 'bytesEncoded'].includes(key) ? 'bytes' : count ? 'count' : '';
+    const time = epoch && typeof value === 'number' ? new Date(value) : null;
+    fields.push({ field, value: time && Number.isFinite(time.getTime()) ? `${time.toISOString()} (${value})` : String(value), unit });
+  };
+  for (const [field, value] of Object.entries(entry)) visit(value, field);
+  return { type: entry.type, id: entry.id, fields };
+}
 export interface ViewModel {
+  readonly stats: readonly StatsEntryView[];
   readonly synthetic: boolean;
   readonly mode: 'attach' | 'probe';
   readonly exposed: boolean;
@@ -199,11 +234,16 @@ export class ProtocolSource {
   failures: F<'failure'>[] = [];
   dialAttempts = new Map<string, F<'dial_attempt'>>();
   recording: F<'recording'> | null = null;
+  statsReport: F<'stats_report'>['entries'] = [];
+  private reportMetrics: F<'metric'>[] = [];
+  private reportExactSparks: Spark[] = [];
+  private reportCounters = new Map<string, { timestamp: number; bytes: number; rate?: number; windowMs?: number }>();
   controlCounts = new Map<string, number>();
   loss = { dense: '0', sparse: '0', batches: 0 };
   retention: Snapshot['retention'] | null = null;
   omittedFacts = 0;
   unknownFacts = 0;
+  private skippedReportFields = 0;
   sourceEnded: ViewModel['sourceEnded'] = null;
   needsResnapshot: string | null = null;
   detail: { scope: SnapshotScope; facts: Observation[] } | null = null;
@@ -233,8 +273,11 @@ export class ProtocolSource {
     this.cursor = null; this.source = null;
     this.sessions.clear(); this.tracks.clear(); this.requests.clear(); this.aliasBindings.clear();
     this.streams.clear(); this.groups.clear(); this.stages.clear(); this.metrics.clear();
+    this.statsReport = []; this.reportMetrics = []; this.reportExactSparks = [];
+    if (newRun) this.reportCounters.clear();
     if (newRun) this.metricHistory.clear();   // a same-run refresh re-delivers current metrics; the history stays
     this.failures = []; this.dialAttempts.clear(); this.recording = null; this.controlCounts.clear();
+    this.skippedReportFields = 0;
     this.retention = null; this.omittedFacts = 0; this.unknownFacts = 0; this.sourceEnded = null; this.needsResnapshot = null; this.detail = null;
     // Loss belongs to a run of one source: a refresh keeps it, a new run or
     // another source starts clean.
@@ -340,6 +383,7 @@ export class ProtocolSource {
 
   private applyFact(fact: Fact, timeMs: number, clockId: string): void {
     switch (fact.kind) {
+      case 'stats_report': this.applyReport(fact, clockId); break;
       case 'session':
         touch(this.sessions, fact.sessionId, fact);
         this.evictions.sessions += trimMap(this.sessions, this.budgets.sessions);
@@ -444,6 +488,7 @@ export class ProtocolSource {
               this.metricHistory.set(key, series);
             }
           }
+          this.trimReportCharts();
           this.evictions.metrics += trimMap(this.metrics, this.budgets.metrics, k => this.metricHistory.delete(k));
         }
         break;
@@ -460,6 +505,53 @@ export class ProtocolSource {
       case 'source_state': this.sourceEnded = { reason: fact.reason, timeMs, clockId }; break;
       case 'unknown': this.unknownFacts++; break;   // sequence consumed; nothing drawn
     }
+  }
+
+  // Ordinary metrics have priority. Exact values consume a chart slot too;
+  // removing a report chart leaves its value available in the report table.
+  private trimReportCharts(): void {
+    while (this.metrics.size + this.reportExactSparks.length > this.budgets.metrics) {
+      if (this.reportExactSparks.length) { this.reportExactSparks.pop(); continue; }
+      const metric = this.reportMetrics.pop();
+      if (!metric) break;
+      const key = tupleKey(metric.sessionId, null, metric.name);
+      this.metrics.delete(key); this.metricHistory.delete(key);
+    }
+  }
+
+  private applyReport(fact: F<'stats_report'>, clockId: string): void {
+    this.skippedReportFields = fact.omitted ?? 0;
+    for (const metric of this.reportMetrics) this.metrics.delete(tupleKey(metric.sessionId, null, metric.name));
+    this.statsReport = fact.entries; this.reportMetrics = []; this.reportExactSparks = [];
+    const counters = new Map<string, { timestamp: number; bytes: number; rate?: number; windowMs?: number }>();
+    for (const entry of fact.entries) {
+      const add = (field: string, name: string, unit: F<'metric'>['unit'], value = entry[field], windowMs: number | null = null) => {
+        if (value === undefined || this.metrics.size + this.reportExactSparks.length >= this.budgets.metrics) return;
+        const numeric = typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+        if (typeof value === 'string' && /^\d+$/.test(value) && !Number.isSafeInteger(numeric)) {
+          this.reportExactSparks.push({ name: `${name.replaceAll('_', ' ')} · ${entry.id}`,
+            now: `${BigInt(value).toLocaleString('en-US')} ${unit}`, definition: `${entry.type} ${entry.id}: ${field}; beyond numeric chart precision`, bars: [] });
+          return;
+        }
+        if (typeof numeric !== 'number' || !Number.isFinite(numeric)) return;
+        const metric: F<'metric'> = { kind: 'metric', name, sessionId: `stats:${entry.id}`, trackId: null,
+          value: numeric, unit, unavailable: null, definition: `${entry.type} ${entry.id}: ${field}`, windowMs, uncertaintyMs: null };
+        this.reportMetrics.push(metric); this.applyFact(metric, entry.timestamp, clockId);
+      };
+      for (const [field, name, unit] of reportCharts[entry.type] ?? []) add(field, name, unit);
+      if (entry.type === 'moq-session' && typeof entry.payloadBytesReceived === 'number') {
+        const previous = this.reportCounters.get(entry.id), bytes = entry.payloadBytesReceived;
+        const elapsed = previous ? entry.timestamp - previous.timestamp : 0;
+        const rate = previous && elapsed === 0 && bytes === previous.bytes ? previous.rate
+          : previous && elapsed > 0 && elapsed <= 2500 && bytes >= previous.bytes ? 8000 * (bytes - previous.bytes) / elapsed : undefined;
+        const windowMs = elapsed === 0 ? previous?.windowMs : elapsed;
+        counters.set(entry.id, { timestamp: entry.timestamp, bytes, ...(rate === undefined ? {} : { rate, ...(windowMs === undefined ? {} : { windowMs }) }) });
+        if (rate !== undefined) add('payloadBytesReceived delta / timestamp delta', 'session_receive_bitrate', 'bps', rate, windowMs ?? null);
+      }
+    }
+    this.reportCounters = counters;
+    const retained = new Set(this.reportMetrics.map(m => tupleKey(m.sessionId, null, m.name)));
+    for (const key of this.metricHistory.keys()) if (key.startsWith('["stats:') && !retained.has(key)) this.metricHistory.delete(key);
   }
 
   private stillProven(sessionId: string, trackAlias: string): boolean {
@@ -585,12 +677,12 @@ export class ProtocolSource {
     // A metric for the selected track in the current session, else a
     // session-wide one for THAT session, else a true source-wide metric.
     // Never another session's or another track's.
-    const metricFor = (name: string): Spark => {
+    const metricFor = (name: string, reportMetric?: F<'metric'>): Spark => {
       const sessionId = session?.sessionId ?? null;
-      const m = (track && sessionId !== null ? this.metrics.get(tupleKey(sessionId, track.trackId, name)) : undefined)
+      const m = reportMetric ?? (track && sessionId !== null ? this.metrics.get(tupleKey(sessionId, track.trackId, name)) : undefined)
         ?? (sessionId !== null ? this.metrics.get(tupleKey(sessionId, null, name)) : undefined)
         ?? this.metrics.get(tupleKey(null, null, name)) ?? null;
-      const label = name.replaceAll('_', ' ');
+      const label = name.replaceAll('_', ' ') + (reportMetric ? ` · ${reportMetric.sessionId!.slice(6)}` : '');
       if (!m) return { name: label, now: 'unavailable', na: 'not reported by this source', bars: [] };
       // History of THIS series only, scaled to its own maximum; the newest sample is the most opaque.
       const key = tupleKey(m.sessionId, m.trackId, m.name);
@@ -602,20 +694,21 @@ export class ProtocolSource {
       const peakDetail = series.length && peak !== m.value ? ` · exact retained peak ${peak} ${m.unit}` : '';
       // An unavailable metric still carries the source's exact definition as its own field, so a view can show it
       // beside the reason without parsing the reason text.
-      if (m.value === null) return { name: label, now: 'unavailable', na: `${na(m.unavailable)}: ${m.definition}`, definition: m.definition + (m.windowMs !== null ? ` (${m.windowMs} ms window)` : '') + peakDetail, ...range, bars };
+      if (m.value === null) return { name: label, now: 'unavailable', na: `${na(m.unavailable)}: ${m.definition}`, definition: m.definition + (m.windowMs !== null ? ` (${Math.round(m.windowMs)} ms window)` : '') + peakDetail, ...range, bars };
       // Point samples as the source defined them — no median or interpolation implied.
-      return { name: label, now: formatMetric(m.value, m.unit), definition: m.definition + (m.windowMs !== null ? ` (${m.windowMs} ms window)` : '') + ` · exact ${m.value} ${m.unit}` + peakDetail, ...range, bars };
+      return { name: label, now: formatMetric(m.value, m.unit), definition: m.definition + (m.windowMs !== null ? ` (${Math.round(m.windowMs)} ms window)` : '') + ` · exact ${m.value} ${m.unit}` + peakDetail, ...range, bars };
     };
-    // The three canonical charts are always shown (unavailable when not reported); any further metric the
-    // source actually reports for this scope is shown too, in this fixed order, so new names from a live
-    // player appear without a panel change and nothing is drawn for a name nobody reported.
+    // Report sources show only measured charts; older sources retain their fixed placeholders.
     const extra = ['av_skew', 'video_buffer_ahead', 'video_playhead', 'video_decode_submissions', 'frames_decoded', 'audio_outputs_decoded', 'frames_rendered', 'objects_received', 'payload_bytes_received',
       'video_presented_frames', 'video_frame_media_time', 'video_frame_age', 'video_paused', 'video_seeking', 'document_hidden', 'diagnostic_limit_events',
       'diagnostic_unattributed_stages', 'diagnostic_unattributed_inputs', 'diagnostic_evidence_loss', 'diagnostic_unobservable_appends',
       'diagnostic_unobservable_video_outputs', 'diagnostic_unobservable_audio_outputs', 'diagnostic_refused_reconstructed_units',
       'diagnostic_refused_video_units', 'diagnostic_refused_audio_units', 'diagnostic_input_admission_refusals', 'diagnostic_unattributed_deliveries'];
-    const sparks = [metricFor('end_to_end_latency'), metricFor('arrival_jitter'), metricFor('receive_bitrate'),
-      ...extra.map(metricFor).filter(s => s.na !== 'not reported by this source')];
+    const hasReports = this.statsReport.length > 0 || source?.capabilities.includes('stats-report');
+    const sparks = [...['end_to_end_latency', 'arrival_jitter', 'receive_bitrate'].map(name => metricFor(name))
+      .filter(s => !hasReports || s.na !== 'not reported by this source'),
+      ...extra.map(name => metricFor(name)).filter(s => s.na !== 'not reported by this source'),
+      ...this.reportMetrics.map(m => metricFor(m.name, m)), ...this.reportExactSparks];
 
     const events = [
       ...[...this.controlCounts].map(([type, n]) => ({ name: type, count: `×${n}`, color: GREY })),
@@ -662,9 +755,12 @@ export class ProtocolSource {
       this.retention ? `source evicted ${this.retention.evictedDense} dense · ${this.retention.evictedSparse} sparse${this.omittedFacts ? ` · snapshot omitted ${this.omittedFacts}` : ''}` : null,
       panelEvicted ? `panel evicted ${panelEvicted}` : null,
       this.unknownFacts ? `${this.unknownFacts} unknown facts` : null,
+      this.skippedReportFields ? `${this.skippedReportFields} skipped report entries or fields` : null,
     ].filter((p): p is string => p !== null);
 
     return {
+      stats: [...this.statsReport].sort((a, b) => reportOrder.indexOf(a.type)
+        - reportOrder.indexOf(b.type) || a.id.localeCompare(b.id, 'en', { numeric: true })).map(reportFields),
       synthetic: source?.synthetic ?? false,
       mode: this.view.mode, exposed, paused: this.view.paused,
       needsResnapshot: this.needsResnapshot,

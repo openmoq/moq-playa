@@ -342,6 +342,8 @@ async function connectAdapter(
   mock: MockTransport,
 ): Promise<MoqtConnection> {
   const adapter = new MoqtConnection();
+  adapter.onSubscribe = () => {};
+  adapter.onFetch = () => {};
   const connectPromise = adapter.connect(mock.transport);
   await flush();
   mock.pushControlBytes(encodeServerSetup());
@@ -361,6 +363,8 @@ async function connectPublisherWithAlias(
   alias: bigint,
 ): Promise<MoqtConnection> {
   const adapter = new MoqtConnection();
+  adapter.onSubscribe = () => {};
+  adapter.onFetch = () => {};
   const connectPromise = adapter.connect(mock.transport, { maxRequestId: varint(100) });
   await flush();
   mock.pushControlBytes(encodeServerSetup());
@@ -2393,7 +2397,8 @@ describe('MoqtConnection', () => {
       const err = onError.mock.calls[0]![0];
       expect(err).toBeInstanceOf(MoqtConnectionError);
       expect(err.errorSource).toBe('control');
-      expect(err.isFatal).toBe(true);
+      expect(err.isFatal).toBe(false);
+      expect(adapter.session.state).toBe(SessionState.ESTABLISHED);
     });
   });
 
@@ -4061,6 +4066,7 @@ describe('MoqtConnection draft-14', () => {
   it('draft-16: a SUBSCRIBE_OK crossing a §5.1 cancellation is ignored (not delivered, no session close)', async () => {
     const mock = createMockTransport();
     const adapter = new MoqtConnection(16);
+    adapter.onPublish = () => {};
     const connectP = adapter.connect(mock.transport, { maxRequestId: varint(100) }); // grant peer credit
     await flush();
     mock.pushControlBytes(encodeServerSetup());
@@ -4168,6 +4174,7 @@ describe('MoqtConnection draft-14', () => {
   it('draft-16: a crossed REQUEST_ERROR is suppressed from onMessage but present on qlog', async () => {
     const mock = createMockTransport();
     const adapter = new MoqtConnection(16);
+    adapter.onPublish = () => {};
     const connectP = adapter.connect(mock.transport, { maxRequestId: varint(100) });
     await flush();
     mock.pushControlBytes(encodeServerSetup());
@@ -4634,6 +4641,7 @@ describe('MoqtConnection draft-14', () => {
       mock: MockTransport,
     ): Promise<MoqtConnection> {
       const adapter = new MoqtConnection();
+      adapter.onSubscribe = () => {};
       const connectPromise = adapter.connect(mock.transport, {
         maxRequestId: varint(100),
       });
@@ -4785,6 +4793,7 @@ describe('MoqtConnection draft-14', () => {
         // so the close must be issued synchronously, before the rollback await.
         const mock = createMockTransport();
         const adapter = new MoqtConnection();
+        adapter.onSubscribe = () => {};
         const connectPromise = adapter.connect(mock.transport, { maxRequestId: varint(100) });
         await flush();
         mock.pushControlBytes(encodeServerSetup());
@@ -4824,6 +4833,7 @@ describe('MoqtConnection draft-14', () => {
         // live routing may survive.
         const mock = createMockTransport();
         const adapter = new MoqtConnection();
+        adapter.onSubscribe = () => {};
         const connectPromise = adapter.connect(mock.transport, { maxRequestId: varint(100) });
         await flush();
         mock.pushControlBytes(encodeServerSetup());
@@ -6264,6 +6274,8 @@ describe('terminal drain — review findings (alias reuse, completion race, shut
     await vi.advanceTimersByTimeAsync(20_001);           // nothing fires
 
     // And a THROWING onDrained on a live drain is contained (no unhandled).
+    const errors: Error[] = [];
+    adapter.onError = error => errors.push(error);
     const reqId2 = await adapter.subscribe([enc2('live')], enc2('catalog2'), {
       subscriptionFilter: { type: 'LargestObject' },
       terminalDelivery: 'drain', onDrained: () => { throw new Error('boom'); },
@@ -6279,7 +6291,9 @@ describe('terminal drain — review findings (alias reuse, completion race, shut
     } as ControlMessage));
     await tflush2();
     await vi.advanceTimersByTimeAsync(10_001);
-    await tflush2();                                     // would surface unhandled rejection if not contained
+    await tflush2();
+    expect(errors).toEqual([expect.objectContaining({ message: 'onDrained: boom',
+      errorSource: 'control', isFatal: false, cause: expect.any(Error) })]);
   });
 });
 
@@ -6546,7 +6560,8 @@ describe('outbound PUBLISH forward state (draft-16)', () => {
     } as ControlMessage));
     await deepFlush();
 
-    expect(errors.map((err) => err.message)).toEqual(['async Forward observer failed']);
+    expect(errors).toEqual([expect.objectContaining({ message: 'onPublishForwardStateChange: async Forward observer failed',
+      errorSource: 'control', isFatal: false, cause: expect.any(Error) })]);
     expect(adapter.session.state).toBe(SessionState.ESTABLISHED);
     expect(adapter.getPublishForwardState(requestId)).toBe(false);
   });

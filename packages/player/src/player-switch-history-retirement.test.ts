@@ -83,7 +83,7 @@ for (const replacement of ['colliding', 'distinct', 'none'] as const) {
       p.quarantinedFetchRequests = new Set();
       p.droppedFetchStreams = new Set();
     });
-    const old = { draftVersion: 18, fetchCancel: cancel };
+    const old = { draftVersion: 18, session: { state: 'established' }, fetchCancel: cancel };
     p.connection = old;
     p.activeSubscriptions.set(10n, {
       trackName: 'target',

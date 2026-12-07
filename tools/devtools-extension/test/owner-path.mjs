@@ -419,6 +419,49 @@ await check('a load-wait failure leaves no automatic detail behind (ready, auto:
   return invariant(failed.stage === 'ready' && failed.auto === false && failed.detail === null && failed.injections === 0
     && e.injections.length === 1 && e.host().outer.origin === 'https://b.example', 'stale automatic detail survived its operation, or B was affected', { failed, b: { injections: e.injections.length, outer: e.host().outer } });
 });
+await check('destroying an attached engine moves the panel to the replacement after final evidence', async () => {
+  const { mock } = await import('node:test');
+  const { MoqtPlayer } = await import(join(repoRoot, 'packages/player/dist/index.js'));
+  const { DiagnosticRegistry } = await import(join(repoRoot, 'packages/devtools/dist/index.js'));
+  const { installPlayerDiagnostics } = await import(join(repoRoot, 'packages/devtools/dist/player.js'));
+  mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const registry = new DiagnosticRegistry(), owner = registry.open(OWNER);
+  const first = new MoqtPlayer({ url: 'https://relay.example/moq', namespace: 'live' });
+  const initial = installPlayerDiagnostics(first, { registry, exposure: 'production' });
+  let replacement, installed;
+  try {
+    const e = ownerEnv(); await settle();
+    const p = e.ports.at(-1); p.onMessage.fire({ t: 'relay-ready' }); await settle();
+    const boot = p.sent.find(m => m.t === 'bootstrap');
+    const reply = frames => p.onMessage.fire({ t: 'packet', g: boot.g,
+      data: proto.encodeCarrierReply({ kind: 'reply', receipt: receipt(), frames }) });
+    const post = p.postMessage.bind(p);
+    p.postMessage = message => {
+      post(message);
+      if (message.t !== 'packet') return;
+      const decoded = proto.decodeCarrierRequest(message.data); assert.ok(decoded.ok);
+      const packet = decoded.packet;
+      const frames = packet.kind === 'request' ? owner.request(packet.message) : [];
+      if (packet.kind === 'poll') { const frame = owner.pull(); if (frame) frames.push(frame); }
+      if (packet.kind !== 'close') queueMicrotask(() => reply(frames));
+    };
+    reply(owner.request(boot.discover)); await settle();
+    assert.equal(e.host().core.target.sourceId, initial.source.sourceId);
+    await first.destroy(); await settle(); await e.pump(4);
+    const terminal = e.view.sent.filter(m => m.kind === 'frame').map(m => proto.decodeMessage(m.encoded))
+      .some(r => r.ok && r.message.kind === 'batch' && r.message.events.some(e => e.fact.kind === 'source_state'));
+    replacement = new MoqtPlayer({ url: 'https://relay.example/moq', namespace: 'live' });
+    installed = installPlayerDiagnostics(replacement, { registry, exposure: 'production' });
+    mock.timers.tick(1000); await settle(); await e.pump(8);
+    assert.equal(e.host().core.target.sourceId, installed.source.sourceId);
+    assert.deepEqual(e.host().core.sources.map(s => s.sourceId), [installed.source.sourceId]);
+    assert.equal(terminal, true);
+    return { terminal, followedReplacement: true };
+  } finally {
+    owner.close(); initial.dispose(); installed?.dispose(); registry.dispose();
+    await first.destroy(); await replacement?.destroy(); mock.timers.reset();
+  }
+});
 await check('many source replacements without navigation each bind the fresh singleton, with one automatic choice per discovery and no retry of a refused attach', async () => {
   const e = ownerEnv(); await settle();
   const p = e.ports.at(-1); p.onMessage.fire({ t: 'relay-ready' }); await settle();

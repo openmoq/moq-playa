@@ -18,18 +18,23 @@ describe('native output observers', () => {
     vi.stubGlobal('cancelAnimationFrame', vi.fn());
     const drawImage = vi.fn((source: unknown) => { if (source === null) throw new Error('bad source'); nowMs++; });
     const context = { drawImage };
-    const state = observeCanvas({ getContext: () => context } as unknown as HTMLCanvasElement);
+    const audio = { state: 'running', getOutputTimestamp: () => ({ contextTime: 0.005, performanceTime: 8 }) };
+    const state = observeCanvas({ getContext: () => context } as unknown as HTMLCanvasElement,
+      () => audio as unknown as AudioContext);
     expect(state.lastDrawTimestampUs).toBeUndefined();
     expect(state.lastDrawTimeMs).toBeUndefined();
     context.drawImage(new Frame(0));
     expect(state.lastDrawTimestampUs).toBe(0);
     expect(state.lastDrawTimeMs).toBe(11);
+    expect(state.lastDrawAudioTimeUs).toBe(8000);
     expect(state.frames).toBe(0);
     refresh();
+    audio.state = 'suspended';
     nowMs = 100;
     context.drawImage(new Frame(125000));
     expect(state.lastDrawTimestampUs).toBe(125000);
     expect(state.lastDrawTimeMs).toBe(101);
+    expect(state.lastDrawAudioTimeUs).toBeUndefined();
     expect(state.timestampUs).toBe(0);
     expect(() => context.drawImage(null)).toThrow('bad source');
     expect(state.lastDrawTimestampUs).toBe(125000);
@@ -37,6 +42,12 @@ describe('native output observers', () => {
     refresh();
     expect(state.timestampUs).toBe(125000);
     expect(state.frames).toBe(2);
+    audio.state = 'running';
+    for (const pair of [{ contextTime: 0, performanceTime: 8 }, { contextTime: 0.005, performanceTime: 0 }]) {
+      audio.getOutputTimestamp = () => pair;
+      context.drawImage(new Frame(250000));
+      expect(state.lastDrawAudioTimeUs).toBeUndefined();
+    }
     state.restore();
   });
 

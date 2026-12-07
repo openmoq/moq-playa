@@ -1,12 +1,12 @@
-import { createMediaDiagnostics } from '@openmoq/player/diagnostics';
+import { createMediaDiagnostics, createStatsSource } from '@openmoq/player/diagnostics';
 import type { MediaStageObservation, PlayerDiagnosticFacade, PlayerDiagnosticSource, PlayerConnectionObservation, PlayerDiagnosticConnection } from '@openmoq/player';
 import type { QlogEvent } from '@openmoq/transport';
 import type { ObjectReceiptObservation, ObjectReceiptDiscard } from '@openmoq/webtransport';
-import { TraceRecorder } from '@openmoq/transport/trace-recorder';
+import { createRecorder, reportFact } from './observation.js';
 import type { Fact, SourceDescriptor } from '@openmoq/devtools-protocol';
 import { DiagnosticCapture } from './capture.js';
 import type { CaptureLimits } from './types.js';
-import type { DiagnosticRegistry, DiagnosticRecorder } from './registry.js';
+import type { DiagnosticRegistry } from './registry.js';
 
 export interface PlayerVideoObservation {
   readonly currentTime: number;
@@ -47,7 +47,6 @@ const hex = (bytes: Uint8Array): string => Array.from(bytes, byte => byte.toStri
 const utf8 = new TextEncoder();
 const noop = () => {};
 const MAX_CONTEXTS = 8, MAX_TRACKS = 512;
-const RECEIVE_WINDOW_MS = 1000, RECEIVE_SAMPLES = 6;
 
 /** Explicit app-side opt-in. This entry is deliberately absent from the package root. */
 export function installPlayerDiagnostics(target: PlayerDiagnosticSource | PlayerDiagnosticFacade, options: PlayerDiagnosticsOptions): PlayerDiagnosticsInstallation {
@@ -72,7 +71,11 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
   let unitSequence = 0n, unmappedStages = 0;
   let active = false, disposed = false, epoch = 0, delivery = 0n, trackSequence = 0;
   let timer: ReturnType<typeof setInterval> | undefined;
-  let receiveSamples: Array<{ time: number; bytes: number }> = [];
+  let statsSource: ReturnType<typeof createStatsSource> | undefined;
+  let reportTimer: ReturnType<typeof setInterval> | undefined;
+  let pendingReport: Promise<void> | undefined;
+  let ending = false;
+  let withdrawalTimer: ReturnType<typeof setTimeout> | undefined;
   let started = player.state !== 'idle';
   let observationDrops = 0;
   let frameHandle: number | undefined;
@@ -109,6 +112,7 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
   const stop = () => {
     active = false; epoch++;
     if (timer !== undefined) { clearInterval(timer); timer = undefined; }
+    if (reportTimer !== undefined) { clearInterval(reportTimer); reportTimer = undefined; }
     if (frameHandle !== undefined) {
       try { options.video?.cancelVideoFrameCallback?.(frameHandle); } catch { /* Optional platform cleanup. */ }
       frameHandle = undefined;
@@ -117,7 +121,7 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
     mediaOff(); mediaOff = noop;
     connectionOff(); connectionOff = noop;
     for (const context of contexts.values()) context.remove();
-    contexts.clear(); announcedTracks.clear(); stateCache.clear(); stateCacheBytes = 0; receiveSamples = [];
+    contexts.clear(); announcedTracks.clear(); stateCache.clear(); stateCacheBytes = 0;
   };
   const guarded = (run: () => void) => {
     try { run(); } catch { stop(); capture.dispose(); }
@@ -270,29 +274,9 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
       syncSession(context);
       if (context.retired && context.connection.session.state === 'closed') { context.remove(); contexts.delete(context.connection); }
     }
-    const stats = player.stats, time = clock.now();
-    const last = receiveSamples.at(-1);
-    if (!Number.isFinite(stats.bytesReceived) || stats.bytesReceived < 0
-      || (last && (stats.bytesReceived < last.bytes || time - last.time > RECEIVE_WINDOW_MS))) receiveSamples = [];
-    // Keep the sample bracketing the target boundary: discarding it on a slightly late tick would turn a
-    // one-second burst into a false zero. The reported window is the actual sampled span, not an interpolation.
-    while (receiveSamples.length > 1 && receiveSamples[1]!.time <= time - RECEIVE_WINDOW_MS) receiveSamples.shift();
-    const baseline = receiveSamples[0];
-    const window = baseline ? time - baseline.time : 0;
-    const receiveRate = baseline && window > 0 ? 8000 * (stats.bytesReceived - baseline.bytes) / window : null;
-    if (Number.isFinite(stats.bytesReceived) && stats.bytesReceived >= 0) receiveSamples.push({ time, bytes: stats.bytesReceived });
-    if (receiveSamples.length > RECEIVE_SAMPLES) receiveSamples.shift();
-    metric('objects_received', stats.objectsReceived, 'count', 'Engine media-object receive counter for this playback run');
-    metric('payload_bytes_received', stats.bytesReceived, 'bytes', 'Engine received media payload bytes for this playback run');
-    metric('video_decode_submissions', stats.framesDecoded, 'count', 'Video decode commands emitted after transforms and before native dispatch over the engine lifetime; includes calls with no output');
+    const time = clock.now();
     metric('frames_decoded', snapshot.mediaStages?.decodedVideoCount ?? null, 'count', 'Actual video decoder output callbacks during the engine diagnostic tracker lifetime; unavailable without that callback, including MSE');
     metric('audio_outputs_decoded', snapshot.mediaStages?.decodedAudioCount ?? null, 'count', 'Actual audio decoder output callbacks during the engine diagnostic tracker lifetime; unavailable without that callback, including MSE');
-    metric('frames_rendered', stats.framesRendered, 'count', 'Engine-reported render callbacks; not a universal compositor frame count');
-    metric('av_skew', stats.avSkewMs, 'ms', 'Measured video capture timestamp minus audible audio playhead; positive means video ahead');
-    metric('receive_bitrate', receiveRate, 'bps', 'Media payload receive bitrate between cumulative samples targeting one second; windowMs is the actual span including timer jitter',
-      window > 0 ? window : null, 'not-observed');
-    metric('end_to_end_latency', null, 'ms', 'Unavailable without a verified sender-to-receiver clock relation');
-    metric('arrival_jitter', null, 'ms', 'Unavailable without a declared expected object arrival cadence');
     metric('diagnostic_unattributed_stages', unmappedStages, 'count', 'Stage inputs not observed by this capture lifetime; no delivery identity is inferred');
     metric('diagnostic_unattributed_inputs', snapshot.mediaStages?.unattributedInputCount ?? null, 'count', 'Reconstruction contributors or decoder outputs whose input was not observed in this engine tracker lifetime; no identity is inferred');
     metric('diagnostic_evidence_loss', snapshot.mediaStages?.evidenceLossCount ?? null, 'count', 'Engine diagnostic admission refusals or unproven completions; not missing media');
@@ -305,13 +289,8 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
     metric('diagnostic_input_admission_refusals', snapshot.mediaStages?.inputAdmissionRefusalCount ?? null, 'count', 'Pipeline input associations refused diagnostic admission while media remains buffered and decoded normally');
     metric('diagnostic_limit_events', observationDrops, 'count', 'Local mapping evictions or refused diagnostic observations; not a count of missing media objects');
     if (options.video && active) {
-      const video = options.video, position = video.currentTime, buffered = video.buffered;
-      let ahead: number | null = null;
-      for (let i = 0; i < buffered.length; i++) {
-        if (buffered.start(i) <= position && position <= buffered.end(i)) { ahead = buffered.end(i) - position; break; }
-      }
-      metric('video_playhead', position, 'seconds', 'Media element currentTime sampled while diagnostic capture is attached');
-      metric('video_buffer_ahead', ahead, 'seconds', 'Buffered range containing the media playhead; no range is unavailable');
+      const video = options.video;
+      metric('video_playhead', video.currentTime, 'seconds', 'Media element currentTime sampled while diagnostic capture is attached');
       metric('video_presented_frames', lastPresentation?.frames ?? null, 'count', 'presentedFrames from the latest real requestVideoFrameCallback; not object delivery');
       metric('video_frame_media_time', lastPresentation?.mediaTime ?? null, 'seconds', 'Media timestamp from the latest real requestVideoFrameCallback');
       metric('video_frame_age', lastPresentation ? Math.max(0, time - lastPresentation.receivedAt) : null, 'ms', 'Time since the last video-frame callback; background scheduling or pause can delay callbacks');
@@ -319,7 +298,32 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
       metric('video_seeking', video.seeking === undefined ? null : Number(video.seeking), 'count', 'Media element seeking state: 1 seeking, 0 not seeking');
       metric('document_hidden', video.ownerDocument ? Number(video.ownerDocument.visibilityState !== 'visible') : null, 'count', 'Inspected media document visibility: 1 not visible, 0 visible');
     }
-    if (snapshot.destroyed) { stop(); capture.dispose(); }
+    if (snapshot.destroyed && !player.observeDestroy) finish();
+  };
+  const readReport = (final = false) => {
+    if (!active || disposed || pendingReport) return;
+    const currentEpoch = epoch;
+    statsSource ??= createStatsSource(player);
+    pendingReport = statsSource.getStats().then(report => {
+      if (!active || disposed || currentEpoch !== epoch || (ending && !final)) return;
+      emit(reportFact(report.values(), clock.id));
+    }).catch(() => { observationDrops++; }).finally(() => {
+      pendingReport = undefined;
+      if (active && !disposed && !ending && currentEpoch !== epoch) readReport();
+    });
+  };
+  const finish = () => {
+    if (ending || disposed) return;
+    ending = true;
+    withdrawalTimer = setTimeout(() => guarded(() => installation.dispose()), 1000);
+    if (!active) { installation.dispose(); return; }
+    if (timer !== undefined) { clearInterval(timer); timer = undefined; }
+    if (reportTimer !== undefined) { clearInterval(reportTimer); reportTimer = undefined; }
+    // Let an earlier read settle, then collect the frozen report once. Keep the lease drainable.
+    const currentEpoch = epoch;
+    void Promise.resolve(pendingReport).then(() => {
+      if (active && !disposed && epoch === currentEpoch) { readReport(true); return pendingReport; }
+    }).finally(() => { if (!disposed) { stop(); capture.dispose(); } });
   };
   const armPresentation = () => {
     const video = options.video;
@@ -338,7 +342,7 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
     });
   };
   const start = () => {
-    if (active || disposed) return;
+    if (active || disposed || ending) return;
     active = true; epoch++;
     const off = player.observeConnections(event => guarded(() => observe(event)));
     if (!active) { off(); return; }
@@ -353,37 +357,27 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
     }
     armPresentation();
     sample();
-    if (active) timer = setInterval(() => guarded(sample), 250);
-  };
-  const recorder = (maxBytes: number): DiagnosticRecorder => {
-    const runId = capture.descriptor.runId;
-    const trace = new TraceRecorder({ runId, clock: { clock_id: clock.id, clock_type: 'monotonic', now: () => clock.now() }, eventSchemas: [], title: 'Playa DevTools recording',
-      limits: { denseMaxBytes: Math.floor(maxBytes / 2), sparseMaxBytes: Math.floor(maxBytes / 4), metadataMaxBytes: Math.floor(maxBytes / 8) } });
-    const base = { error: noop, warn: noop, info: noop, debug: noop };
-    const sparse = trace.logger(base), dense = trace.logger(base, { lane: 'dense' });
-    const write = (fact: Fact) => (fact.kind === 'object' || fact.kind === 'stage' || fact.kind === 'control' ? dense : sparse)
-      .info(`[devtools_observation:v1] ${JSON.stringify(fact)}`);
-    return {
-      start() { trace.start(); trace.declare('trace_capabilities', { source: 'Playa diagnostics', encoding: 'devtools_observation:v1 loglevel text; no media payload or credentials' }); trace.declare('diagnostic_baseline', { facts: [...stateCache.values()].map(entry => JSON.parse(entry.text)) }); writers.add(write); },
-      stop() { writers.delete(write); trace.stop(); },
-      dump: () => trace.dump(),
-      dispose() { writers.delete(write); trace.stop(); trace.clear(); },
-    };
+    if (active && !ending) {
+      readReport();
+      timer = setInterval(() => guarded(sample), 250);
+      reportTimer = setInterval(() => guarded(() => { readReport(); }), 1000);
+    }
   };
   const makeCapture = () => {
     deliveries = new WeakMap(); units = new WeakMap(); unitSequence = 0n; unmappedStages = 0;
     sessionIds = new WeakMap(); trackIds.clear(); announcedTracks.clear(); trackIdentityBytes = 0;
     capture = new DiagnosticCapture({ source: { sourceId: instance!.id, runId: crypto.randomUUID(), kind: 'attached',
       exposure: options.exposure, label: 'Playa', synthetic: false, modules: options.modules ?? [],
-      capabilities: ['session', 'requests', 'objects', 'group-bounds', 'object-policy-discards', ...(player.observeMediaStages ? player.mediaStageCapabilities ?? ['cmaf-append-stages'] : []), 'metrics', ...(options.recording === false ? [] : ['recording'])] },
+      capabilities: ['stats-report', 'session', 'requests', 'objects', 'group-bounds', 'object-policy-discards', ...(player.observeMediaStages ? player.mediaStageCapabilities ?? ['cmaf-append-stages'] : []), 'metrics', ...(options.recording === false ? [] : ['recording'])] },
       clock, ...(options.limits ? { limits: options.limits } : {}), onActiveChange(enabled) { if (enabled) guarded(start); else stop(); } });
-    unregister = options.registry.register(capture, options.recording === false ? undefined : { createRecorder: ({maxBytes}) => recorder(maxBytes) });
+    unregister = options.registry.register(capture, options.recording === false ? undefined : { createRecorder: ({maxBytes}) => createRecorder(capture.descriptor.runId, clock, maxBytes, writers, () => [...stateCache.values()].map(entry => JSON.parse(entry.text))) });
   };
   makeCapture();
   const installation: PlayerDiagnosticsInstallation = {
     get source() { return capture.descriptor; },
     dispose() {
       if (disposed) return;
+      if (withdrawalTimer !== undefined) clearTimeout(withdrawalTimer);
       disposed = true; stop(); trackIds.clear(); announcedTracks.clear(); removers.forEach(remove => remove());
       capture.dispose(); unregister(); instance!.installed.delete(options.registry);
     },
@@ -395,7 +389,7 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
   })));
   // Destruction can suppress a queued final state event. Keep the state probe
   // for diagnostic sources that do not offer the explicit lifetime hook.
-  if (player.observeDestroy) removers.push(player.observeDestroy(() => guarded(() => installation.dispose())));
-  removers.push(player.on('state_changed', () => guarded(() => { if (player.diagnosticSnapshot().destroyed) installation.dispose(); })));
+  if (player.observeDestroy) removers.push(player.observeDestroy(() => guarded(finish)));
+  removers.push(player.on('state_changed', () => guarded(() => { if (!player.observeDestroy && player.diagnosticSnapshot().destroyed) finish(); })));
   return installation;
 }

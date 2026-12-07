@@ -39,6 +39,7 @@ export default defineConfig({
     alias: {
       '@openmoq/transport/trace-recorder': resolve(__dirname, '../packages/transport/src/qlog/trace-recorder.ts'),
       '@openmoq/transport': resolve(__dirname, '../packages/transport/src/index.ts'),
+      '@openmoq/webtransport/stats': resolve(__dirname, '../packages/webtransport/src/stats.ts'),
       '@openmoq/webtransport': resolve(__dirname, '../packages/webtransport/src/index.ts'),
       '@openmoq/msf': resolve(__dirname, '../packages/msf/src/index.ts'),
       '@openmoq/loc': resolve(__dirname, '../packages/loc/src/index.ts'),

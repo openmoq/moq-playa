@@ -45,6 +45,7 @@ async function playing(draft: Draft, options: { holdNextRequestWrite?: boolean; 
     requests.push({ id, ns: ns.map(f => decoder.decode(f)), name: decoder.decode(name), t: now() });
     log('server:SUBSCRIBE', `${decoder.decode(name)} id=${id} sub0=${sub0()}`);
   };
+  server.onSubscribeNamespace = () => {};
   server.onSubscribeClosed = id => log('server:subscription-closed', `id=${id}`);
   server.onMessage = msg => { if (msg.type === 'REQUEST_UPDATE') log('server:REQUEST_UPDATE', `id=${(msg as { requestId: bigint }).requestId}`); };
   // The SDK server session answers a duplicate-track SUBSCRIBE itself (drafts 16/18 §5.1) before onSubscribe.
@@ -401,6 +402,21 @@ describe.each([18, 22] as const)('issue #52 publisher return, draft %i', draft =
     } finally { await f.close(); }
   });
 
+  it('keeps playing when the publisher namespace watch resets', async () => {
+    const f = await playing(draft, { config: { publisherWaitMs: 1000 } });
+    try {
+      const codec = createControlCodec(draft);
+      const watch = f.a.bidiOut.find(pipe => {
+        const bytes = pipe.out.written[0];
+        return bytes && codec.decode(bytes, 0).message.type === 'SUBSCRIBE_NAMESPACE';
+      });
+      expect(watch).toBeDefined();
+      watch!.in.reset(7); await flush(128);
+      expect(f.errors).toEqual([expect.objectContaining({ severity: 'degraded', code: PlayerErrorCode.REQUEST_FAILED })]);
+      expect(f.player.state).toBe('playing');
+    } finally { await f.close(); }
+  });
+
   it('DEAD REQUEST STREAM: after the peer resets the request stream the SDK subscription is absent while the liveness route is armed; the ladder must still replace it', async () => {
     const f = await playing(draft);
     try {
@@ -413,8 +429,10 @@ describe.each([18, 22] as const)('issue #52 publisher return, draft %i', draft =
       let replacement: Req | undefined;
       for (let i = 0; i < 60 && !replacement; i++) { await f.run(5); replacement = f.requests.find((r, idx) => idx > 0 && r.name === 'video'); }
       console.log(`[issue52 d${draft} dead-request]\n` + f.timeline());
-      // The SDK surfaces the peer reset itself as a connection error (code 4096, severity fatal) while the
-      // player keeps playing; recorded, not judged here. The claim is about the recovery ladder only.
+      expect(f.errors.filter(e => e.code === PlayerErrorCode.REQUEST_FAILED)).toEqual([
+        expect.objectContaining({ severity: 'degraded' }),
+      ]);
+      expect(f.errors.filter(e => e.severity === 'fatal')).toEqual([]);
       const starved = () => f.errors.filter(e => e.code === 4101).map(e => e.message);
       expect(f.recovery.length).toBeGreaterThanOrEqual(1);
       expect(starved(), 'no MEDIA_STARVED fatal instead of a replacement').toEqual([]);

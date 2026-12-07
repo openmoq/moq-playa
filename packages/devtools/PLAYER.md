@@ -43,22 +43,30 @@ enable itself.
 
 Registration alone does not install protocol observers, poll stats, read the
 supplied clock, or start a recorder. An attachment starts collection and
-samples stats and the supplied element at four Hz. The last detach removes
-observers, cancels frame callbacks, and stops the timer. View Pause affects
-painting only. Disposal also unregisters the source. Small bounded identity
-indexes preserve track and session identities across reattachment; they do
-not retain media. Detailed capture and its delivery queues have their own
-explicit event, byte and age limits.
+reads `createStatsSource(engine).getStats()` immediately and about once per
+second, with at most one read in flight. The source is cached per engine. Its one connection observer and teardown
+snapshot hook remain engine-owned until engine destruction, including after
+last detach or installation disposal; it retains up to four retired connections.
+The supplied element, media-stage counters and protocol inventory are sampled
+at four Hz. The last detach removes capture-owned observers, cancels frame callbacks and
+stops both timers; a pending read cannot emit after that attachment ends.
+View Pause affects painting only. Disposal also unregisters the source.
+After destruction, an attached capture emits the frozen final report once and
+ends. Existing leases have up to one second from destruction to drain the final
+report and terminal fact before registration is withdrawn. The same deadline
+withdraws a source whose pending read never settles. Without an attachment, destruction
+unregisters immediately. Explicit disposal cancels pending diagnostic work.
+Small bounded indexes preserve track and session identities across reattachment.
 
-`receive_bitrate` targets a one-second span of cumulative payload-byte samples,
-with at most six samples retained. It keeps the baseline bracketing that target
-boundary so ordinary timer jitter cannot discard a whole burst. Its `windowMs`
-reports the actual interval: shorter at startup, or up to two seconds at a
-coarse sampling cadence. No first baseline, a counter reset, or a gap of more
-than one second between samples is `not-observed`, rather than a measured zero.
-An interval with unchanged bytes is zero. This rolling measurement smooths
-arrivals between quarter-second polls without interpolating bytes, claiming
-network capacity or constant object cadence, or diagnosing a playback stall.
+Reports use one `stats_report` fact with the `stats-report` capability in both
+exposure modes. Map values become an array, bigint becomes decimal text, and
+absent members stay absent. Free-text failure reasons (`close.reason` and
+`errorReason`) become `[redacted]` before capture and recording in both exposure
+modes. Numeric error codes and identities remain unchanged. Unknown report
+fields are projected out before recording. No report metric is also sent as a `metric` fact.
+A report is indivisible: if it exceeds a retention or delivery byte budget it
+is omitted at that boundary and the existing sparse-drop or snapshot-omission
+accounting reports the loss. The 256 KiB message limit is unchanged.
 
 `sourceId` is stable for an engine lifetime; each connecting load attempt
 uses a fresh `runId` after the previous capture ends. Pausing and resuming an
@@ -93,11 +101,11 @@ Pause, seeking and document visibility are sampled as context. For LOC/Canvas,
 engine frame counters report decoder/render callbacks; an unused hidden video
 element should not be supplied as if it were the active display.
 
-Metrics include their definition, units and sampling window. End-to-end
-latency stays unavailable without a verified clock relation. Arrival jitter
-stays unavailable without an expected arrival cadence. Per-object stages are
-not inferred from aggregate counters; inspect the source's capabilities to
-see which observations are available.
+Metrics include definitions and units. Report-derived sparklines use the
+report's native units and availability. Frame transit jitter (`jitterEmaMs`)
+measures frame transit variation, not packet or expected-object cadence. Capture timestamp age and encode-to-presentation
+measurements are shown under their report names, never relabelled as verified
+end-to-end latency. Older sources' existing metric facts remain supported.
 
 The adapter's local limits include eight observed connections and 512 track
 identities within a 256 KiB identity index. Change detection has a separate 512 KiB bound. Hitting these limits
@@ -251,7 +259,8 @@ append support. A throwing advertised observation hook counts as coverage loss,
 rather than silently becoming an unsupported target. Retired render/audio
 targets stay observed until their own admitted units terminate.
 
-`video_decode_submissions` reports the engine-lifetime video command counter
+`video_decode_submissions` reads the report's `video-playout.framesDecoded`
+into a chart: the engine-lifetime video command counter
 after transforms and before native dispatch (the SDK's legacy `framesDecoded`
 field). It does not prove decoder output. `frames_decoded` and
 `audio_outputs_decoded` instead count actual decoder output callbacks in the
@@ -261,3 +270,53 @@ outputs per submission; these counters do not infer one output per object or
 chunk. MSE has no such callback, so these metrics are unavailable, never a
 measured zero. Native-output counters are diagnostic metadata only and do not
 change the SDK's legacy statistics or playback policy.
+
+## Captured measurements
+
+| Measurement | Current source and meaning |
+| --- | --- |
+| Session objects and payload bytes | `moq-session.objectsReceived` and `payloadBytesReceived`; session totals include FETCH, fill and duplicates |
+| Session receive bitrate | Successive `payloadBytesReceived` deltas divided by report timestamp deltas, in bps; the definition gives the actual interval. No first sample, reset or gap above 2.5 s; observed idle is zero |
+| Video decode submissions and rendered frames | `video-playout.framesDecoded` (commands) and `framesRendered` (renderer callbacks), count |
+| Frames dropped | `video-playout.framesDropped`, count when available |
+| AV skew | `playback.avSkewMs`, ms |
+| Video buffer depth | `playback.videoBufferDepth`, seconds; frame paths approximate Group/GOP depth |
+| Capture timestamp age and encode-to-presentation | Report fields under their own names and units; neither proves end-to-end latency |
+| Round trip time | `moq-transport.smoothedRtt`, ms |
+| Frame transit jitter and groups behind | `moq-subscription.jitterEmaMs` (ms) and `groupsBehind` (count) |
+| Run dry count | `audio-playout.runDryCount`, count |
+| Actual decoded outputs | `snapshot.mediaStages.decodedVideoCount` and `decodedAudioCount`, count |
+| Diagnostic coverage | Media-stage snapshot counters and capture mapping/refusal counters; not media loss |
+| Element playhead, pause, seeking, visibility | Supplied element and owner document |
+| Presented frames, frame media time and callback age | Latest real video-frame callback metadata and capture clock |
+| Session setup duration | Observed setup send to established session, ms |
+| Protocol identities, request state, Object size and bounds | Read-only protocol observers and actual session inventory |
+| Grid timing and retained counts | Bounded captured receipts; arrival offsets are relative to the first retained receipt in each Group |
+| Evidence loss | Capture drops, omissions, skipped report members and panel evictions |
+
+The Stats tables show every accepted report entry and available field, including
+AudioContext values in seconds. Charts are scoped to each report entry ID;
+no overlapping session or subscription is chosen implicitly. Unavailable fields
+remove current values; absence never becomes zero. Chart peaks and bars describe
+retained samples of that same entry. Recording elapsed time is unavailable.
+
+## Connection capture
+
+Import `installConnectionDiagnostics` from `@openmoq/devtools/connection` for
+a bare `MoqtConnection`. It is absent from the package root. Pass `registry`
+and explicit `exposure`; optional `clock`, `recording`, `limits` and `modules`
+have the same meaning as for the player install. Optional `source` accepts a
+`ConnectionStatsSource` made with application entries and publication metadata;
+otherwise the cached connection source is used. No transport behavior changes.
+
+The install observes session and request facts while attached or recording,
+reads reports each second, and probes session/request state every 250 ms. A
+connection close observer runs after terminal cleanup and releases inactive
+installs immediately. While active,
+close emits a final report before ending capture, allowing a one-second drain window.
+An unsettled read cannot extend that window. Detach stops observation and
+sampling; `dispose()` also unregisters the source and suppresses pending results.
+Duplicate installs on the same connection and registry throw; disposing allows
+a fresh run with the same source identity. Closed connections cannot be installed.
+Reports and recordings redact failure reasons and serialize bigint identifiers
+as decimal strings. Endpoint information is unavailable on a bare connection.

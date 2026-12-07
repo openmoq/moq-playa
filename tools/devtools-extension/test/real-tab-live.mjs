@@ -290,7 +290,7 @@ try {
     const source = discovered.core.sources[0];
     assert.equal(source.sourceId, installed.sourceId); assert.equal(source.runId, installed.runId);
     assert.equal(source.exposure, production ? 'production' : 'development');
-    assert.ok(['session', 'requests', 'objects', 'metrics', 'recording'].every(c => source.capabilities.includes(c)), `capabilities ${source.capabilities}`);
+    assert.ok(['stats-report', 'session', 'requests', 'objects', 'metrics', 'recording'].every(c => source.capabilities.includes(c)), `capabilities ${source.capabilities}`);
     assert.equal(source.synthetic, false);
     assert.deepEqual({ sourceId: discovered.core.target.sourceId, runId: discovered.core.target.runId }, { sourceId: source.sourceId, runId: source.runId }, 'the only source is the attached target');
 
@@ -300,9 +300,20 @@ try {
       const v = await pageVm();
       const okSession = v.session.some(([k, val]) => k === 'draft' && /d18/.test(val));
       const okRows = v.rows.length > 0 && v.rows.some(r => r.cells.some(c => c.present));
-      const bitrate = v.sparks.find(s => s.name === 'receive bitrate');
+      const bitrate = v.sparks.find(s => s.name.startsWith('session receive bitrate · '));
       return okSession && v.tracks.length >= 2 && okRows && bitrate && /bps$/.test(bitrate.now) ? v : null;
     }, 300);
+    const stats = await until('report entry tables painted', async () => {
+      const v = await pageVm();
+      const types = ['moq-transport', 'moq-session', 'moq-subscription', 'playback'];
+      if (!types.every(type => v.stats?.some(entry => entry.type === type))) return null;
+      const headings = await evaluate(ps, "Array.from(document.querySelectorAll('#statsReport h4'), n => n.textContent)");
+      return types.every(type => headings.some(heading => heading.startsWith(type + ' · '))) ? { entries: v.stats, headings } : null;
+    }, 100);
+    await evaluate(ps, "document.querySelector('#statsReport').scrollIntoView(); true");
+    const statsShot = await rpc(hs, 'Page.captureScreenshot', { format: 'png' });
+    await writeFile(join(artifact, `${arm}-stats.png`), Buffer.from(statsShot.data, 'base64'));
+    report.arms[arm].stats = stats;
     const facts = await pageFacts();
     const session = facts.filter(f => f.kind === 'session' && f.state === 'ready' && f.endpoint?.origin === relayOrigin).at(-1);
     assert.ok(session, `a ready session fact for ${relayOrigin} must exist`);
@@ -337,8 +348,13 @@ try {
       groupBounds = Math.max(groupBounds, boundsOf(await pageFacts()).length);
     }
     const metricNames = new Set(facts.filter(f => f.kind === 'metric').map(f => f.name));
-    for (const n of ['receive_bitrate', 'objects_received', 'payload_bytes_received', 'frames_rendered']) assert.ok(metricNames.has(n), `metric ${n} expected`);
-    const seriesOf = (list, name) => list.filter(f => f.kind === 'metric' && f.name === name && f.value !== null).map(f => f.value);
+    for (const n of ['receive_bitrate', 'objects_received', 'payload_bytes_received', 'frames_rendered', 'video_decode_submissions', 'av_skew', 'video_buffer_ahead']) assert.ok(!metricNames.has(n), `duplicate migrated metric ${n}`);
+    assert.ok(facts.some(f => f.kind === 'stats_report'), 'a report fact must be delivered');
+    const seriesOf = (list, name) => {
+      const field = { frames_rendered: 'framesRendered', video_decode_submissions: 'framesDecoded' }[name];
+      return field ? list.filter(f => f.kind === 'stats_report').flatMap(f => f.entries.filter(e => e.type === 'video-playout' && e[field] !== undefined).map(e => e[field]))
+        : list.filter(f => f.kind === 'metric' && f.name === name && f.value !== null).map(f => f.value);
+    };
     const series = name => seriesOf(facts, name);
     // Progress in the REPORTED metrics is judged over time: wait until the series itself shows an increase.
     const increasing = async (name, label) => until(`${label} increasing in reported metrics`, async () => {
@@ -360,12 +376,13 @@ try {
       // engine counters such as `video_decode_submissions` also use and which ARE expected here).
       const reportedElement = reportedElementMetrics(metricNames);
       assert.deepEqual(reportedElement, [], `canvas arm must not report element metrics, got ${JSON.stringify(reportedElement)}`);
-      assert.ok(metricNames.has('video_decode_submissions'), 'the engine decode-submission counter must be reported on the canvas arm');
+      assert.ok(series('video_decode_submissions').length, 'the report must contain decode submissions on the canvas arm');
       reportedEvidence = { framesRendered: await increasing('frames_rendered', 'engine rendered frames'),
         submissions: await increasing('video_decode_submissions', 'video decode submissions'), framesDecoded: await increasing('frames_decoded', 'actual video decoder outputs') };
       {
         const f0 = await pageFacts();
-        const submissions = latest(f0, 'video_decode_submissions'), outputs = latest(f0, 'frames_decoded');
+        const outputs = latest(f0, 'frames_decoded');
+        const submissions = await until('submission report catches up to earlier output sample', async () => { const n = latest(await pageFacts(), 'video_decode_submissions'); return n !== null && n >= outputs ? n : null; });
         assert.ok(outputs <= submissions, `one-output fixture: actual outputs (${outputs}) cannot exceed submissions (${submissions}) when the tracker attached after playback began`);
         reportedEvidence.decodeCounters = { submissions, framesDecoded: outputs, audioOutputs: latest(f0, 'audio_outputs_decoded') };
       }

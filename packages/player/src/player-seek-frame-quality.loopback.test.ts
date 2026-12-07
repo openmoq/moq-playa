@@ -193,6 +193,9 @@ describe.each(cases)('paused frame rendition selection draft$draft / $format', (
       expect(vi.mocked(adopted.decoder.decode).mock.calls.every(([chunk]) => chunk.data.at(-1) === 0x99)).toBe(true);
       expect(adopted.frames.map(frame => frame.timestamp)).toEqual([1_000_000, 2_100_000, 2_500_000, 2_600_000]);
       expect(f.player.selection.video).toEqual({ name: target.name, namespaceFields: namespace });
+      expect(f.player.stats.qualitySwitchCountByDirection).toEqual({ up: 0, down: 1, equal: 0, unknown: 0 });
+      expect(f.player.stats.qualitySwitchCountByReason).toEqual({ manual: 1 });
+      expect(f.player.stats).toMatchObject({ seeksStarted: 1, seeksLanded: 1, seeksFailed: 0 });
       expect(f.player.state).toBe('paused'); expect(f.player.playbackPositionMs).toBe(2100);
       expect(observation.switched).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ toTrackName: target.name }));
       expect(f.seeked).toHaveBeenCalledTimes(observation.before.seeked); expect(f.seeking).toHaveBeenCalledTimes(observation.before.seeking);

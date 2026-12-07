@@ -173,6 +173,7 @@ export class AdaptiveToleranceController {
   private _jitterVar = 0;
   private _lastTransitMs = 0;
   private _hasLastTransit = false;
+  private _hasMeasuredJitter = false;
   private readonly _slidingMax: SlidingMax;
 
   // ── Phase state ──
@@ -207,6 +208,8 @@ export class AdaptiveToleranceController {
 
   // ─── Read-only state ──────────────────────────────────────────
 
+  /** Whether a transit difference has been measured since the last reset. */
+  get hasMeasuredJitter(): boolean { return this._hasMeasuredJitter; }
   get phase(): RecoveryPhaseValue { return this._phase; }
   get jitterEmaMs(): number { return this._jitterEma; }
   get jitterVarMs(): number { return this._jitterVar; }
@@ -267,6 +270,7 @@ export class AdaptiveToleranceController {
     if (this._hasLastTransit) {
       const d = transitMs - this._lastTransitMs;
       const absD = d < 0 ? -d : d;
+      this._hasMeasuredJitter = true;
 
       // EWMA update: α = 1/8, β = 1/4 (RFC 6298)
       const emaErr = absD - this._jitterEma;
@@ -424,6 +428,7 @@ export class AdaptiveToleranceController {
     this._jitterVar = 0;
     this._lastTransitMs = 0;
     this._hasLastTransit = false;
+    this._hasMeasuredJitter = false;
     this._slidingMax.reset();
 
     this._phase = RecoveryPhase.Normal;

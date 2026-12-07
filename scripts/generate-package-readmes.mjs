@@ -41,7 +41,12 @@ function render(pkg) {
     `npm install ${pkg.name}\n` +
     '```\n\n' +
     (pkg.name === '@openmoq/webtransport'
-      ? `## Terminal delivery\n\n` +
+      ? `## Connection statistics (experimental)\n\n` +
+        `Import createConnectionStatsSource from @openmoq/webtransport/stats and await source.getStats() ` +
+        `for a detached, on-demand report of transport, session, receive subscription and publication entries. ` +
+        `No timers are installed. See [the stats contract](${REPO}/blob/main/packages/webtransport/STATS.md) ` +
+        `for application entries, units, caching and final values after close.\n\n` +
+        `## Terminal delivery\n\n` +
         `Subscriptions drain late objects after PUBLISH_DONE by default, for every status. ` +
         `A default subscription ends immediately if a live sibling shares its alias. Otherwise, they finish once an exact Stream Count (including zero) is processed, or at ` +
         `max(terminatedAliasTtlMs, effective delivery timeout); remaining streams are cancelled.\n\n` +

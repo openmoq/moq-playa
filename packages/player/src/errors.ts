@@ -62,6 +62,8 @@ export const PlayerErrorCode = {
   REQUEST_UPDATE_FAILED: 0x1004,
   /** Media delivery starved and the restart ladder was exhausted. */
   MEDIA_STARVED: 0x1005,
+  /** One request failed; the session continues. */
+  REQUEST_FAILED: 0x1006,
 
   // ── Decoder (0x1100) ──────────────────────────────────────
   /** Video decoder error (WebCodecs). */

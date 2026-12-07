@@ -513,3 +513,122 @@ describe('switch recovery reservation and owned seeks', () => {
     expect((adapter as unknown as { switchRecovery: unknown }).switchRecovery, 'no reservation survives the replacement resource').toBeNull();
   });
 });
+
+it.each(['successor', 'cancel', 'destroy'] as const)('preserves cumulative frame counters across %s teardown and modeled loads', async action => {
+  const { adapter, video } = fixture();
+  let quality = { totalVideoFrames: 100, droppedVideoFrames: 4, creationTime: 1 };
+  vi.spyOn(video, 'getVideoPlaybackQuality').mockImplementation(() => quality);
+  const load = video.load.bind(video);
+  vi.spyOn(video, 'load').mockImplementation(() => {
+    load(); quality = { totalVideoFrames: 0, droppedVideoFrames: 0, creationTime: quality.creationTime + 1 };
+  });
+  const first = adapter.beginSeek({}); await initialized(first);
+  quality.totalVideoFrames = 100; quality.droppedVideoFrames = 4;
+  // No stats read before retirement: teardown must capture the unsampled tail.
+  if (action === 'destroy') adapter.destroy();
+  else if (action === 'cancel') first.cancel();
+  else { const next = adapter.beginSeek({}); await initialized(next); }
+  expect(adapter.cumulativeDroppedVideoFrames).toBe(4);
+  expect(adapter.cumulativeTotalVideoFrames).toBe(100);
+  expect(video.getVideoPlaybackQuality().totalVideoFrames).toBe(0);
+  if (action === 'destroy') return;
+  if (action === 'cancel') { const next = adapter.beginSeek({}); await initialized(next); }
+  quality.totalVideoFrames = 200; quality.droppedVideoFrames = 7;
+  expect(adapter.cumulativeDroppedVideoFrames).toBe(11);
+  expect(adapter.cumulativeTotalVideoFrames).toBe(300);
+  expect(adapter.getVideoPlaybackQuality()).toMatchObject({ totalVideoFrames: 200, droppedVideoFrames: 7 });
+  expect(adapter.cumulativeDroppedVideoFrames).toBe(11);
+  adapter.destroy(); expect(adapter.cumulativeTotalVideoFrames).toBe(300);
+});
+
+it('does not count the same native frames twice when quality snapshot creation time advances', async () => {
+  const { adapter, video } = fixture(); const resource = adapter.beginSeek({}); await initialized(resource);
+  let creationTime = 1;
+  vi.spyOn(video, 'getVideoPlaybackQuality').mockImplementation(() => ({ totalVideoFrames: 100, droppedVideoFrames: 4, creationTime: creationTime++ }));
+  expect(adapter.cumulativeDroppedVideoFrames).toBe(4);
+  expect(adapter.cumulativeTotalVideoFrames).toBe(100);
+  expect(adapter.cumulativeDroppedVideoFrames).toBe(4);
+  expect(adapter.cumulativeTotalVideoFrames).toBe(100);
+});
+
+it('starts a fresh baseline even when an owned reload exceeds the old counts before the first read', async () => {
+  const { adapter, video } = fixture(); const first = adapter.beginSeek({}); await initialized(first);
+  let quality = { totalVideoFrames: 100, droppedVideoFrames: 4, creationTime: 1 };
+  vi.spyOn(video, 'getVideoPlaybackQuality').mockImplementation(() => quality);
+  const next = adapter.beginSeek({}); await initialized(next);
+  quality = { totalVideoFrames: 200, droppedVideoFrames: 7, creationTime: 2 };
+  expect(adapter.cumulativeDroppedVideoFrames).toBe(11);
+  expect(adapter.cumulativeTotalVideoFrames).toBe(300);
+});
+it('accumulates an observed native counter decrease without relying on snapshot timestamps', async () => {
+  const { adapter, video } = fixture(); const first = adapter.beginSeek({}); await initialized(first);
+  let quality = { totalVideoFrames: 100, droppedVideoFrames: 4, creationTime: 1 };
+  vi.spyOn(video, 'getVideoPlaybackQuality').mockImplementation(() => quality);
+  expect(adapter.cumulativeDroppedVideoFrames).toBe(4);
+  quality = { totalVideoFrames: 10, droppedVideoFrames: 1, creationTime: 2 };
+  expect(adapter.cumulativeDroppedVideoFrames).toBe(5);
+  expect(adapter.cumulativeTotalVideoFrames).toBe(110);
+});
+
+it('adds frames after a cancelled seek and ordinary reattachment with larger native totals', async () => {
+  const { adapter, video } = fixture(), first = adapter.beginSeek({}); await initialized(first);
+  let quality = { totalVideoFrames: 100, droppedVideoFrames: 4, creationTime: 1 };
+  vi.spyOn(video, 'getVideoPlaybackQuality').mockImplementation(() => quality);
+  first.cancel();
+  adapter.reset();
+  // Model reattachment of the native source without starting another owned seek.
+  const attachment = adapter as unknown as { objectUrl: string | null };
+  attachment.objectUrl = video.src = 'blob:reattached';
+  adapter.initialize(config); sources.at(-1)!.open(); await settle();
+  quality = { totalVideoFrames: 150, droppedVideoFrames: 6, creationTime: 2 };
+  expect(adapter.cumulativeTotalVideoFrames).toBe(250);
+  expect(adapter.cumulativeDroppedVideoFrames).toBe(10);
+});
+
+it.each(['missing', 'throwing'] as const)('leaves native totals absent until a successful quality read with a %s API', async mode => {
+  const { adapter, video } = fixture();
+  const resource = adapter.beginSeek({}); await initialized(resource);
+  const read = video.getVideoPlaybackQuality;
+  Object.defineProperty(video, 'getVideoPlaybackQuality', { configurable: true, value: mode === 'missing'
+    ? undefined : () => { throw new Error('Quality unavailable'); } });
+  expect(adapter.cumulativeDroppedVideoFrames).toBeUndefined();
+  expect(adapter.cumulativeTotalVideoFrames).toBeUndefined();
+  Object.defineProperty(video, 'getVideoPlaybackQuality', { configurable: true,
+    value: () => ({ totalVideoFrames: 0, droppedVideoFrames: 0, creationTime: 1 }) });
+  expect(adapter.cumulativeDroppedVideoFrames).toBe(0);
+  expect(adapter.cumulativeTotalVideoFrames).toBe(0);
+  Object.defineProperty(video, 'getVideoPlaybackQuality', { configurable: true, value: undefined });
+  resource.cancel();
+  expect(adapter.cumulativeDroppedVideoFrames).toBe(0);
+  expect(adapter.cumulativeTotalVideoFrames).toBe(0);
+  Object.defineProperty(video, 'getVideoPlaybackQuality', { configurable: true, value: read });
+});
+
+
+describe('startup pending with modeled native buffers', () => {
+  it('holds ordinary live startup until element playback starts', async () => {
+    const { adapter, video } = fixture();
+    adapter.initialize(config);
+    const native = sources.at(-1)!;
+    native.open(); await settle();
+    expect(adapter.isStartupPending()).toBe(true);
+    coverage(video, native);
+    adapter.resumePlayback(); await settle();
+    expect(video.paused).toBe(false);
+    expect(adapter.isStartupPending()).toBe(false);
+  });
+
+  it('holds a seek resource until release, including after playback has started', async () => {
+    const { adapter, video } = fixture();
+    const resource = adapter.beginSeek({});
+    const native = await initialized(resource);
+    coverage(video, native); await resource.position(0);
+    expect(adapter.isStartupPending()).toBe(true);
+    resource.setPlaybackIntent(true); await settle();
+    expect(adapter.isStartupPending()).toBe(false);
+    resource.setPlaybackIntent(false);
+    expect(adapter.isStartupPending()).toBe(true);
+    resource.setPlaybackIntent(true); await settle();
+    expect(adapter.isStartupPending()).toBe(false);
+  });
+});

@@ -9,6 +9,7 @@ const bytes = (hex: string) => Uint8Array.from(hex.match(/../g)!.map(part => par
 for (const draft of [18, 22] as const) it(`draft${draft} failed FETCH FIN remains owned until cancellation`, async () => {
   const { connection: conn, transport } = await connect(draft);
   conn.onError = () => {};
+  conn.onFetch = () => {};
   (transport as WebTransportLike).resetSendStream = async writer => { await writer.abort(); };
   (transport as WebTransportLike).createStreamError = (code, cause) => Object.assign(new Error('cancel', { cause }), { streamErrorCode: code });
   try {

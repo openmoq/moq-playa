@@ -21,6 +21,8 @@
  * chunkDurationMs) paces chunk sends like a live origin; PACE_MS=0 sends as fast
  * as possible. --pace-media instead uses each track's parsed CMAF timestamps.
  */
+import { withPublicationStats } from './publication-stats.js';
+import { createConnectionStatsSource } from '@openmoq/webtransport/stats';
 import { resolve } from 'node:path';
 import { connectClient } from './client.js';
 import { publishFixture, type CatalogFormat, type MediaPackaging } from './publisher.js';
@@ -41,8 +43,10 @@ import { loadFixtureFromDisk, validateFixtureLayout, validateFixtureBoxes } from
 //   --delta-after-ms N        emit-delta with an explicit delay (default 2000ms)
 //   --packaging <p>           cmaf (default) | locmaf (LOCMAF Objects, catalog packaging "locmaf")
 //   --locmaf                  alias for --packaging locmaf
+//   --stats                   print session/publication reports each second and at exit
 const rawArgs = process.argv.slice(2);
 let loops = 1;
+let statsEnabled = false;
 let startLoop = 0;
 let catalogFormat: CatalogFormat | undefined;
 let deltaAfterMs: number | undefined;
@@ -52,6 +56,7 @@ const positionals: string[] = [];
 for (let i = 0; i < rawArgs.length; i++) {
   const a = rawArgs[i]!;
   if (a === '--loop') loops = Infinity;
+  else if (a === '--stats') statsEnabled = true;
   else if (a === '--pace-media') paceByMediaTime = true;
   else if (a === '--loop-count') {
     const n = Number(rawArgs[++i]);
@@ -108,8 +113,11 @@ const paceMs = process.env.PACE_MS !== undefined ? Number(process.env.PACE_MS) :
 console.log(`[publish] connecting to ${url} (${paceByMediaTime ? 'pace=media-timestamps' : `paceMs=${paceMs}`}, loops=${loops === Infinity ? '∞' : loops}${startLoop > 0 ? `, startLoop=${startLoop}` : ''}, catalog=${catalogFormat}, packaging=${packaging}${deltaAfterMs !== undefined ? `, delta@${deltaAfterMs}ms` : ''})`);
 connectClient(url, 'publisher')
   .then(async (h) => {
-    await publishFixture(h.conn, fixture, { paceMs, paceByMediaTime, loops, startLoop, catalogFormat, packaging, ...(deltaAfterMs !== undefined ? { deltaAfterMs } : {}) });
-    await h.close();
+    const stats = statsEnabled ? createConnectionStatsSource(h.conn) : undefined;
+    await withPublicationStats(stats, async () => {
+      await publishFixture(h.conn, fixture, { paceMs, paceByMediaTime, loops, startLoop, catalogFormat, packaging, ...(deltaAfterMs !== undefined ? { deltaAfterMs } : {}) });
+      await h.close();
+    });
     process.exit(0);
   })
   .catch((err) => { console.error('[publish] failed:', (err as Error).message); process.exit(1); });

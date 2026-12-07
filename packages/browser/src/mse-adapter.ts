@@ -1,3 +1,4 @@
+import { VideoFrameIntervals } from './video-frame-intervals.js';
 /**
  * MseMediaSource — native MSE append scheduling for CMAF playback.
  *
@@ -540,11 +541,40 @@ export class MseMediaSource implements MediaSourceLike {
   private readonly originalAutoplay: boolean;
   private pendingElementPlays = 0;
 
+  private resumeEdge: number | null = null;
+
+  /** See {@link MediaSourceLike.setLiveResumePending}. */
+  setLiveResumePending(pending: boolean): void {
+    this.resumeEdge = null;
+    if (!pending) return;
+    if (this.destroyed || !this.playTriggered || !this.playbackIntent || this.seekResource || this.video.seeking) return;
+    try {
+      const ranges = this.video.buffered;
+      this.resumeEdge = ranges.length ? ranges.end(ranges.length - 1) : null;
+    } catch { /* Detached media cannot establish a resume edge. */ }
+  }
+
+  private maybeResumeLive(): void {
+    const edge = this.resumeEdge, v = this.video;
+    if (edge === null || !this.playbackIntent || v.seeking || v.error !== null) return;
+    let ranges: TimeRanges;
+    try { ranges = v.buffered; } catch { return; }
+    for (let i = 0; i < ranges.length; i++) {
+      if (ranges.end(i) <= edge) continue;
+      this.resumeEdge = null;
+      const start = ranges.start(i);
+      // Expected resume positioning uses self-seek accounting without recovery notification.
+      if (start > edge && start > v.currentTime) this.resyncToLiveEdge(start, null);
+      return;
+    }
+  }
+
   /**
    * Declare (or withdraw) playback intent. Withdrawing cancels an in-flight
    * startup so a late seek/play cannot begin playback afterwards.
    */
   setPlaybackIntent(intent: boolean): void {
+    if (!intent) this.resumeEdge = null;
     if (this.playbackIntent === intent) return;
     this.playbackIntent = intent;
     if (!intent && this.seekResource) this.seekResource.released = false;
@@ -563,6 +593,7 @@ export class MseMediaSource implements MediaSourceLike {
       this.disarmGap();
       this.clearVideoHoleEvidence(); this.handleWatchdogSeeked(); this.wedgeLastQuality = null;
       this.wedgeLastTime = null; this.wedgeFrozenSinceMs = null;
+      this.clearAdvancingWedgeState();
       this.gapStallEpisode = false;
       this.retireGapLanding();
       this.cancelStartup();
@@ -754,13 +785,13 @@ export class MseMediaSource implements MediaSourceLike {
    */
   onStallRecovered: ((durationMs: number) => void) | null = null;
   /** Fired after the adapter repositioned playback toward the live edge —
-   *  'behind-live' (buffered-ahead cap) or 'quota' (flush + rejoin after
-   *  QuotaExceededError). INFORMATIONAL, concrete-class only: it is NOT part of
-   *  MediaSourceLike and MoqtPlayer does not wire it yet — an app holding the
-   *  concrete adapter may use it for logging, or (future work) the player could
-   *  consume it to request fresh keyframe-led media when the publisher doesn't
-   *  keyframe-align chunks. */
-  onLiveEdgeResync: ((reason: 'quota' | 'behind-live') => void) | null = null;
+   *  'behind-live' (buffered-ahead cap), 'quota' (flush + rejoin after
+   *  QuotaExceededError) or 'request' ({@link seekToLiveEdge}). INFORMATIONAL,
+   *  concrete-class only: it is NOT part of MediaSourceLike and MoqtPlayer
+   *  does not wire it yet — an app holding the concrete adapter may use it for
+   *  logging, or (future work) the player could consume it to request fresh
+   *  keyframe-led media when the publisher doesn't keyframe-align chunks. */
+  onLiveEdgeResync: ((reason: 'quota' | 'behind-live' | 'request') => void) | null = null;
 
   /**
    * Fired when the playhead-wedge watchdog detects or escalates a wedge
@@ -805,6 +836,27 @@ export class MseMediaSource implements MediaSourceLike {
   /** Watchdog cadence; detection threshold per escalation rung. */
   private static readonly WEDGE_CHECK_INTERVAL_MS = 1_000;
   private static readonly WEDGE_FROZEN_MS = 2_500;
+  /** Minimum clock advance per sample for an advancing video stall: the
+   * clock must really be running (on audio), not creeping. */
+  private static readonly WEDGE_ADVANCING_MIN_SEC = 0.5;
+  /** Rung-1 deadline for an advancing video stall: the second consecutive
+   * frameless post-hole sample (one check interval, less timer jitter). */
+  private static readonly WEDGE_ADVANCING_FROZEN_MS = 900;
+  /** Timer jitter allowed when a wait is timed by the one-second checks. */
+  private static readonly CHECK_JITTER_MS = 100;
+  /** Delay before retrying a due rung that native work held off. */
+  private static readonly WEDGE_RETRY_MS = 150;
+  /** The current episode began as an advancing video stall. */
+  private wedgeAdvancingStall = false;
+  private wedgeClockMoving = false;
+  private wedgeNudgedHole: typeof this.wedgeVideoHole = null;
+  /** The witnessed narrow hole the clock ran past on audio with video frames
+   * flat, though too little video was ahead to call it an advancing stall. */
+  private wedgeCarriedHole: typeof this.wedgeVideoHole = null;
+  /** Consecutive moving samples with video frames flat: where the clock was
+   * when they began, and whether one of them saw the element playing. */
+  private wedgeFramelessRun: { from: number; played: boolean } | null = null;
+  private wedgeRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private wedgeTimer: ReturnType<typeof setInterval> | null = null;
   /** Last observed currentTime; ladder resets only on ORGANIC movement. */
   private wedgeLastTime: number | null = null;
@@ -994,6 +1046,67 @@ export class MseMediaSource implements MediaSourceLike {
     if (this.debug) console.warn(msg, ...args);
   }
 
+  private frameIntervals: VideoFrameIntervals | undefined;
+  private frameCallback: number | undefined;
+  private presentedFrames: number | undefined;
+  private lastPresentedMediaTime: number | undefined;
+  get freezeCount(): number | undefined { return this.frameIntervals?.freezeCount; }
+  get totalFreezesDuration(): number | undefined { return this.frameIntervals?.totalFreezesDuration; }
+  get pauseCount(): number | undefined { return this.frameIntervals?.pauseCount; }
+  get totalPausesDuration(): number | undefined { return this.frameIntervals?.totalPausesDuration; }
+
+  breakVideoContinuity(): void {
+    this.frameIntervals?.breakContinuity();
+    this.presentedFrames = undefined;
+    this.clearAdvancingWedgeState();
+  }
+
+  private clearAdvancingWedgeState(): void {
+    this.lastPresentedMediaTime = undefined;
+    this.wedgeAdvancingStall = false; this.wedgeClockMoving = false; this.wedgeNudgedHole = null;
+    this.wedgeCarriedHole = null; this.wedgeFramelessRun = null;
+    if (this.wedgeRetryTimer !== null) { clearTimeout(this.wedgeRetryTimer); this.wedgeRetryTimer = null; }
+  }
+
+  private readonly updateFrameCallback = (): void => {
+    if (!this.frameIntervals) return;
+    if (this.destroyed || this.video.paused || this.isDocumentHidden()) {
+      if (this.frameCallback !== undefined) this.video.cancelVideoFrameCallback(this.frameCallback);
+      this.frameCallback = undefined;
+    } else if (this.frameCallback === undefined) {
+      this.frameCallback = this.video.requestVideoFrameCallback(this.observeVideoFrame);
+    }
+  };
+
+  private readonly observeVideoFrame: VideoFrameRequestCallback = (_now, metadata) => {
+    this.frameCallback = undefined;
+    if (this.destroyed || this.video.paused || this.isDocumentHidden()) return;
+    const previous = this.presentedFrames;
+    if (previous !== undefined && metadata.presentedFrames < previous) this.breakVideoContinuity();
+    if (previous !== metadata.presentedFrames) {
+      this.frameIntervals?.observe(metadata.presentationTime,
+        previous === undefined || metadata.presentedFrames < previous ? 1 : metadata.presentedFrames - previous);
+      this.presentedFrames = metadata.presentedFrames;
+      this.lastPresentedMediaTime = metadata.mediaTime;
+      if (this.wedgeVideoHole !== null && metadata.mediaTime >= this.wedgeVideoHole.start) {
+        this.clearVideoHoleEvidence();
+      }
+    }
+    this.updateFrameCallback();
+  };
+
+  private isDocumentHidden(): boolean {
+    return globalThis.document?.hidden === true || globalThis.document?.visibilityState === 'hidden';
+  }
+
+  private readonly frameVisibilityChanged = (): void => {
+    if (this.wedgeClockMoving && (this.wedgeAdvancingStall || this.carriedNarrowStall() || this.wedgeNudgedHole !== null)) {
+      this.clearVideoHoleEvidence(); this.wedgeFrozenSinceMs = null; this.wedgeRung = 0;
+    }
+    this.breakVideoContinuity();
+    this.updateFrameCallback();
+  };
+
   constructor(videoElement: HTMLVideoElement, options: MseMediaSourceOptions = {}) {
     this.video = videoElement;
     const boundedInteger = (name: string, value: number, minimum: number): number => {
@@ -1073,6 +1186,14 @@ export class MseMediaSource implements MediaSourceLike {
     this.video.addEventListener('pause', this.handleCoveredPositionPause);
     this.video.addEventListener('timeupdate', this.handleTimeUpdate);
     this.video.addEventListener('error', this.handleVideoError);
+    if (typeof this.video.requestVideoFrameCallback === 'function') {
+      this.frameIntervals = new VideoFrameIntervals();
+      this.video.addEventListener('playing', this.updateFrameCallback);
+      this.video.addEventListener('pause', this.updateFrameCallback);
+      this.updateFrameCallback();
+    }
+
+    globalThis.document?.addEventListener('visibilitychange', this.frameVisibilityChanged);
 
     // ── EME / DRM setup ─────────────────────────────────────────────
     const drm = options.drmConfig;
@@ -1093,10 +1214,15 @@ export class MseMediaSource implements MediaSourceLike {
     }
   }
 
+  isStartupPending(): boolean {
+    return !this.playTriggered || (this.seekResource !== null && !this.seekResource.released);
+  }
+
   // ─── MediaSourceLike ───────────────────────────────────────────
 
   /** Fresh native resource; source-clock policy belongs to the caller. */
   beginSeek(epoch: object): MediaSeekResource {
+    this.resumeEdge = null;
     if (this.destroyed) throw new DOMException('MediaSource destroyed', 'AbortError');
     const revision = ++this.resourceRevision;
     const reserved = () => !this.destroyed && this.resourceRevision === revision;
@@ -1131,6 +1257,7 @@ export class MseMediaSource implements MediaSourceLike {
     this.video.srcObject = null;
     checkAttachment('', null);
     this.video.load();
+    this.lastFrameQuality = null;
     checkAttachment('', null);
     this.ms = source;
     this.playTriggered = false;
@@ -1320,6 +1447,7 @@ export class MseMediaSource implements MediaSourceLike {
     this.video.srcObject = null;
     if (this.resourceRevision !== revision) return;
     this.video.load();
+    this.lastFrameQuality = null;
     if (this.resourceRevision !== revision) return;
     this.revokeOwnedUrl(state.url);
   }
@@ -2087,6 +2215,26 @@ export class MseMediaSource implements MediaSourceLike {
     this.finishEndOfStream();
   }
 
+  private droppedVideoFrames: number | undefined;
+  private totalVideoFrames: number | undefined;
+  private lastFrameQuality: Readonly<VideoPlaybackQualityStats> | null = null;
+  /** Instance lifetime native dropped frames, accumulated across owned element loads.
+   * Absent until a quality read succeeds; retained when later reads are unavailable. */
+  get cumulativeDroppedVideoFrames(): number | undefined { this.sampleFrameQuality(); return this.droppedVideoFrames; }
+  /** Instance lifetime native total frames (including drops), accumulated across owned element loads.
+   * Absent until a quality read succeeds; retained when later reads are unavailable. */
+  get cumulativeTotalVideoFrames(): number | undefined { this.sampleFrameQuality(); return this.totalVideoFrames; }
+
+  private sampleFrameQuality(): void {
+    const quality = this.getVideoPlaybackQuality();
+    if (!quality) return;
+    const last = this.lastFrameQuality;
+    const sameLoad = last && quality.totalVideoFrames >= last.totalVideoFrames && quality.droppedVideoFrames >= last.droppedVideoFrames;
+    this.droppedVideoFrames = (this.droppedVideoFrames ?? 0) + quality.droppedVideoFrames - (sameLoad ? last.droppedVideoFrames : 0);
+    this.totalVideoFrames = (this.totalVideoFrames ?? 0) + quality.totalVideoFrames - (sameLoad ? last.totalVideoFrames : 0);
+    this.lastFrameQuality = quality;
+  }
+
   getVideoPlaybackQuality(): Readonly<VideoPlaybackQualityStats> | null {
     if (this.destroyed || !this._attached || !this.videoBuffer) return null;
     try {
@@ -2197,6 +2345,7 @@ export class MseMediaSource implements MediaSourceLike {
     if (this.appendGapWait[mediaType]?.entry.trackIdentity === trackIdentity) this.clearAppendGap(mediaType);
     this.lateAppendFloor[mediaType].delete(trackIdentity);
     this.clearReceivingGroups(mediaType, trackIdentity);
+    this.clearAdvancingWedgeState();
     this.clearVideoHoleEvidence(); this.handleWatchdogSeeked();
     // The assembler notifies after delivering the rebased restart segment.
     // Keep accepted media, including that segment, and reset only its wait/index.
@@ -2226,6 +2375,8 @@ export class MseMediaSource implements MediaSourceLike {
   }
 
   private resetBuffers(): void {
+    this.resumeEdge = null;
+    this.sampleFrameQuality();
     // Cancel any in-flight startup FIRST: a late seeked/play from the
     // superseded generation must not resurrect playback against new buffers.
     this.cancelStartup();
@@ -2242,6 +2393,7 @@ export class MseMediaSource implements MediaSourceLike {
     this.clearReceivingGroups('video'); this.clearReceivingGroups('audio');
     this.clearVideoHoleEvidence(); this.handleWatchdogSeeked(); this.wedgeLastQuality = null;
     this.wedgeLastTime = null; this.wedgeFrozenSinceMs = null;
+    this.clearAdvancingWedgeState();
     this.lateAppendFloor.video.clear(); this.lateAppendFloor.audio.clear();
     this.pendingGapSkip.video = false; this.pendingGapSkip.audio = false;
     this.endRequested = false;
@@ -2305,13 +2457,20 @@ export class MseMediaSource implements MediaSourceLike {
     if (this.destroyed) return;
     this.cancelStallEpisode();
     this.diag('destroy');
+    this.sampleFrameQuality();
     this.destroyed = true;
+    this.breakVideoContinuity();
+    this.updateFrameCallback();
+    this.video.removeEventListener('playing', this.updateFrameCallback);
+    this.video.removeEventListener('pause', this.updateFrameCallback);
+    globalThis.document?.removeEventListener('visibilitychange', this.frameVisibilityChanged);
     this.revokeSwitchRecovery();
     this.cancelStartup();
     if (this.wedgeTimer !== null) {
       clearInterval(this.wedgeTimer);
       this.wedgeTimer = null;
     }
+    if (this.wedgeRetryTimer !== null) { clearTimeout(this.wedgeRetryTimer); this.wedgeRetryTimer = null; }
     this.onWedge = null;
     this.onGapJump = null;
     this.video.removeEventListener('playing', this.handlePlaying);
@@ -2334,6 +2493,7 @@ export class MseMediaSource implements MediaSourceLike {
     this.video.removeAttribute('src');
     (this.video as any).srcObject = null;
     this.video.load();
+    this.lastFrameQuality = null;
     this.video.autoplay = this.originalAutoplay;
     this.onFirstFrame = null;
     this.onAttached = null;
@@ -3092,6 +3252,14 @@ export class MseMediaSource implements MediaSourceLike {
       },
       MseMediaSource.WEDGE_CHECK_INTERVAL_MS,
     );
+    // The first sample comes a full interval after playback starts. By then
+    // the audio clock may have carried the playhead past the end of the
+    // startup video, so the start position is the only covered point a
+    // crossing of a startup hole can anchor on.
+    const v = this.video;
+    if (!v.paused && !v.seeking && this.playbackIntent && v.error === null && !v.ended) {
+      this.rememberCoveredVideoPosition(v.currentTime);
+    }
   }
 
   // ─── Buffered-hole gap-jump ──────────────────────────────────────
@@ -3521,8 +3689,16 @@ export class MseMediaSource implements MediaSourceLike {
       return;
     }
 
-    // Jumpable: wait + rate limit.
-    if (nowMs - c.armedAtMs < this.gapJumpMs) return;
+    // Jumpable: wait + rate limit. After a frameless carry past an earlier
+    // narrow hole, a stop at this hole's edge is the same freeze the wedge
+    // ladder times from its stopping sample, so one check interval (less timer
+    // jitter) is enough. The configured wait still bounds it.
+    // The candidate arms on a check, so a wait that is a whole number of check
+    // intervals allows for timer jitter. Otherwise a check a fraction of a
+    // millisecond early would put the jump off by a full interval.
+    const waitMs = this.carriedNarrowStall()
+      ? Math.min(this.gapJumpMs, MseMediaSource.WEDGE_ADVANCING_FROZEN_MS) : this.gapJumpMs;
+    if (nowMs - c.armedAtMs < waitMs - MseMediaSource.CHECK_JITTER_MS) return;
     if (nowMs - this.lastGapJumpAtMs < MseMediaSource.GAP_JUMP_MIN_INTERVAL_MS) return;
 
     // Re-validate the landing at jump time (the tail may have grown; the
@@ -3624,10 +3800,13 @@ export class MseMediaSource implements MediaSourceLike {
    *
    * A seek WE perform must not read as recovery — wedgeLastTime is
    * re-stamped after each action, so only ORGANIC playhead movement
-   * resets the ladder.
+   * resets the ladder. One exception: after a witnessed narrow hole, clock
+   * movement with flat video frames is an advancing video stall
+   * (isAdvancingVideoStall), timed from its first frameless sample.
    */
   private checkPlayheadWedge(nowMs: number): void {
     if (this.destroyed || !this.playTriggered) return;
+    if (this.isDocumentHidden()) this.clearAdvancingWedgeState();
     const v = this.video;
     const ct = v.currentTime;
     const ownSeek = this.wedgeSeekTarget !== null
@@ -3641,13 +3820,15 @@ export class MseMediaSource implements MediaSourceLike {
     const qualityReset = quality !== null && this.wedgeLastQuality !== null
       && (quality.totalVideoFrames < this.wedgeLastQuality.totalVideoFrames
         || quality.droppedVideoFrames < this.wedgeLastQuality.droppedVideoFrames);
+    const qualitySampled = quality !== null && this.wedgeLastQuality !== null;
     this.wedgeLastQuality = quality;
 
     if (qualityReset) {
+      this.clearAdvancingWedgeState();
       this.clearVideoHoleEvidence(); this.handleWatchdogSeeked();
       this.wedgeLastTime = null;
       this.wedgeFrozenSinceMs = null;
-      this.wedgeRung = 0;
+      this.wedgeRung = 0; this.wedgeAdvancingStall = false; this.wedgeCarriedHole = null;
       return;
     }
     // Counter progress always vetoes recovery on this sample. A crossing
@@ -3661,25 +3842,91 @@ export class MseMediaSource implements MediaSourceLike {
     // Organic clock movement resets the freeze deadline, but one observed hole
     // may span several samples before the clock finally freezes after it.
     const from = this.wedgeLastTime;
+    // A nudge on a moving clock does not start the stopped-clock deadline.
+    if (this.wedgeClockMoving && ct === from && this.wedgeNudgedHole !== null) this.wedgeFrozenSinceMs = nowMs;
+    this.wedgeClockMoving = from !== null && ct !== from && !ownSeek;
     if (from === null || ct !== from) {
       const witness = from === null || quality === null || v.paused
         || (v.seeking && !ownSeek) || !this.playbackIntent
         ? null : this.observeVideoHole(from, ct);
       if (this.destroyed || generation !== this.bufferGen) return;
-      this.wedgeVideoHole = qualityMoved && witness !== null && from !== null && from >= witness.start ? null : witness;
+      this.wedgeVideoHole = !this.frameIntervals && qualityMoved && witness !== null && from !== null && from >= witness.start ? null : witness;
+      if (this.wedgeNudgedHole !== null && this.wedgeVideoHole !== this.wedgeNudgedHole) {
+        this.wedgeNudgedHole = null;
+        this.wedgeRung = 0; this.wedgeFrozenSinceMs = null;
+      }
       // Observe the old covered point before replacing it with an upper-range
       // point. The upper range may arrive after playback left the lower one.
       if (quality !== null && !v.paused && !v.seeking && this.playbackIntent
           && v.error === null && !v.ended) this.rememberCoveredVideoPosition(ct);
+      const framesFlat = !this.isDocumentHidden() && this.firstFrameFired && from !== null
+        && (this.frameIntervals && this.wedgeVideoHole !== null
+        ? this.lastPresentedMediaTime !== undefined && this.lastPresentedMediaTime < this.wedgeVideoHole.start
+        : qualitySampled && !qualityMoved);
+      const advancing = framesFlat && this.isAdvancingVideoStall(from!, ct, ownSeek);
+      if (this.destroyed || generation !== this.bufferGen) return;
+      // Video arriving at about real time after a downshift keeps under half a
+      // second ahead while the clock carries on audio. That carry is still the
+      // evidence: when the clock stops, the frozen path times it like an
+      // advancing stall instead of waiting for a second of video ahead. A
+      // second downshift's hole crossed while frames are still flat continues
+      // the same carry, even if the clock is already stopping when it is seen.
+      // Video slower than real time can leave the playhead past all buffered
+      // video at every sample, so the hole is first witnessed on the sample
+      // where the clock stops. The carry then counts the whole frameless run.
+      const playing = (v.readyState ?? 0) >= 3 && !v.paused && this.playbackIntent;
+      const run = !framesFlat || ownSeek || v.seeking ? null
+        : this.wedgeFramelessRun ?? { from: from!, played: false };
+      if (run !== null && playing) run.played = true;
+      this.wedgeFramelessRun = run;
+      const carryHole = this.wedgeVideoHole;
+      this.wedgeCarriedHole = framesFlat && carryHole !== null
+        && carryHole.start - carryHole.end <= MseMediaSource.GAP_JUMP_MAX_HOLE_SEC && ct >= carryHole.start
+        && (this.wedgeCarriedHole !== null || (run !== null && run.played
+          && ct - run.from >= MseMediaSource.WEDGE_ADVANCING_MIN_SEC)) ? carryHole : null;
       this.handleWatchdogSeeked();
       this.wedgeLastTime = ct;
-      this.wedgeFrozenSinceMs = null;
-      this.wedgeRung = 0;
+      if (!advancing) {
+        // The clock slows to a stop at the end of a carry: with frames still
+        // flat after the same witnessed hole, the episode keeps its deadline.
+        // Once readyState has dropped (the clock is stopping), a due rung 1
+        // fires now, revalidated; otherwise the frozen path below picks the
+        // episode up on the next sample.
+        if (this.wedgeAdvancingStall && framesFlat && this.wedgeVideoHole !== null) {
+          if (this.wedgeRung === 0 && (v.readyState ?? 0) < 3) this.retryDueWedge(nowMs);
+          return;
+        }
+        this.wedgeAdvancingStall = false;
+        this.wedgeRung = this.wedgeNudgedHole !== null && this.wedgeNudgedHole === this.wedgeVideoHole ? 1 : 0;
+        // The sample after a carry's stop usually still sees the last bit of
+        // movement, at readyState 2. The deadline starts there, so the first
+        // frozen sample can fire rung 1 once the frozen path finds the
+        // freeze eligible.
+        // At readyState 2 the clock has already stopped, some time since the
+        // last sample, after frames were flat across the carry. Rung 1 is
+        // then due on this sample: it fires now, revalidated, and pending work
+        // only defers it to the retry.
+        const stopped = framesFlat && this.carriedNarrowStall() && (v.readyState ?? 0) < 3;
+        this.wedgeFrozenSinceMs = stopped ? nowMs - MseMediaSource.WEDGE_ADVANCING_FROZEN_MS : null;
+        if (stopped && this.wedgeRung === 0) this.retryDueWedge(nowMs);
+        return;
+      }
+      // Video stopped at a crossed narrow hole while audio keeps the clock
+      // running. Chrome only stops the clock about 3 s later, so time the
+      // freeze from the first frameless post-hole sample instead.
+      this.wedgeAdvancingStall = true;
+      if (this.hasPendingNativeWork()) { this.scheduleWedgeRetry(); return; }
+      if (this.wedgeFrozenSinceMs === null) { this.wedgeFrozenSinceMs = nowMs; return; }
+      if (nowMs - this.wedgeFrozenSinceMs < this.wedgeDeadlineMs() || this.wedgeRung >= 4) return;
+      this.fireWedgeRung(nowMs, ct, quality!, this.wedgeVideoHole, false,
+        this.elementAheadSec(ct), ownSeek, generation);
       return;
     }
     this.wedgeVideoHole = this.observeVideoHole(ct, ct);
+    this.wedgeFramelessRun = null;
     if (qualityMoved) {
       if (this.wedgeVideoHole !== null && from >= this.wedgeVideoHole.start) this.clearVideoHoleEvidence();
+      this.wedgeAdvancingStall = false; this.wedgeCarriedHole = null;
       this.handleWatchdogSeeked();
       this.wedgeFrozenSinceMs = null;
       this.wedgeRung = 0;
@@ -3698,32 +3945,36 @@ export class MseMediaSource implements MediaSourceLike {
     // pause/buffer/seek state owned by the existing paths.
     // A narrow hole just ahead (a later switch) caps the containing range. The
     // media beyond it still counts outside the gap-jump edge window.
-    let aheadSec = 0, forwardSec = 0;
-    try {
-      aheadSec = MseMediaSource.aheadIn(v.buffered, ct, null, false);
-      forwardSec = MseMediaSource.aheadIn(v.buffered, ct, null, true);
-    } catch { /* detached element */ }
+    const aheadSec = this.elementAheadSec(ct);
+    const forwardSec = this.elementAheadSec(ct, true);
+    // After a frameless carry past a narrow hole, half a second of coverage
+    // past the playhead is enough, as for an advancing stall.
+    const minAheadSec = this.carriedNarrowStall() ? MseMediaSource.WEDGE_ADVANCING_MIN_SEC : 1;
     let postHole = false;
     if (this.gapJumpMs > 0 && hole !== null && quality !== null && ((v.readyState ?? 0) === 2 || wideHole)) {
-      postHole = this.hasPostHoleCoverage(ct, wideHole);
+      postHole = this.hasPostHoleCoverage(ct, wideHole, minAheadSec);
       // The audio clock carries the playhead to the end of the buffered video
       // before it freezes, so the first frozen sample can see under a second
-      // ahead. Thin forward coverage of a still-standing narrow hole only
-      // holds recovery off; a changed hole or a playhead outside its upper
-      // range retires the witness.
-      if (!postHole && !this.hasPendingNativeWork() && (wideHole || !this.isInsideWitnessedUpperRange(ct))) {
+      // ahead. Thin forward video of a still-standing hole only holds
+      // recovery off; a changed hole or a playhead outside its upper range
+      // retires the witness. A wide hole also needs the audio that carried
+      // the clock still ahead: an audio shortfall is not a video wedge.
+      if (!postHole && !this.hasPendingNativeWork()
+          && ((wideHole && !this.audioAheadOf(ct, 1)) || !this.isInsideWitnessedUpperRange(ct))) {
         this.clearVideoHoleEvidence(); this.handleWatchdogSeeked();
       }
     }
     if (v.paused || (v.seeking && !ownSeek) || !this.playbackIntent || (wideHole && (!postHole || (v.readyState ?? 0) < 2))
         || ((v.readyState ?? 0) < 3 && !postHole) || aheadSec < MseMediaSource.GAP_EDGE_WINDOW_SEC
-        || forwardSec <= 1) {
+        || forwardSec <= minAheadSec) {
       this.wedgeFrozenSinceMs = null;
       return;
     }
 
     // Pending work holds recovery only while the freeze remains eligible.
+    // A due rung it holds is retried shortly after, not on the next check.
     if (this.hasPendingNativeWork()) {
+      this.scheduleWedgeRetry();
       this.handleWatchdogSeeked();
       return;
     }
@@ -3732,11 +3983,119 @@ export class MseMediaSource implements MediaSourceLike {
       this.wedgeFrozenSinceMs = nowMs;
       return;
     }
-    if (nowMs - this.wedgeFrozenSinceMs < MseMediaSource.WEDGE_FROZEN_MS) return;
+    if (nowMs - this.wedgeFrozenSinceMs < this.wedgeDeadlineMs()) return;
     if (this.wedgeRung >= 4) return; // exhausted — error already surfaced
     if (wideHole && nowMs - this.lastGapJumpAtMs < (this.wedgeRung === 0
         ? MseMediaSource.GAP_JUMP_MIN_INTERVAL_MS : MseMediaSource.GAP_WIDE_HOLE_FATAL_MS)) return;
+    this.fireWedgeRung(nowMs, ct, quality!, hole, wideHole, aheadSec, ownSeek, generation);
+  }
 
+  /** An advancing stall's first rung fires on its second frameless sample,
+   * and a stop after a frameless carry on its first frozen sample; every
+   * other rung waits the normal freeze deadline. */
+  private wedgeDeadlineMs(): number {
+    return (this.wedgeAdvancingStall || this.carriedNarrowStall()) && this.wedgeRung === 0
+      ? MseMediaSource.WEDGE_ADVANCING_FROZEN_MS : MseMediaSource.WEDGE_FROZEN_MS;
+  }
+
+  /** The current witness is a narrow hole the clock carried past on audio with frames flat. */
+  private carriedNarrowStall(): boolean {
+    return this.wedgeCarriedHole !== null && this.wedgeCarriedHole === this.wedgeVideoHole;
+  }
+
+  private scheduleWedgeRetry(): void {
+    if (this.wedgeRetryTimer !== null || this.destroyed) return;
+    this.wedgeRetryTimer = setTimeout(() => {
+      this.wedgeRetryTimer = null;
+      this.retryDueWedge(performance.now());
+    }, MseMediaSource.WEDGE_RETRY_MS);
+  }
+
+  /**
+   * A due rung for a narrow post-hole episode that in-flight native work held
+   * off is retried shortly after, instead of on the next one-second check.
+   * Not a sample: it revalidates the episode (frames still flat since the last
+   * check, the same hole, forward coverage, nudge room) and only then acts.
+   */
+  private retryDueWedge(nowMs: number): void {
+    if (this.isDocumentHidden() && (this.wedgeClockMoving || this.wedgeAdvancingStall || this.carriedNarrowStall())) {
+      this.frameVisibilityChanged(); return;
+    }
+    if (this.destroyed || !this.playTriggered || this.wedgeFrozenSinceMs === null || this.wedgeRung >= 4
+        || nowMs - this.wedgeFrozenSinceMs < this.wedgeDeadlineMs()) return;
+    const hole = this.wedgeVideoHole;
+    if (hole === null || hole.start - hole.end > MseMediaSource.GAP_JUMP_MAX_HOLE_SEC) return;
+    if (this.hasPendingNativeWork()) { this.scheduleWedgeRetry(); return; }
+    const v = this.video, ct = v.currentTime, generation = this.bufferGen;
+    const quality = this.getVideoPlaybackQuality(), last = this.wedgeLastQuality;
+    if (this.destroyed || generation !== this.bufferGen || quality === null || last === null
+        || (this.frameIntervals && (this.wedgeAdvancingStall || this.carriedNarrowStall())
+          ? this.lastPresentedMediaTime === undefined || this.lastPresentedMediaTime >= hole.start
+          : quality.totalVideoFrames !== last.totalVideoFrames || quality.droppedVideoFrames !== last.droppedVideoFrames)) return;
+    if (v.paused || v.seeking || !this.playbackIntent || v.error !== null || v.ended || (v.readyState ?? 0) < 2
+        || (this.wedgeLastTime !== null && ct < this.wedgeLastTime)) return;
+    const min = this.wedgeAdvancingStall || this.carriedNarrowStall() ? MseMediaSource.WEDGE_ADVANCING_MIN_SEC : 1;
+    const aheadSec = this.elementAheadSec(ct);
+    if (!this.hasPostHoleCoverage(ct, true, min) || aheadSec < MseMediaSource.GAP_EDGE_WINDOW_SEC
+        || this.elementAheadSec(ct, true) <= min) return;
+    this.wedgeClockMoving ||= this.wedgeLastTime !== null && ct !== this.wedgeLastTime;
+    this.wedgeLastTime = ct;
+    this.fireWedgeRung(nowMs, ct, quality, hole, false, aheadSec, false, generation);
+  }
+
+  /** Buffered media ahead of `ct` in the element's containing range; with
+   * `bridgeNarrow`, continued across later holes no wider than the jump bound. */
+  private elementAheadSec(ct: number, bridgeNarrow = false): number {
+    try {
+      return MseMediaSource.aheadIn(this.video.buffered, ct, null, bridgeNarrow);
+    } catch { return 0; /* detached element */ }
+  }
+
+  /** Seconds ahead of `ct` in the range containing it (optionally only one
+   * starting at `start`), bridging narrow later holes when asked. */
+  private static aheadIn(ranges: TimeRanges, ct: number, start: number | null, bridgeNarrow: boolean): number {
+    for (let i = 0; i < ranges.length; i++) {
+      if (ct < ranges.start(i) || ct > ranges.end(i) || (start !== null && ranges.start(i) !== start)) continue;
+      let end = ranges.end(i);
+      for (let j = i + 1; bridgeNarrow && j < ranges.length
+          && ranges.start(j) - end <= MseMediaSource.GAP_JUMP_MAX_HOLE_SEC; j++) end = ranges.end(j);
+      return end - ct;
+    }
+    return 0;
+  }
+
+  /**
+   * Video frames stopped after a witnessed narrow hole while the clock keeps
+   * advancing on audio, inside buffered video and audio, at readyState ≥ 3.
+   * Chrome keeps the clock running like this for about 3 s before it stops at
+   * readyState 2. A hidden document is excluded: browsers may legitimately
+   * stop decoding background video while audio plays.
+   */
+  private isAdvancingVideoStall(from: number, ct: number, ownSeek: boolean): boolean {
+    const v = this.video, hole = this.wedgeVideoHole;
+    if (hole === null || hole.start - hole.end > MseMediaSource.GAP_JUMP_MAX_HOLE_SEC || ct < hole.start
+        || ct - from < MseMediaSource.WEDGE_ADVANCING_MIN_SEC) return false;
+    if (v.paused || (v.seeking && !ownSeek) || !this.playbackIntent || v.error !== null || v.ended
+        || (v.readyState ?? 0) < 3) return false;
+    if (this.isDocumentHidden()) return false;
+    // Near the live edge the carry runs under a second behind the newest
+    // video, so it needs less forward media than a stopped clock does.
+    const min = MseMediaSource.WEDGE_ADVANCING_MIN_SEC;
+    return this.hasPostHoleCoverage(ct, true, min) && this.elementAheadSec(ct) >= MseMediaSource.GAP_EDGE_WINDOW_SEC
+      && this.elementAheadSec(ct, true) > min;
+  }
+
+  private fireWedgeRung(nowMs: number, ct: number, quality: Readonly<VideoPlaybackQualityStats>,
+      hole: typeof this.wedgeVideoHole, wideHole: boolean, aheadSec: number, ownSeek: boolean,
+      generation: number): void {
+    const v = this.video;
+    const advancing = this.wedgeClockMoving || this.wedgeAdvancingStall || this.carriedNarrowStall();
+    if (advancing && this.isDocumentHidden()) { this.frameVisibilityChanged(); return; }
+    // A moving audio clock permits one nudge, never a ladder escalation.
+    if (this.wedgeClockMoving && (this.wedgeRung > 0 || hole === this.wedgeNudgedHole)) return;
+    if ((this.wedgeAdvancingStall || this.carriedNarrowStall()) && (!this.firstFrameFired
+        || (this.frameIntervals && (this.lastPresentedMediaTime === undefined
+          || hole !== null && this.lastPresentedMediaTime >= hole.start)))) return;
     const rung = wideHole && this.wedgeRung > 0 ? 4 : this.wedgeRung + 1;
     if (!wideHole) this.wedgeRung = rung;
 
@@ -3763,6 +4122,7 @@ export class MseMediaSource implements MediaSourceLike {
     // both native targets and the freeze before resetting every decoder.
     const currentQuality = wideHole ? this.getVideoPlaybackQuality() : quality;
     if (this.destroyed || generation !== this.bufferGen || !this.playbackIntent
+        || (advancing && this.isDocumentHidden())
         || v.paused || v.currentTime !== ct || this.wedgeLastTime !== ct || this.hasPendingNativeWork()) return;
     if (wideHole && (v.ended || v.error !== null || (v.seeking && !ownSeek) || this.appendQueueHold !== null
         || this.wedgeVideoHole !== hole || !this.hasPostHoleCoverage(ct, true)
@@ -3776,6 +4136,7 @@ export class MseMediaSource implements MediaSourceLike {
     switch (rung) {
       case 1: { // gentle nudge inside the containing range (hls.js-classic)
         const target = wideHole ? ct : Math.min(ct + 0.1, ct + aheadSec - 0.05);
+        if (hole !== null && this.wedgeClockMoving) this.wedgeNudgedHole = hole;
         if (wideHole) this.lastGapJumpAtMs = nowMs;
         if (wideHole || target > ct) { this.seekForWedge(target); }
         break;
@@ -3813,7 +4174,10 @@ export class MseMediaSource implements MediaSourceLike {
 
   private clearVideoHoleEvidence(): void {
     this.wedgeVideoHole = null;
+    this.wedgeNudgedHole = null;
     this.wedgeCoveredPosition = null;
+    this.wedgeCarriedHole = null;
+    this.wedgeFramelessRun = null;
   }
 
   private rememberCoveredVideoPosition(time: number): void {
@@ -3832,21 +4196,7 @@ export class MseMediaSource implements MediaSourceLike {
     } catch { this.wedgeCoveredPosition = null; }
   }
 
-  /** Seconds ahead of `ct` in the range containing it (optionally only one
-   * starting at `start`), continued across later holes no wider than the jump
-   * bound when `bridgeNarrow` is set. */
-  private static aheadIn(ranges: TimeRanges, ct: number, start: number | null, bridgeNarrow: boolean): number {
-    for (let i = 0; i < ranges.length; i++) {
-      if (ct < ranges.start(i) || ct > ranges.end(i) || (start !== null && ranges.start(i) !== start)) continue;
-      let end = ranges.end(i);
-      for (let j = i + 1; bridgeNarrow && j < ranges.length
-          && ranges.start(j) - end <= MseMediaSource.GAP_JUMP_MAX_HOLE_SEC; j++) end = ranges.end(j);
-      return end - ct;
-    }
-    return 0;
-  }
-
-  private hasPostHoleCoverage(ct: number, requireAudio: boolean): boolean {
+  private hasPostHoleCoverage(ct: number, requireAudio: boolean, minAheadSec = 1): boolean {
     const hole = this.wedgeVideoHole;
     if (hole === null || this.observeVideoHole(ct, ct) !== hole) return false;
     try {
@@ -3855,10 +4205,19 @@ export class MseMediaSource implements MediaSourceLike {
       // the playhead must stay outside the gap-jump edge window.
       return ranges !== undefined
         && MseMediaSource.aheadIn(ranges, ct, hole.start, false) >= MseMediaSource.GAP_EDGE_WINDOW_SEC
-        && MseMediaSource.aheadIn(ranges, ct, hole.start, true) > 1
+        && MseMediaSource.aheadIn(ranges, ct, hole.start, true) > minAheadSec
         && ((!requireAudio && !audio) || (audio !== undefined && Array.from({ length: audio.length }, (_, i) => i)
-          .some(i => audio.start(i) <= ct && audio.end(i) - ct > 1)));
+          .some(i => audio.start(i) <= ct && audio.end(i) - ct > minAheadSec)));
     } catch { return false; /* Detached/evicted native media cannot justify a seek. */ }
+  }
+
+  /** More than `sec` of audio is buffered ahead of `ct` (true without an audio buffer). */
+  private audioAheadOf(ct: number, sec: number): boolean {
+    try {
+      const audio = this.audioBuffer?.buffered;
+      return audio === undefined || Array.from({ length: audio.length }, (_, i) => i)
+        .some(i => audio.start(i) <= ct && audio.end(i) - ct > sec);
+    } catch { return false; }
   }
 
   private isInsideWitnessedUpperRange(ct: number): boolean {
@@ -3885,16 +4244,22 @@ export class MseMediaSource implements MediaSourceLike {
           && prior.generation === this.bufferGen && prior.end === end && prior.start === start;
         // A fresh witness needs an observed lower buffered point. A late upper
         // range can make the immediately preceding sample already be in the gap.
+        // Holes back to back (two switches in quick succession) can leave a
+        // lower range so short that no sample lands in it: the point may then
+        // sit in an earlier range, provided every hole crossed since is narrow.
+        let lowest = i;
+        while (lowest > 0 && ranges.start(lowest) - ranges.end(lowest - 1) <= MseMediaSource.GAP_JUMP_MAX_HOLE_SEC) lowest--;
         const point = this.wedgeCoveredPosition;
         const anchor = from >= ranges.start(i) && from <= end ? from
           : point !== null && point.videoBuffer === videoBuffer && point.audioBuffer === audioBuffer
             && point.generation === this.bufferGen && point.time <= from ? point.time : null;
-        if (!same && (anchor === null || anchor < ranges.start(i) || anchor > end || to <= anchor)) continue;
+        if (!same && (anchor === null || anchor < ranges.start(lowest) || anchor > end || to <= anchor)) continue;
         const coverageFrom = same ? from : anchor!;
         let covered = audio === undefined;
         if (audio) for (let j = 0; j < audio.length; j++) {
           if (audio.start(j) <= Math.min(coverageFrom, end) && audio.end(j) >= to) { covered = true; break; }
         }
+        if (this.frameIntervals && this.lastPresentedMediaTime !== undefined && this.lastPresentedMediaTime >= start) continue;
         if (covered) return same ? prior : { end, start, generation: this.bufferGen, videoBuffer, audioBuffer };
       }
     } catch { /* Detached, evicted or replaced ranges cannot retain a witness. */ }
@@ -3902,10 +4267,11 @@ export class MseMediaSource implements MediaSourceLike {
   }
 
   /** A native pause retires a point whose later range has not yet been observed. */
-  private handleCoveredPositionPause = (): void => { this.wedgeCoveredPosition = null; };
+  private handleCoveredPositionPause = (): void => { this.resumeEdge = null; this.wedgeCoveredPosition = null; };
 
   /** A user seek that settles between watchdog samples is not organic playback. */
   private handleWatchdogSeek = (): void => {
+    this.resumeEdge = null;
     if (this.wedgeSeekTarget !== null
         && Math.abs(this.video.currentTime - this.wedgeSeekTarget) <= MseMediaSource.GAP_MOVE_TOLERANCE_SEC) return;
     this.revokeSwitchRecovery();
@@ -3913,6 +4279,7 @@ export class MseMediaSource implements MediaSourceLike {
     this.wedgeLastTime = null;
     this.wedgeFrozenSinceMs = null;
     this.wedgeLastQuality = null;
+    this.clearAdvancingWedgeState();
     this.clearVideoHoleEvidence();
     this.disarmGap();
   };
@@ -3937,6 +4304,8 @@ export class MseMediaSource implements MediaSourceLike {
    * and the wedge could persist indefinitely behind periodic seeks.
    */
   private noteSelfSeek(): void {
+    this.resumeEdge = null;
+    this.clearAdvancingWedgeState();
     this.revokeSwitchRecovery();
     this.clearVideoHoleEvidence(); this.handleWatchdogSeeked();
     if (this.wedgeLastTime !== null) this.wedgeLastTime = this.video.currentTime;
@@ -3970,13 +4339,34 @@ export class MseMediaSource implements MediaSourceLike {
         const target = Math.max(start, end - this.targetAheadSec);
         if (target > ct) {
           this.logWarn('[MSE] behind live by %ss — jumping %s -> %s', ahead.toFixed(1), ct.toFixed(2), target.toFixed(2));
-          v.currentTime = target;
-          this.noteSelfSeek();
-          this.onLiveEdgeResync?.('behind-live');
+          this.resyncToLiveEdge(target, 'behind-live');
         }
       }
       return; // containing range handled (or within cap) — done either way
     }
+  }
+
+  /** See {@link MediaSourceLike.seekToLiveEdge}. */
+  seekToLiveEdge(): boolean {
+    const v = this.video;
+    if (this.destroyed || !this.playTriggered || v.paused || v.error !== null) return false;
+    let start: number, end: number;
+    try {
+      const buffered = v.buffered;
+      if (buffered.length === 0) return false;
+      start = buffered.start(buffered.length - 1);
+      end = buffered.end(buffered.length - 1);
+    } catch { return false; }
+    const target = Math.max(start, end - this.targetAheadSec);
+    if (!(target > v.currentTime + MseMediaSource.GAP_MOVE_TOLERANCE_SEC)) return false;
+    this.resyncToLiveEdge(target, 'request');
+    return true;
+  }
+
+  private resyncToLiveEdge(target: number, reason: 'quota' | 'behind-live' | 'request' | null): void {
+    this.video.currentTime = target;
+    this.noteSelfSeek();
+    if (reason !== null) this.onLiveEdgeResync?.(reason);
   }
 
   /**
@@ -4214,6 +4604,7 @@ export class MseMediaSource implements MediaSourceLike {
     this.clearReceivingGroups('video'); this.clearReceivingGroups('audio');
     this.clearVideoHoleEvidence(); this.handleWatchdogSeeked(); this.wedgeLastQuality = null;
     this.wedgeLastTime = null; this.wedgeFrozenSinceMs = null;
+    this.clearAdvancingWedgeState();
     this.lateAppendFloor.video.clear(); this.lateAppendFloor.audio.clear();
     this.videoTimelines.clear();
     this.audioTimelines.clear();
@@ -4332,9 +4723,7 @@ export class MseMediaSource implements MediaSourceLike {
             this.quotaFlushInFlight = false;
             const target = buffered.start(buffered.length - 1);
             this.logWarn('[MSE] quota flush recovery: rejoining playback at %ss', target.toFixed(2));
-            this.video.currentTime = target;
-            this.noteSelfSeek();
-            this.onLiveEdgeResync?.('quota');
+            this.resyncToLiveEdge(target, 'quota');
           }
         }
       }
@@ -4361,6 +4750,7 @@ export class MseMediaSource implements MediaSourceLike {
     }
     if (this.destroyed || generation !== this.bufferGen) return;
     if (appended && this.liveStartupCushionUs !== null) void this.requestStartup();
+    if (appended) this.maybeResumeLive();
     // Behind-live cap: act on fresh data arrival (post-startup only).
     this.maybeChaseLiveEdge();
     this.drainQueue(mediaType);

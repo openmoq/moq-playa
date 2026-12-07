@@ -46,6 +46,7 @@ export interface SessionConnectingEvent {
  */
 export interface SessionEstablishedEvent {
   readonly type: 'session_established';
+  /** The negotiated MoQT draft number, for example 16n for draft-ietf-moq-transport-16; 0n when the connection reports none. */
   readonly selectedVersion: bigint;
 }
 
@@ -288,7 +289,7 @@ export interface PartialGroupAbandonedEvent {
  * Player-level recovery actions, layered on top of the pipeline's
  * {@link RecoveryAction} union:
  *
- * - `jump_to_live` — stalls resubscribed from live, or excess live LOC latency
+ * - `jump_to_live` — stalls resubscribed from live, excess live LOC latency
  *   advanced the shared timeline and flushed queued output.
  * - `track_restart` — the media-liveness ladder restarted a starved track's
  *   delivery (REQUEST_UPDATE refresh or full resubscribe).

@@ -344,6 +344,7 @@ describe.each([14, 16, 18, 22] as const)('public historical page boundary draft 
       expect(f.seeked).toHaveBeenCalledOnce(); expect(f.ended).not.toHaveBeenCalled();
       await f.updateIndex(locations); await flush(512);
       expect(f.fetches).toHaveLength(2); expect(f.errors).toHaveLength(1);
+      expect(f.player.stats).toMatchObject({ seeksStarted: 1, seeksLanded: 1, seeksFailed: 1 });
     } finally { await f.destroy(); }
   });
 

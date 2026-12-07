@@ -233,6 +233,37 @@ async function fixture(withAudio = false, catalogPayload = catalog(withAudio)) {
 }
 
 describe('video switch request and source ownership', () => {
+  it('counts committed directions and reasons once after a held retype', async () => {
+    const h = await fixture(), release = h.mse.holdRetype();
+    const reasons: string[] = [];
+    h.player.on('quality_switched', event => { reasons.push(event.reason); });
+    try {
+      await h.player.selectVideoTrack(b.name, 'congestion');
+      await h.wire.accept(b, 300n);
+      await h.wire.send(b, chunk('video', 2n, 3), 2n);
+      expect(h.mse.retypes).toHaveLength(1);
+      expect(h.player.stats.qualitySwitchCount).toBe(0);
+      expect(h.player.stats.qualitySwitchCountByDirection).toEqual({ up: 0, down: 0, equal: 0, unknown: 0 });
+      release(); await flush(512);
+      const first = h.player.stats;
+      expect(first.qualitySwitchCountByDirection).toEqual({ up: 0, down: 1, equal: 0, unknown: 0 });
+      await h.player.selectVideoTrack(a.name, 'manual'); await flush(256);
+      await h.wire.acceptRequest(h.wire.requests.at(-1)!.id, a, 400n);
+      await h.wire.send(a, chunk('video', 3n), 3n);
+      const stats = h.player.stats;
+      expect(stats.qualitySwitchCount).toBe(2);
+      expect(stats.qualitySwitchCountByDirection).toEqual({ up: 1, down: 1, equal: 0, unknown: 0 });
+      expect(stats.qualitySwitchCountByReason).toEqual({ congestion: 1, manual: 1 });
+      expect(reasons).toEqual(['congestion', 'manual']);
+      expect(Object.values(stats.qualitySwitchCountByDirection!).reduce((a, b) => a + b, 0)).toBe(stats.qualitySwitchCount);
+      expect(Object.values(stats.qualitySwitchCountByReason!).reduce((a, b) => a + b, 0)).toBe(stats.qualitySwitchCount);
+      expect(Object.isFrozen(stats.qualitySwitchCountByDirection)).toBe(true);
+      expect(Object.isFrozen(stats.qualitySwitchCountByReason)).toBe(true);
+      expect(first.qualitySwitchCountByReason).toEqual({ congestion: 1 });
+      expect(h.player.stats.qualitySwitchCountByReason).toEqual(stats.qualitySwitchCountByReason);
+    } finally { release(); await h.destroy(); }
+  });
+
   it('healthy control: commits the accepted target after init and preserves its wire identity', async () => {
     const h = await fixture();
     try {
@@ -347,6 +378,8 @@ describe('video switch request and source ownership', () => {
         expect.soft(h.mse.retypes[1]?.init).toEqual(oldInit);
         expect.soft(h.mse.offsets.get('video')).toBe(7.25);
         expect(h.failed).toEqual([b.name]);
+        expect(h.player.stats.qualitySwitchCountByDirection).toEqual({ up: 0, down: 0, equal: 0, unknown: 0 });
+        expect(h.player.stats.qualitySwitchCountByReason).toEqual({});
         expect(h.wire.stopped).not.toContain(h.wire.request(a).id);
         expect(h.wire.stopped).toContain(h.wire.request(b).id);
         await h.wire.send(a, chunk('video', 4n), 4n);

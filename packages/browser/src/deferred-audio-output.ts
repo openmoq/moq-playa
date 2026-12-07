@@ -15,7 +15,10 @@
  * @module
  */
 
+import { resetAudioRunDry } from './audio-run-dry.js';
 import type { AudioOutputLike, AudioProducedTiming, AudioSourcePosition, AudioScheduleObservation, AudioScheduleObserver } from '@openmoq/player';
+
+type PlayoutKey = 'runDryCount' | 'runDrySilenceMs' | 'scheduledDurationMs';
 
 interface ScheduleBinding {
   readonly target: AudioOutputLike;
@@ -48,6 +51,29 @@ export class DeferredAudioOutput implements AudioOutputLike {
   private scheduleObservers: Set<AudioScheduleObserver> | undefined;
   private scheduleBinding: ScheduleBinding | undefined;
 
+  private readonly playoutTotals: Partial<Record<PlayoutKey, number>> = {};
+  private readonly playoutSamples = new WeakMap<AudioOutputLike, Partial<Record<PlayoutKey, number>>>();
+  get audioContextPlaybackStats(): AudioOutputLike['audioContextPlaybackStats'] { return this.real?.audioContextPlaybackStats; }
+  get runDryCount(): number | undefined { return this.playoutTotal('runDryCount'); }
+  get runDrySilenceMs(): number | undefined { return this.playoutTotal('runDrySilenceMs'); }
+  get scheduledDurationMs(): number | undefined { return this.playoutTotal('scheduledDurationMs'); }
+  private playoutTotal(key: PlayoutKey): number | undefined {
+    const output = this.real;
+    if (output) try {
+      const value = output[key];
+      if (value !== undefined) {
+        const previous = this.playoutSamples.get(output) ?? {};
+        this.playoutTotals[key] = (this.playoutTotals[key] ?? 0) + Math.max(0, value - (previous[key] ?? 0));
+        previous[key] = Math.max(value, previous[key] ?? 0);
+        this.playoutSamples.set(output, previous);
+      }
+    } catch { /* Optional diagnostics cannot interrupt forwarding. */ }
+    return this.playoutTotals[key];
+  }
+  private samplePlayout(): void {
+    for (const key of ['runDryCount', 'runDrySilenceMs', 'scheduledDurationMs'] as const) this.playoutTotal(key);
+  }
+
   /** Whether a real output has been activated. */
   get isActive(): boolean {
     return this.real !== null;
@@ -58,7 +84,10 @@ export class DeferredAudioOutput implements AudioOutputLike {
    * audio even if a real output is activated. Used for mute after activation.
    */
   set enabled(value: boolean) {
-    if (this._enabled !== value) { this._enabled = value; this.revision++; }
+    if (this._enabled !== value) {
+      this._enabled = value; this.revision++;
+      if (value && this.real) resetAudioRunDry.get(this.real)?.();
+    }
   }
   get enabled(): boolean { return this._enabled; }
 
@@ -71,6 +100,7 @@ export class DeferredAudioOutput implements AudioOutputLike {
     const previousBinding = previous === output ? undefined : this.scheduleBinding;
     if (previous !== output) this.scheduleBinding = undefined;
     const revision = ++this.revision;
+    this.samplePlayout();
     this.real = output;
     delete this.supportsOutputTiming;
     const errors: unknown[] = [];
@@ -246,6 +276,7 @@ export class DeferredAudioOutput implements AudioOutputLike {
     const output = this.real;
     const binding = this.scheduleBinding;
     // Detach before external cleanup; it may activate a successor reentrantly.
+    this.samplePlayout();
     this.real = null;
     this.scheduleBinding = undefined;
     this.revision++;

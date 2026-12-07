@@ -87,14 +87,16 @@ export class Player {
   /** Player version (set at build time). */
   static readonly version = '0.7.0';
 
-  /** Check if the current browser supports MoQ playback. */
+  /** Check if the current browser supports MoQ playback: WebTransport in a secure context and a decoder. */
   static isSupported(): boolean {
-    return checkSupport().supported;
+    return Player.checkSupport().supported;
   }
 
-  /** Detailed capability report. */
+  /** Detailed capability report. This player connects only over WebTransport. */
   static checkSupport(): SupportReport {
-    return checkSupport();
+    const report = checkSupport();
+    if (report.transport === 'webtransport') return report;
+    return { ...report, supported: false, reason: 'WebTransport in a secure context is required' };
   }
 
   // ─── Internals ───────────────────────────────────────────────────
@@ -136,6 +138,7 @@ export class Player {
   private renderer: CanvasRenderer | null = null;
   private audioCtx: AudioContext | null = null;
   private _prepareAudioPromise: Promise<void> | null = null;
+  private audioPreparationPending = false;
 
   // State
   private _state: PlayerState = 'idle';
@@ -384,6 +387,7 @@ export class Player {
    * In 'gesture' mode, audio stays deferred until prepareAudio()/unmute().
    */
   play(): void {
+    if (this.engine.state === 'error' || this.engine.state === 'ended') throw new Error('Cannot play after playback terminated');
     // Idempotent while playing: autoplay and an explicit play() after load()
     // must not race into a playing → playing transition.
     if (this._state === 'playing') return;
@@ -420,6 +424,20 @@ export class Player {
    */
   async seek(timeMs: number): Promise<void> {
     await this.engine.seek(timeMs);
+  }
+
+  /**
+   * Move live playback to the newest received media; no timeline is needed.
+   * False when not playing live or nothing newer is available. A move emits
+   * seeking, then seeked once the video element lands.
+   */
+  jumpToLive(): boolean {
+    if (this.presentationRetired || this._state !== 'playing' || !this.engine.jumpToLive()) return false;
+    this.emitter.emit('seeking', { targetTime: this.currentTime });
+    const seeked = () => { if (!this.presentationRetired) this.emitter.emit('seeked', { currentTime: this.currentTime }); };
+    if (this.videoElement?.seeking) this.videoElement.addEventListener('seeked', seeked, { once: true });
+    else seeked();
+    return true;
   }
 
   /**
@@ -519,28 +537,38 @@ export class Player {
 
   /** Mute audio. */
   mute(): void {
+    if (this.presentationRetired) return;
     this._muted = true;
     this.applyVolumeState();
+    if (this.presentationRetired) return;
     this.emitter.emit('volumechange', { volume: this.volume, muted: this.muted });
   }
 
   /**
    * Unmute audio. If audio has not been prepared yet (audioActivation: 'gesture'),
-   * this creates the AudioContext and activates the deferred audio output.
+   * this creates the AudioContext. `muted` reflects the latest call at once.
+   * Audio activates when the context resumes; the promise resolves when audio
+   * is ready, even if a later call mutes it. Preparation failures still reject.
    * **Call from a user gesture** to satisfy browser autoplay policy.
    */
   async unmute(): Promise<void> {
-    await this.prepareAudio();
     if (this.presentationRetired) return;
     this._muted = false;
     this.applyVolumeState();
-    this.emitter.emit('volumechange', { volume: this.volume, muted: this.muted });
+    if (this.presentationRetired) return;
+    try {
+      this.emitter.emit('volumechange', { volume: this.volume, muted: this.muted });
+    } finally {
+      // Observer failures must not discard the gesture's audio activation.
+      await this.prepareAudio();
+    }
   }
 
   /**
-   * Toggle mute on/off. On first unmute with audioActivation: 'gesture',
-   * creates the AudioContext (async). Returns a Promise — safe to ignore
-   * if you don't need to await audio readiness.
+   * Toggle mute on/off; `muted` reflects the latest call at once.
+   * On unmute, audio activates when the context resumes and the promise
+   * resolves when audio is ready, even if a later call mutes it.
+   * The mute branch resolves immediately. Preparation failures still reject.
    */
   async toggleMute(): Promise<void> {
     if (this._muted) {
@@ -560,18 +588,26 @@ export class Player {
    *
    * **Call from a user gesture** to satisfy browser autoplay policy.
    *
-   * Safe to call multiple times — returns the same promise if already in progress.
+   * Calls in progress share activation but retry resume within the new call.
    * Retries on failure (does not latch on rejected resume).
    */
   async prepareAudio(): Promise<void> {
     if (this.presentationRetired) return;
     if (this._activeMediaType === 'video' && !this.webAudioRequired) return;
 
-    if (this._prepareAudioPromise) return this._prepareAudioPromise;
+    if (this._prepareAudioPromise) {
+      const preparation = this._prepareAudioPromise;
+      // A fresh gesture must reach resume even while an earlier call is pending.
+      if (this.audioPreparationPending && this.audioCtx) await this.audioCtx.resume();
+      return preparation;
+    }
 
+    this.audioPreparationPending = true;
     this._prepareAudioPromise = (async () => {
       this.ensureAudioContext();
       await this.audioCtx!.resume();
+      if (this.presentationRetired) return;
+      this.applyVolumeState();
       if (this.presentationRetired) return;
 
       // Activate deferred audio output — real WebAudioOutput starts receiving data.
@@ -595,6 +631,8 @@ export class Player {
       // Reset so next call retries instead of returning a rejected promise
       this._prepareAudioPromise = null;
       throw err;
+    } finally {
+      this.audioPreparationPending = false;
     }
   }
 
@@ -1024,12 +1062,23 @@ export class Player {
     });
 
     this.engine.on('stall', (e) => {
+      if (this.presentationRetired) return;
       this.emitter.emit('stall', { durationMs: e.durationMs });
+    });
+
+    this.engine.on('stall_recovered', (e) => {
+      if (this.presentationRetired) return;
+      this.emitter.emit('unstall', { durationMs: e.durationMs });
     });
 
     this.engine.on('state_changed', (e) => {
       // Error filtering may hide the notification, not the terminal state.
-      if (e.to === 'error' && !this.presentationRetired) this.setState('error');
+      if (e.to === 'error' && !this.presentationRetired) {
+        this.renderer?.stop();
+        this.timeCtrl?.stop();
+        this.stopStatsTimer();
+        this.setState('error');
+      }
       if (e.to === 'ended') {
         this.timeCtrl?.stop();
         this.stopStatsTimer();
@@ -1068,7 +1117,10 @@ export class Player {
       const severity = e.error.severity === 'fatal' ? 'fatal' as const : 'recoverable' as const;
       const changed = severity === 'fatal' && this._state !== 'error';
       // Commit the hold before application callbacks can read or throw.
-      if (severity === 'fatal') this._state = 'error';
+      if (severity === 'fatal') {
+        this._state = 'error';
+        if (changed && (this.engine.state === 'error' || this.engine.state === 'ended')) { this.renderer?.stop(); this.timeCtrl?.stop(); this.stopStatsTimer(); }
+      }
       let failed = false, firstFailure: unknown;
       try {
         this.emitter.emit('error', { severity, code: e.error.code, message: e.error.message });

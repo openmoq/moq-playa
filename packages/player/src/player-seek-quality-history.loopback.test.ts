@@ -983,6 +983,7 @@ describe.each([18, 22] as const)('lawful cache refusal after promotion draft%i',
       // The SDK's terminal callback can report stream failure before the
       // control message is dispatched; pin the actual refusal above.
       expect(f.errors).toHaveLength(1); expect(f.errors[0]).toMatch(/^Historical video retrieval stopped:/);
+      expect(f.player.stats).toMatchObject({ seeksStarted: 1, seeksLanded: 1, seeksFailed: 1 });
       f.advance(7.375); expect(f.player.playbackPositionMs).toBe(7375);
     } finally { await f.destroy(); }
   });

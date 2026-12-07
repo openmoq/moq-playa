@@ -74,6 +74,8 @@ const QUEUE_LOW_THRESHOLD = 4;
 // ─── Options ──────────────────────────────────────────────────────────
 
 export interface CommandDispatcherOptions {
+  /** Monotonic milliseconds for stall accounting; defaults to performance.now(). */
+  readonly nowMs?: () => number;
   readonly videoDecoder?: VideoDecoderLike;
   readonly audioDecoder?: AudioDecoderLike;
   readonly renderer?: VideoRendererLike;
@@ -94,9 +96,10 @@ export interface CommandDispatcherOptions {
   readonly audioChannels?: number;
 
   readonly onFirstFrame?: () => void;
-  readonly onStall?: (durationMs: number) => void;
-  /** A detected stall ended with a rendered frame. Full outage length. */
-  readonly onStallRecovered?: (durationMs: number) => void;
+  /** Return false when the detected episode is excluded from stall statistics. */
+  readonly onStall?: (durationMs: number) => boolean | void;
+  /** Full outage length; countDuration is false for an excluded or already flushed episode. */
+  readonly onStallRecovered?: (durationMs: number, countDuration?: boolean) => void;
   readonly onFrameRendered?: (captureTimestampUs: bigint, actualRenderUs: number) => void;
   /**
    * Measured A/V skew at video frame render time:
@@ -148,6 +151,8 @@ export interface CommandDispatcherOptions {
  * callbacks (decoded frames, errors) back to the player's event system.
  */
 export class CommandDispatcher {
+  private readonly nowMs: () => number;
+  private stallStartedMs: number | null = null;
   private readonly videoDecoder: VideoDecoderLike | undefined;
   private readonly audioDecoder: AudioDecoderLike | undefined;
   private readonly renderer: VideoRendererLike | undefined;
@@ -319,6 +324,7 @@ export class CommandDispatcher {
   private _getPlaybackDelayUs: (() => number) | undefined;
 
   constructor(opts: CommandDispatcherOptions) {
+    this.nowMs = opts.nowMs ?? (() => performance.now());
     this.videoDecoder = opts.videoDecoder;
     this.audioDecoder = opts.audioDecoder;
     this.renderer = opts.renderer;
@@ -476,11 +482,20 @@ export class CommandDispatcher {
       }
       if (opts.onStall) {
         const onStall = opts.onStall;
-        this.renderer.onStall = (durationMs) => { if (!this.videoRetired) onStall(durationMs); };
+        this.renderer.onStall = (durationMs) => {
+          if (this.videoRetired) return;
+          this.stallStartedMs ??= this.nowMs() - durationMs;
+          if (onStall(durationMs) === false) this.stallStartedMs = null;
+        };
       }
       if (opts.onStallRecovered) {
         const onStallRecovered = opts.onStallRecovered;
-        this.renderer.onStallRecovered = (durationMs) => { if (!this.videoRetired) onStallRecovered(durationMs); };
+        this.renderer.onStallRecovered = (durationMs) => {
+          if (this.videoRetired) return;
+          const countDuration = this.stallStartedMs !== null;
+          this.stallStartedMs = null;
+          onStallRecovered(durationMs, countDuration);
+        };
       }
       // Always wire onFrameRendered when renderer exists — for feedback path.
       // User callback is also fired if provided.
@@ -935,23 +950,29 @@ export class CommandDispatcher {
    * in-flight stall episode is abandoned. The
    * `reset` command path deliberately does not do this: that flush is owned by
    * stall recovery, and its episode must survive to be completed by the next
-   * rendered frame.
+   * rendered frame. Returns the cancelled episode's elapsed milliseconds for
+   * callers that count catch-up endings; pause and seek ignore the value.
    */
-  flush(): void {
+  flush(): number | undefined {
     this.outputRevision++;
     this.outputRetirementReason = 'flushed';
     const audioRevision = ++this.audioOutputRevision;
     this.audioRetirementReason = 'flushed';
     this.retireAudioTiming();
     if (this.renderFeedbackRetired || this.audioOutputRevision !== audioRevision) return;
+    let stallDurationMs: number | undefined;
     // Cancel BEFORE the fallible flush: a custom renderer whose flush throws
     // would otherwise leave the episode live across an intentional pause.
     if (!this.videoOutputRetired) {
+      const stallStartedMs = this.stallStartedMs;
+      this.stallStartedMs = null;
+      if (stallStartedMs !== null) stallDurationMs = this.nowMs() - stallStartedMs;
       this.renderer?.cancelStallEpisode?.();
       this.closeVideoHoldQueue('flushed');
       this.renderer?.flush();
     }
     this.audioOutput?.flush();
+    return stallDurationMs;
   }
 
   /** Retire only video; audio callbacks, timing contexts and adapters remain owned. */

@@ -28,6 +28,7 @@ unknown fact as measured media evidence. Changes to required shapes or the
 meaning of existing enum values require a major version change. Unsupported
 commands are rejected; capabilities prevent sending them to older sources.
 
+Except for native numeric counters in stats reports (see “Stats report”),
 MOQT integer identifiers and cumulative counters are canonical unsigned
 64-bit decimal strings, including values above JavaScript's safe integer
 limit. Do not convert them to Number for keys, sorting or grid coordinates.
@@ -226,3 +227,44 @@ capture and exports independently of these message limits. Instrumentation
 must not await consumers, retain media buffers, replace application callbacks
 or backpressure playback. This package supplies validation and cursor rules;
 the bridge and runner own those lifecycle and resource obligations.
+
+## Stats report (minor 2)
+
+Protocol 1.2 adds the `stats-report` source capability and
+`{kind: 'stats_report', entries: [...]}`. Each array member is one report entry
+with its original `id`, `type`, epoch-millisecond `timestamp` and available
+members. The report Map becomes its values array; bigint identifiers become
+canonical uint64 decimal strings. Native numeric counters remain numbers.
+Units, identities, missing values and measurement definitions are preserved.
+The capture producer replaces free-text failure reasons (`close.reason` and
+`errorReason`) with `[redacted]` before facts or recordings in either exposure
+mode; numeric codes remain unchanged.
+The entry shapes follow the player diagnostics report, including nested request
+counts and bounded breakdown objects. Readers skip unknown entry types,
+entries with invalid required identity/type/timestamp members, and duplicate
+IDs after the first valid occurrence. Invalid optional fields and unknown
+members are omitted without dropping neighboring values. An invalid nested
+object may be omitted as one field. The optional diagnostic-fact `omitted`
+count records these skipped entries/fields; absent means zero. Readers show the latest report’s count
+separately from unknown facts; it replaces the previous count rather than
+accumulating across reports. Projection preserves the count through
+encoding and decoding without counting an omission twice.
+A report contains at most 2048 entries and obeys the normal message byte limit.
+Reports are indivisible: a capture budget can drop an entire report, never
+silently truncate its entries. Delivery drops and snapshot omissions disclose
+that loss under the existing rules.
+
+The capability advertises availability, not a command or a delivery guarantee.
+Minor-version negotiation still accepts all 1.x sources. Older receivers ignore
+the unknown fact kind and count its sequence position; newer receivers show no
+report until one arrives, including when an older source never offers one.
+
+Minor 3 adds publisher reports: session send totals, bounded reset/refusal maps
+and their overflow counts, FETCH totals, last-send epoch time and backlog gauges;
+transport `estimatedSendRate` (bits/s); `moq-publication` identity, send totals,
+live gauges and end fields; and application `media-source`, `video-encoder`,
+`audio-encoder` and `publish-queue` entries. Publication `sessionId` and
+`requestId` are required. Request IDs, aliases, subscriber priority and end codes
+use uint64 strings. Numeric counters and bounded maps keep their native shapes.
+Older receivers omit the new types/members and count them in `omitted`; the
+existing invalid/unknown-field rules and all 1.x compatibility remain unchanged.

@@ -68,3 +68,14 @@ describe('actual canvas unit outcomes', () => {
     off(); f.off(); f.renderer.destroy(); expect(future.close).toHaveBeenCalledOnce();
   });
 });
+
+ it('counts only superseded frames more than 500 ms late across flush and destruction', () => {
+  const f = fixture();
+  f.renderer.enqueue(f.frame(), 0); f.renderer.enqueue(f.frame(1), 500_001);
+  f.renderer.renderTick(500_001);
+  expect(f.renderer.lateFramesDiscarded).toBe(1);
+  f.renderer.enqueue(f.frame(2), 1_000_000); f.renderer.renderTick(1_000_000);
+  expect(f.renderer.lateFramesDiscarded).toBe(1);
+  f.renderer.enqueue(f.frame(3), 2_000_000); f.renderer.flush();
+  f.renderer.destroy(); expect(f.renderer.lateFramesDiscarded).toBe(1);
+});

@@ -1,5 +1,6 @@
 /** Observation-oracle controls; synthetic samples are not native playback evidence. */
 import { describe, expect, it } from 'vitest';
+import { heldDraws } from './presentation-holds.fixture.js';
 import { assessAudioSwitchOutput } from './audio-switch.mjs';
 import { assessPlayback, type ExpectedPlayback, type PlaybackSample } from './assessment.mjs';
 
@@ -54,4 +55,27 @@ it.each([320, undefined])('keeps the exact native MSE frame-width requirement: %
     ({ ...sample, ...(width === undefined ? {} : { nativeFrameWidth: width }) }));
   expect(assessPlayback(observed, expected('video')).failures).toEqual([]);
   expect(assessAudioSwitchOutput(observed, expected('video')).failures).toContain('native-video-identity');
+});
+
+it('uses the audio draw correlation for canvas output across buffer slips', () => {
+  const observed = samples('canvas');
+  observed.forEach((sample, index) => {
+    const slipUs = Math.min(5, Math.floor(index / 4)) * 10_000;
+    sample.nativeDrawAudioTimeUs = sample.nativeDrawTimeMs! * 1000 - 1_000_000 - slipUs;
+    sample.videoPresentation!.renderedAtUs -= slipUs;
+  });
+  expect(assessAudioSwitchOutput(observed, expected('canvas')).failures).toEqual([]);
+  observed[3]!.videoPresentation!.renderedAtUs -= 1_000_000 / 24;
+  expect(assessAudioSwitchOutput(observed, expected('canvas')).failures).toContain('canvas-draw-clock-mismatch');
+});
+
+it.each(heldDraws.map(draws => [draws] as const))('accepts captured holds in the canvas assessment: %#', draws => {
+  // Keep the other output witnesses; replace only the draw clock evidence.
+  const observed = samples('canvas').map((sample, index) => ({ ...sample,
+    ...draws[index % draws.length],
+  }));
+  expect(assessAudioSwitchOutput(observed, expected('canvas')).failures).toEqual([]);
+  observed.forEach(sample => { sample.videoPresentation = { ...sample.videoPresentation!,
+    renderedAtUs: sample.videoPresentation!.renderedAtUs + 1_790_000_000_000_000 }; });
+  expect(assessAudioSwitchOutput(observed, expected('canvas')).failures).toContain('canvas-draw-clock-mismatch');
 });

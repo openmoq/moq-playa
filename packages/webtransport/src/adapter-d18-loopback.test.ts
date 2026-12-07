@@ -2189,6 +2189,7 @@ describe('MoqtConnection(18) loopback — coalesced reads, terminal PUBLISH_DONE
 
   it('any message after PUBLISH_DONE in the same chunk is rejected (§10.11: nothing follows the terminal message)', async () => {
     const { client, server, a, errors } = await connectedPair();
+    client.onError = error => { errors.push(error); void client.close(); };
     const seen: ControlMessage[] = [];
     client.onMessage = (m) => seen.push(m);
     const subReqId = await client.subscribe(ns('live'), nm('vid'));
@@ -2209,6 +2210,8 @@ describe('MoqtConnection(18) loopback — coalesced reads, terminal PUBLISH_DONE
     expect(seen.some((m) => m.type === 'PUBLISH_DONE')).toBe(true);
     expect(errors.some((e) => /terminal|after.*PUBLISH_DONE|PUBLISH_DONE.*terminal/i.test(e.message))).toBe(true);
     expect(client.session.state).toBe(SessionState.CLOSED);
+    expect(a.closeInfo?.closeCode).toBe(0x3);
+    expect(errors[0]).toMatchObject({ errorSource: 'control', isFatal: true, cause: expect.any(Error) });
   });
 
   it('PUBLISH_DONE terminal completion: subscriber FINs its send direction and drains to the clean peer FIN', async () => {

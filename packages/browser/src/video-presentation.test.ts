@@ -15,7 +15,7 @@ function frame(timestamp: number) {
   return { timestamp, close: vi.fn() };
 }
 
-beforeEach(() => vi.stubGlobal('document', { hidden: false, removeEventListener: vi.fn() }));
+beforeEach(() => vi.stubGlobal('document', { hidden: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
 afterEach(() => vi.unstubAllGlobals());
 
 describe('canvas video presentation', () => {

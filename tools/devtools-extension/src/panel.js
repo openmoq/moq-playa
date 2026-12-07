@@ -130,10 +130,11 @@ function hostLabel() {
   const detail = o.detail ? ` · ${o.detail}` : '';
   const deniedLine = denied && denied === o.origin ? `not attached · access to ${denied} was not granted` : null;
   const historical = vm?.exposed ? ' · last observed data shown' : '';
+  if (o.searching) return { ...BUSY, live: false, line: 'looking for page origin…' };
   switch (o.stage) {
     case 'idle': case 'ready': {
       if (deniedLine) return { ...ATTACH, live: false, line: deniedLine };
-      if (!o.origin) return { ...ATTACH, live: false, line: null };
+      if (!o.origin) return { ...BUSY, live: false, line: 'looking for page origin…' };
       // Worded by what is actually known: the user detached (automatic attach is off for this origin), the origin is
       // granted (the owner attaches by itself; the detail says what it is waiting for), not granted (Attach asks
       // Chrome), or not yet checked.
@@ -238,6 +239,23 @@ function renderList(parent, nextNodes) {
     }
   });
   listNodes.set(parent, nodes);
+}
+function renderStats(entries) {
+  const nodes = entries.map(entry => {
+    const section = el('section', 'statsEntry');
+    section.append(el('h4', '', `${entry.type} · ${entry.id}`));
+    const table = el('table', 'mono');
+    const header = el('tr');
+    for (const name of ['field', 'value', 'unit']) header.append(el('th', '', name));
+    table.append(header);
+    for (const field of entry.fields) {
+      const row = el('tr');
+      for (const value of [field.field, field.value, field.unit]) row.append(el('td', '', value));
+      table.append(row);
+    }
+    section.append(table); return section;
+  });
+  $('statsReport').replaceChildren(...(nodes.length ? nodes : [el('span', 'na', 'No stats report received.')]));
 }
 function render() {
   // Keep applying and acknowledging observations while hidden; the next shown host state paints the latest VM.
@@ -444,6 +462,8 @@ function render() {
     if (openKeys.has(d.dataset.key)) d.open = true;
     if (focusedKey === d.dataset.key) d.querySelector('summary')?.focus({ preventScroll: true });   // keep focus, never scroll the reader back
   }
+
+  renderStats(vm.stats ?? []);
 
   // coalesced events
   $('events').replaceChildren(...vm.events.map(e => {

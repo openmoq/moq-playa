@@ -86,3 +86,39 @@ describe('clickable list rows', () => {
     expect(t.actions).toEqual([{ kind: 'switch', sourceId: 'source', runId: 'new' }]);
   });
 });
+
+
+describe('origin search labels', () => {
+  const source = readFileSync(new URL('./panel.js', import.meta.url), 'utf8');
+  const rule = source.slice(source.indexOf('const ATTACH ='), source.indexOf('// ── Probe strip'));
+  const label = (outer: unknown, connected = true) => runInNewContext(`${rule}\nhostLabel()`, {
+    viewPort: connected ? {} : null, ownerLost: false, host: outer ? { outer } : null, denied: null, vm: null,
+  });
+  const attach = { text: 'Attach to page', enabled: true, action: 'attach', live: false };
+  it('disables attachment and keeps a line while the origin is unknown', () => {
+    for (const outer of [null, { stage: 'idle', origin: null }, { stage: 'ready', origin: null, detail: 'the page navigated' }]) {
+      expect(label(outer)).toEqual({ text: 'Attaching…', enabled: false, action: null, live: false, line: 'looking for page origin…' });
+    }
+  });
+  it('keeps the settled origin and permission labels', () => {
+    for (const origin of ['http://example.test', 'https://example.test']) {
+      for (const granted of [null, true, false]) {
+        const line = granted === true ? `ready · ${origin} is granted · press Attach`
+          : granted === false ? `not attached · Attach asks Chrome for access to ${origin}` : `ready · ${origin}`;
+        expect(label({ stage: 'ready', origin, granted })).toEqual({ ...attach, line });
+      }
+    }
+    for (const stage of ['unsupported', 'unsupported-origin']) {
+      expect(label({ stage, origin: null, detail: 'unavailable' })).toEqual({ text: 'Attach unavailable', enabled: false, action: null, live: false, line: 'attach unavailable · unavailable' });
+    }
+    expect(label(null, false)).toEqual({ text: 'Exposure off', enabled: false, action: null, live: false, line: null });
+  });
+  it('keeps settled mismatch results and shows restarted discovery', () => {
+    expect(label({ stage: 'ready', origin: 'https://example.test', detail: 'the page navigated' }))
+      .toEqual({ ...attach, line: 'ready · https://example.test · the page navigated' });
+    expect(label({ stage: 'origin-mismatch', origin: 'https://example.test', detail: 'attach again' }))
+      .toEqual({ ...attach, line: 'not attached · attach again' });
+    expect(label({ stage: 'origin-mismatch', searching: true, origin: 'https://example.test', detail: 'discovery restarted' }))
+      .toEqual({ text: 'Attaching…', enabled: false, action: null, live: false, line: 'looking for page origin…' });
+  });
+});

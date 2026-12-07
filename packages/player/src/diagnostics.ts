@@ -1,5 +1,6 @@
 import type { MoqtConnection } from '@openmoq/webtransport';
 import type { PlayerEventMap } from './events.js';
+import type { VideoPlayoutCounters, AudioOutputLike } from './interfaces.js';
 import type { PlayerStats } from './stats.js';
 import type { PlayerStateValue } from './state.js';
 
@@ -29,6 +30,36 @@ export interface PlayerDiagnosticSubscription {
   readonly mediaType: string;
 }
 export interface PlayerDiagnosticSnapshot {
+  /** Lifetime display totals across outputs; absent until measured. Durations are seconds. */
+  readonly videoPlayout?: VideoPlayoutCounters;
+  /** Current output's context-wide playback statistics, copied on read; absent when unavailable. */
+  readonly audioContextPlaybackStats?: AudioOutputLike['audioContextPlaybackStats'];
+  /** Player lifetime (survives migration) video keyframes submitted to decoders, not decoded, across all frame pipelines.
+   * Absent until a video frame pipeline offers the counter; submission can still fail. */
+  readonly keyframesSubmitted?: number;
+  /** Diagnostics-only report availability: video is selected or previously used by a frame path;
+   * videoBuffer is currently owned; frame, videoFrame and mediaElement persist once used.
+   * videoDrops requires a video frame path or a measured native drop counter, retained after retirement. */
+  readonly playbackPaths?: {
+    readonly video: boolean;
+    readonly videoBuffer: boolean;
+    readonly frame: boolean;
+    readonly videoFrame: boolean;
+    readonly mediaElement: boolean;
+    readonly videoDrops: boolean;
+  };
+  /** Output-owned player lifetime (survives migration) totals accumulated across replacements; absent until offered.
+   * Durations are milliseconds of context time; source silence can also cause run-dry. */
+  readonly audioPlayout?: Pick<AudioOutputLike, 'runDryCount' | 'runDrySilenceMs' | 'scheduledDurationMs'>;
+  /** Jitter in milliseconds, measured per frame, keyed by feeding subscription independently of consumed Group.
+   * Restarts whenever the player resets the frame pipeline (seek, resume after pause, stall recovery,
+   * decode-error recovery, track restart) and when a timing source is installed.
+   * Continues across quality switches and session handovers, so a new feeding subscription can carry earlier samples.
+   * Absent without a measured live owner; includes audio when it has a frame pipeline. */
+  readonly pipelineJitter?: readonly (Pick<PlayerDiagnosticSubscription, 'connection' | 'requestId'>
+    & { readonly jitterEmaMs: number; readonly jitterVarMs: number })[];
+  /** Consuming live frame subscription and Group; absent without a known position and owner. */
+  readonly currentVideoGroup?: { readonly connection: MoqtConnection; readonly requestId: bigint; readonly groupId: bigint };
   readonly mediaStages?: { readonly evidenceLossCount: number; readonly unobservableAppendCount: number; readonly unattributedInputCount: number;
     readonly decodedVideoCount?: number | null; readonly decodedAudioCount?: number | null;
     readonly unobservableVideoCount?: number; readonly unobservableAudioCount?: number;
@@ -57,3 +88,6 @@ export interface PlayerDiagnosticFacade {
   /** The same engine for every access; facade and engine represent one source. */
   readonly diagnosticSource: PlayerDiagnosticSource;
 }
+
+/** @internal Single optional report capture; called before teardown, never a public observer. */
+export const diagnosticTeardown = new WeakMap<object, () => void>();

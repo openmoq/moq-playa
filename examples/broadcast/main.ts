@@ -1,3 +1,5 @@
+import { createConnectionStatsSource } from '@openmoq/webtransport/stats';
+import { broadcastStatsOptions, formatPublisherStats } from '../shared/publisher-stats.js';
 /**
  * Broadcast example — publish camera/screen to a MoQ relay.
  *
@@ -112,6 +114,8 @@ const locVersion = locParam === '1' ? 1 : locParam === '5' ? 5 : 4;
 
 const preview = document.getElementById('preview') as HTMLVideoElement;
 const statusEl = document.getElementById('status')!;
+const statsEl = document.getElementById('publish-stats')!;
+statsEl.textContent = formatPublisherStats(new Map());
 const viewerCard = document.getElementById('viewer-card')!;
 const shareBtn = document.getElementById('share-btn')!;
 const shareBackdrop = document.getElementById('share-backdrop')!;
@@ -348,6 +352,16 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
         onSessionClosed: () => { if (currentAttempt === attempt) void stopBroadcast(); },
       }), (sess) => sess.shutdown());
 
+      const stats = createConnectionStatsSource(conn, broadcastStatsOptions(namespace.split('/'), {
+        catalog: () => session.publishedCatalog, publisher: session.publisher, capture: capture!, video: videoEncoder!, audio: audioEncoder,
+      }));
+      const timer = setInterval(() => {
+        void stats.getStats().then(report => {
+          if (currentAttempt === attempt) statsEl.textContent = formatPublisherStats(report);
+        }).catch(() => { if (currentAttempt === attempt) statsEl.textContent = formatPublisherStats(new Map()); });
+      }, 1000);
+      ctx.onCancel(() => clearInterval(timer));
+
       // No await between connect resolution and these assignments — nothing
       // can be missed. Handlers reference only this attempt's session.
       conn.onClose = (error, reason) => {
@@ -465,6 +479,7 @@ async function stopBroadcast(): Promise<void> {
 }
 
 function resetBroadcastUi(): void {
+  statsEl.textContent = formatPublisherStats(new Map());
   preview.srcObject = null;
   statusEl.textContent = 'Ready';
   liveBadge.classList.remove('visible');

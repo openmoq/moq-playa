@@ -13,16 +13,16 @@ import type { MoqtPlayerConfig } from './config.js';
 import { MseMediaSource } from '../../browser/src/mse-adapter.js';
 import { CmafAssembler } from '../../browser/src/cmaf-assembler.js';
 import { MoqtConnection } from '@openmoq/webtransport';
-import { MessageParam, RequestError, decodeFillParameters, varint, type MoqtObject } from '@openmoq/transport';
+import { locationEncodingLength, writeLocation, ObjectStatus, MessageParam, RequestError, decodeFillParameters, varint, type MoqtObject } from '@openmoq/transport';
 import { createLoopback } from '../../webtransport/src/testkit/loopback.js';
 import { buildInit, buildChunk, SYNC_FLAGS, NON_SYNC_FLAGS } from '../../locmaf/test-support/cmaf.js';
 import { parseLocmafTrackContext, readCmafChunkSamples } from '@openmoq/locmaf';
-import type { CatalogTrack } from '@openmoq/msf';
+import type { CatalogState, CatalogTrack } from '@openmoq/msf';
 import type { MediaAppendObservation } from './interfaces.js';
 import { createMediaDiagnostics } from './media-diagnostics.js';
 import { MockMediaSource, MockVideoElement, makeTimeRanges } from '../../browser/test-support/mse-native.js';
 
-type Draft = 18 | 22;
+type Draft = 16 | 18 | 22;
 type Track = 'video' | 'nextVideo' | 'audio';
 type Loc = { group: bigint; object: bigint };
 type Cached = { group: bigint; object: bigint; subgroup: bigint; payload: Uint8Array };
@@ -71,7 +71,7 @@ function identify(bytes: Uint8Array): { track: Track | string; group: bigint; ob
  *  published after acceptance; history only via Joining FETCH (18) / fill (22) from the cache. One retained subgroup stream
  *  per (track, group), FIN'd only when the test closes the group; FETCH output keeps the original subgroup identity (0). */
 function publisherOn(server: MoqtConnection, serverTransport: { uniOut: Array<{ written: Uint8Array[]; faults: { resetAfterBytes?: number } }> },
-  requests: Array<{ id: bigint; name: string; parameters?: ReadonlyMap<bigint, readonly unknown[]> }>) {
+  requests: Array<{ id: bigint; name: string; parameters?: ReadonlyMap<bigint, readonly unknown[]> }>, groupMs = GROUP_MS) {
   const cache: Record<Track, Cached[]> = { video: [], nextVideo: [], audio: [] };
   const subscribed = new Set<Track>();
   const streams = new Map<string, bigint>();
@@ -83,7 +83,7 @@ function publisherOn(server: MoqtConnection, serverTransport: { uniOut: Array<{ 
   const requestOf = (name: Track) => requests.filter(r => r.name === name).at(-1); // the latest request when a track is subscribed again
   server.setLargestLocationProvider(id => { const name = requests.find(r => r.id === id)?.name as Track | undefined; return name ? largestOf(name) : null; });
   function make(track: Track, group: bigint, object: bigint, dependent = false): Cached {
-    const payload = buildChunk({ trackId: track === 'audio' ? 2 : 1, bmdt: BigInt(bmdtOf(group, object)),
+    const payload = buildChunk({ trackId: track === 'audio' ? 2 : 1, bmdt: BigInt(Number(group) * groupMs + Number(object) * SAMPLE_MS),
       samples: [{ duration: SAMPLE_MS, size: 4, flags: track === 'audio' || (object === 0n && !dependent) ? SYNC_FLAGS : NON_SYNC_FLAGS }],
       mdat: Uint8Array.of(TRACK_ID[track], Number(group), Number(object), 0xee) });
     return { group, object, subgroup: 0n, payload };
@@ -146,7 +146,9 @@ function publisherOn(server: MoqtConnection, serverTransport: { uniOut: Array<{ 
   async function accept(track: Track) {
     const req = requestOf(track); if (!req) throw new Error(`no ${track} SUBSCRIBE to accept`);
     const largest = largestOf(track);
-    await server.acceptSubscribe(req.id, ALIAS[track], largest ? { parameters: new Map([[MessageParam.LARGEST_OBJECT, [largest]]]) } : undefined);
+    const legacy = largest && server.draftVersion === 16 ? new Uint8Array(locationEncodingLength(largest)) : null;
+    if (legacy && largest) writeLocation({ group: varint(largest.group), object: varint(largest.object) }, legacy, 0);
+    await server.acceptSubscribe(req.id, ALIAS[track], largest ? { parameters: new Map([[MessageParam.LARGEST_OBJECT, [legacy ?? largest]]]) } : undefined);
     subscribed.add(track); await settle(); return req;
   }
   return { cache, fetches, served, resolved, largestOf, publish, publishGroup, answerFill, requestOf, accept,
@@ -163,7 +165,7 @@ interface Terminal { track: string; group: bigint; object: bigint; bmdt: number;
  *  before `updateend`; `error`+`updateend` is 'failed'; `updateend` alone (abort) is 'unproven'. */
 interface Modeled { track: string; group: bigint; object: bigint; bmdt: number; state: 'appended' | 'failed' | 'unproven' }
 
-async function fixture(draft: Draft, options: { transform?: MoqtPlayerConfig['objectTransform']; controlledClock?: boolean; subscriptionFilter?: MoqtPlayerConfig['subscriptionFilter']; finiteTarget?: boolean; noSwitchRecovery?: boolean;
+async function fixture(draft: Draft, options: { targetCodec?: string; upperRung?: boolean; warmDownshift?: boolean; groupMs?: number; transform?: MoqtPlayerConfig['objectTransform']; controlledClock?: boolean; subscriptionFilter?: MoqtPlayerConfig['subscriptionFilter']; finiteTarget?: boolean; noSwitchRecovery?: boolean;
   /** Runs inside the media source's reserveSwitchRecovery, after the real reservation was made. */
   duringReserve?: () => void } = {}) {
   // Boundary arms need the player's own clock to cross the head's finite-prefix deadline; performance.now is not faked by vitest's
@@ -186,7 +188,7 @@ async function fixture(draft: Draft, options: { transform?: MoqtPlayerConfig['ob
   await Promise.all([client.connect(a, { maxRequestId: varint(1000) }), server.connect(b, { maxRequestId: varint(1000) })]);
   const requests: Array<{ id: bigint; name: string; parameters?: ReadonlyMap<bigint, readonly unknown[]> }> = [];
   server.onSubscribe = (id, _ns, name, parameters) => { requests.push({ id, name: dec.decode(name), ...(parameters ? { parameters } : {}) }); };
-  const pub = publisherOn(server, b as unknown as Parameters<typeof publisherOn>[1], requests);
+  const pub = publisherOn(server, b as unknown as Parameters<typeof publisherOn>[1], requests, options.groupMs);
   const video = new MockVideoElement(), adapter = new MseMediaSource(video as unknown as HTMLVideoElement, { maxAheadSec: Infinity });
   // Submission class: what the player handed the adapter, identified from the bytes it handed over.
   const submissions: Submission[] = [];
@@ -252,13 +254,14 @@ async function fixture(draft: Draft, options: { transform?: MoqtPlayerConfig['ob
     };
   }
   native.open();
-  const cmaf = (name: Track, bitrate: number): CatalogTrack => ({ name, namespace: 'review/picture', role: 'video', packaging: 'cmaf', codec: 'avc1.640028', isLive: !(options.finiteTarget === true && name === 'nextVideo'),
+  const cmaf = (name: string, bitrate: number): CatalogTrack => ({ name, namespace: 'review/picture', role: 'video', packaging: 'cmaf', codec: name === 'nextVideo' ? options.targetCodec ?? 'avc1.640028' : 'avc1.640028', isLive: !(options.finiteTarget === true && name === 'nextVideo'),
     initData: Buffer.from(INIT).toString('base64'), altGroup: 1, renderGroup: 1, bitrate });
   const player = new MoqtPlayer({ url: 'https://review.invalid/live', namespace: ['review', 'picture'], draftVersion: draft,
     objectTransform: transform, ...(options.controlledClock ? { clock } : {}),
     ...(options.subscriptionFilter ? { subscriptionFilter: options.subscriptionFilter } : {}),
-    connection: client, createTransport: async () => a, cmafBootstrapTimeoutMs: 0, reconnectAttempts: 0, autoQuality: false, startLevel: 'lowest',
-    catalog: { tracks: [cmaf('video', 100), cmaf('nextVideo', 200), { name: 'audio', namespace: 'review/picture', role: 'audio', packaging: 'cmaf',
+    connection: client, createTransport: async () => a, cmafBootstrapTimeoutMs: 0, reconnectAttempts: 0, autoQuality: false, startLevel: options.upperRung ? 1 : options.warmDownshift ? 0 : 'lowest',
+    ...(options.warmDownshift ? { livenessTimeoutMs: 0 } : {}),
+    catalog: { tracks: [...(options.upperRung ? [cmaf('upperVideo', 600)] : []), cmaf('video', options.warmDownshift ? 300 : 100), cmaf('nextVideo', 200), { name: 'audio', namespace: 'review/picture', role: 'audio', packaging: 'cmaf',
       codec: 'mp4a.40.2', isLive: true, renderGroup: 1, samplerate: 48000, channelConfig: '2', initData: Buffer.from(AUDIO_INIT).toString('base64') } satisfies CatalogTrack] },
     createMediaSource: () => adapter, createCmafAssembler: options => new CmafAssembler(options) });
   const errors: string[] = []; player.on('error', event => { errors.push(event.error.message); });
@@ -751,4 +754,529 @@ describe.each([18, 22] as const)('audio append hold behind an open older group, 
       expect(f.fatal).toEqual([]);
     } finally { await f.destroy(); }
   });
+});
+
+
+describe.each([18, 22] as const)('accepted automatic live target across timeout, draft %s', draft => {
+  it('keeps the accepted subscription without reporting an intermediate failure', async () => {
+    const f = await fixture(draft, { controlledClock: true, warmDownshift: true });
+    try {
+      await playOldPartial(f);
+      f.pub.setMode('refuse');
+      await f.pub.publishGroup('nextVideo', 3n);
+      await f.pub.publishGroup('nextVideo', 4n);
+      f.player.setAutoQuality(true);
+      // Empty coverage makes the ordinary evaluation select the same target again.
+      vi.spyOn(f.adapter, 'getBufferAheadUs').mockReturnValue(0);
+      await f.player.selectVideoTrack('nextVideo', 'bandwidth', 'downshift');
+      await settle();
+      const target = await f.pub.accept('nextVideo');
+      if (draft === 22) await f.pub.answerFill('nextVideo');
+      await f.advance(3_001);
+      expect(f.unsubscribed.filter(entry => entry.id === target.id)).toHaveLength(0);
+      expect(f.events.filter(event => event.startsWith('quality_switch_failed'))).toEqual([]);
+      expect(f.errors).toEqual([]);
+      expect(f.requests.filter(request => request.name === 'nextVideo')).toHaveLength(1);
+    } finally { await f.destroy(); }
+  });
+});
+
+
+describe.each([16, 18, 22] as const)('live downshift adoption, draft %s', draft => {
+  async function waiting(reason = 'bandwidth', accept = true, upperRung = false, targetCodec?: string) {
+    const f = await fixture(draft, { controlledClock: true, warmDownshift: true, groupMs: 6_000, upperRung, ...(targetCodec ? { targetCodec } : {}) });
+    vi.spyOn(performance, 'now').mockImplementation(() => f.now() / 1000);
+    f.player.play();
+    // Drive deadlines explicitly; a yielded turn evaluates synchronously.
+    (f.player as unknown as { stopTicking(): void }).stopTicking();
+    await f.pub.publish('video', 1n, 0n);
+    await f.pub.publish('audio', 1n, 0n);
+    await f.pub.publish('nextVideo', 1n, 0n);
+    await f.pub.publish('nextVideo', 1n, 1n);
+    await f.pub.publish('nextVideo', 1n, 2n);
+    f.pub.setMode('refuse');
+    vi.spyOn(f.adapter, 'getBufferAheadUs').mockReturnValue(0);
+    // The modeled element has started; the test controls only its later buffer depth.
+    vi.spyOn(f.adapter, 'isStartupPending').mockReturnValue(false);
+    f.player.setAutoQuality(true);
+    await f.player.selectVideoTrack('nextVideo', reason, 'downshift');
+    await settle();
+    const target = accept ? await f.pub.accept('nextVideo') : f.pub.requestOf('nextVideo')!;
+    if (accept && draft === 22) await f.pub.answerFill('nextVideo');
+    await f.advance(20);
+    return { f, target };
+  }
+
+  it.each(['automatic', 'manual'] as const)('lands through %s selection with one subscription and one commit', async adoption => {
+    const { f, target } = await waiting();
+    try {
+      const reasons: string[] = [];
+      f.player.on('quality_switched', event => reasons.push(event.reason));
+      const count = f.player.stats.qualitySwitchCount;
+      const history = f.pub.fetches.length;
+      await f.advance(3_001);
+      expect(f.unsubscribed.filter(entry => entry.id === target.id)).toHaveLength(0);
+      if (adoption === 'manual') await f.player.selectVideoTrack('nextVideo');
+      // The original Group lasts six seconds; its dependent tail cannot land a switch.
+      await f.pub.publish('nextVideo', 1n, 7n);
+      expect(f.events.filter(event => event.startsWith('quality_switched'))).toHaveLength(0);
+      await f.advance(2_000);
+      await f.pub.publish('nextVideo', 2n, 0n);
+      await settle();
+      expect(f.events.filter(event => event.startsWith('quality_switched'))).toHaveLength(1);
+      expect(f.player.stats.qualitySwitchCount).toBe(count + 1);
+      expect(reasons).toEqual([adoption === 'manual' ? 'manual' : 'bandwidth']);
+      expect(f.requests.filter(request => request.name === 'nextVideo')).toHaveLength(1);
+      expect(f.pub.fetches).toHaveLength(history);
+      expect(f.events.filter(event => event.startsWith('quality_switch_failed'))).toEqual([]);
+      expect(f.errors).toEqual([]);
+    } finally { await f.destroy(); }
+  });
+
+  it.each(['pause', 'destroy', 'other track', 'cap', 'seek', 'select media', 'publish done', 'request error', 'gap', 'goaway', 'starvation', 'migration'] as const)('retires the reused target on %s', async ending => {
+    const { f, target } = await waiting();
+    try {
+      await f.advance(3_001);
+      expect(f.unsubscribed.filter(entry => entry.id === target.id)).toHaveLength(0);
+      if (ending === 'pause') f.player.pause();
+      if (ending === 'destroy') await f.player.destroy();
+      if (ending === 'other track') await f.player.selectVideoTrack('video');
+      if (ending === 'cap') { await f.advance(3_001); await f.advance(3_001); await f.advance(1_001); }
+      if (['seek', 'select media', 'gap', 'migration'].includes(ending)) {
+        vi.mocked(f.adapter.getBufferAheadUs).mockReturnValue(2_000_000);
+        await f.advance(3_001);
+      }
+      if (ending === 'migration') {
+        const next = new MoqtConnection(draft);
+        vi.spyOn(next, 'connect').mockRejectedValue(new Error('replacement unavailable'));
+        await expect(f.player.migrate(next)).rejects.toThrow('replacement unavailable');
+      }
+      if (ending === 'seek') await expect(f.player.seek(0)).rejects.toThrow('no media timeline loaded');
+      if (ending === 'select media') await f.player.selectMedia({ videoTrack: { name: 'video' } });
+      // Terminal controls below enter at the decoded callback; this does not model transport drain ordering.
+      if (ending === 'publish done') {
+        f.client.onMessage?.({ type: 'PUBLISH_DONE', requestId: varint(target.id), statusCode: varint(0), streamCount: varint(0), errorReason: 'ended' });
+        await settle();
+      }
+      if (ending === 'request error') {
+        // Inject an accepted request's terminal at the decoded control boundary.
+        f.client.onMessage?.({ type: 'REQUEST_ERROR', requestId: varint(target.id), errorCode: varint(0), retryInterval: varint(0), errorReason: 'ended' });
+        await settle();
+        await f.player.selectVideoTrack('nextVideo', 'bandwidth', 'downshift');
+        expect(f.requests.filter(request => request.name === 'nextVideo')).toHaveLength(1);
+      }
+      if (ending === 'gap') {
+        vi.spyOn(f.adapter, 'tryRecoverBufferedGap').mockReturnValue(true);
+        f.adapter.onError?.(Object.assign(new Error('missing media'), { name: 'MediaGapUnrecoverableError' }));
+      }
+      if (ending === 'goaway') { await f.server.sendGoaway({ newSessionUri: '', requestId: 100n, timeout: 0n }); await settle(); await f.advance(3_001); }
+      if (ending === 'starvation') {
+        const refresh = vi.spyOn(f.client, 'requestUpdate');
+        // Inject the monitor's incident while retaining the real recovery subscription machinery.
+        const monitor = f.player as unknown as { handleTrackStarvation(track: { requestId: bigint; trackAlias: bigint; trackName: string; mediaType: 'video' }, starved: number, healthy: number): Promise<void> };
+        void monitor.handleTrackStarvation({ requestId: f.oldRequest.id, trackAlias: ALIAS.video, trackName: 'video', mediaType: 'video' }, 3_000, 0);
+        await settle();
+        await f.advance(3_001);
+        expect(refresh).toHaveBeenCalled();
+      }
+      expect(f.unsubscribed.filter(entry => entry.id === target.id)).toHaveLength(ending === 'request error' || ending === 'publish done' ? 0 : 1);
+      expect(f.events.filter(event => event.startsWith('quality_switch_failed'))).toHaveLength(ending === 'cap' ? 1 : 0);
+      expect(f.errors).toHaveLength(ending === 'cap' ? 1 : 0);
+      if (ending === 'cap') {
+        vi.mocked(f.adapter.getBufferAheadUs).mockReturnValue(0);
+        await f.advance(17);
+        f.player.tick();
+        await settle();
+        expect(f.requests.filter(request => request.name === 'nextVideo')).toHaveLength(1);
+        await f.advance(1_001);
+        f.player.tick();
+        await settle();
+        expect(f.requests.filter(request => request.name === 'nextVideo')).toHaveLength(2);
+      }
+    } finally { await f.destroy(); }
+  });
+  it('lands inside the first deadline', async () => {
+    const { f } = await waiting();
+    try {
+      await f.advance(1_500);
+      await expect(f.player.selectMedia({ videoTrack: { name: 'video' } })).rejects.toThrow('busy');
+      await f.pub.publish('nextVideo', 2n, 0n);
+      expect(f.events.filter(event => event.startsWith('quality_switched'))).toHaveLength(1);
+      expect(f.errors).toEqual([]);
+    } finally { await f.destroy(); }
+  });
+
+  it('releases deferred outgoing starvation at the first deadline', async () => {
+    const { f, target } = await waiting();
+    const refresh = vi.spyOn(f.client, 'requestUpdate');
+    try {
+      const monitor = f.player as unknown as { handleTrackStarvation(track: { requestId: bigint; trackAlias: bigint; trackName: string; mediaType: 'video' }, starved: number, healthy: number): Promise<void> };
+      await monitor.handleTrackStarvation({ requestId: f.oldRequest.id, trackAlias: ALIAS.video, trackName: 'video', mediaType: 'video' }, 1_000, 0);
+      expect(f.requests.filter(request => request.name === 'video')).toHaveLength(1);
+      await f.advance(3_001);
+      expect(refresh).toHaveBeenCalled();
+      expect(f.unsubscribed.filter(entry => entry.id === target.id)).toHaveLength(1);
+      expect(f.events.filter(event => event.startsWith('quality_switch_failed'))).toEqual([]);
+    } finally { await f.destroy(); }
+  });
+
+  it('retires the lower target when an automatic upshift chooses another rung', async () => {
+    const { f, target } = await waiting('bandwidth', true, true);
+    try {
+      await f.advance(3_001);
+      expect(f.unsubscribed.filter(entry => entry.id === target.id)).toHaveLength(0);
+      await f.player.selectVideoTrack('upperVideo', 'bandwidth', 'upshift');
+      expect(f.unsubscribed.filter(entry => entry.id === target.id)).toHaveLength(1);
+      expect(f.requests.filter(request => request.name === 'upperVideo')).toHaveLength(1);
+      expect(f.events.filter(event => event.startsWith('quality_switch_failed'))).toEqual([]);
+    } finally { await f.destroy(); }
+  });
+
+  it.each(['manual', 'unanswered'] as const)('%s attempts retain the ordinary timeout', async mode => {
+    const { f, target } = await waiting(mode === 'manual' ? 'manual' : 'bandwidth', mode !== 'unanswered');
+    try {
+      await f.advance(3_001);
+      expect(f.unsubscribed.filter(entry => entry.id === target.id)).toHaveLength(1);
+      expect(f.events.filter(event => event.startsWith('quality_switch_failed'))).toHaveLength(1);
+      expect(f.errors).toHaveLength(1);
+    } finally { await f.destroy(); }
+  });
+
+  it('keeps the original cap across repeated adoptions', async () => {
+    const { f, target } = await waiting();
+    try {
+      for (let turn = 0; turn < 3; turn++) {
+        await f.advance(3_001);
+        expect(f.unsubscribed.filter(entry => entry.id === target.id)).toHaveLength(0);
+        await f.player.selectVideoTrack('nextVideo', 'bandwidth', 'downshift');
+      }
+      expect(f.events.filter(event => event.startsWith('quality_switch_failed'))).toHaveLength(0);
+      await f.advance(1_001);
+      expect(f.unsubscribed.filter(entry => entry.id === target.id)).toHaveLength(1);
+      expect(f.events.filter(event => event.startsWith('quality_switch_failed'))).toHaveLength(1);
+      expect(f.errors).toHaveLength(1);
+      expect(f.requests.filter(request => request.name === 'nextVideo')).toHaveLength(1);
+    } finally { await f.destroy(); }
+  });
+
+  it('retires an adopted target when playback pauses', async () => {
+    const { f, target } = await waiting();
+    try {
+      await f.advance(3_001);
+      expect(f.unsubscribed.filter(entry => entry.id === target.id)).toHaveLength(0);
+      await f.player.selectVideoTrack('nextVideo', 'bandwidth', 'downshift');
+      f.player.pause();
+      expect(f.unsubscribed.filter(entry => entry.id === target.id)).toHaveLength(1);
+      expect(f.events.filter(event => event.startsWith('quality_switch_failed'))).toEqual([]);
+      expect(f.errors).toEqual([]);
+    } finally { await f.destroy(); }
+  });
+
+  it('makes a first-turn manual join an ordinary manual switch', async () => {
+    const { f } = await waiting();
+    try {
+      const reasons: string[] = [];
+      f.player.on('quality_switched', event => reasons.push(event.reason));
+      await f.player.selectVideoTrack('nextVideo');
+      await f.advance(1_500);
+      await f.pub.publish('nextVideo', 2n, 0n);
+      expect(reasons).toEqual(['manual']);
+      expect(f.errors).toEqual([]);
+    } finally { await f.destroy(); }
+  });
+
+  // Narrow setup access for catalog publication and otherwise inaccessible busy states.
+  type AdmissionState = {
+    _catalogState: CatalogState; adoptUpdatedCatalog(state: CatalogState): void;
+    switchInProgress: boolean; pendingRetypes: Map<string, unknown>;
+    lastAbrSwitchFailureUs: number; lastAbrDownshiftUs: number;
+    bufferAbrController: { evaluate(input: unknown): { action: 'hold' | 'upshift' | 'downshift' } };
+  };
+
+  it('falls through to a fresh request when the catalog prevents re-adoption', async () => {
+    const { f, target } = await waiting();
+    const state = f.player as unknown as AdmissionState;
+    const select = f.player.selectVideoTrack.bind(f.player);
+    const subscribe = vi.spyOn(f.client, 'subscribe');
+    let replaced = false;
+    vi.spyOn(f.player, 'selectVideoTrack').mockImplementation((...args) => {
+      if (!replaced) {
+        replaced = true;
+        state.adoptUpdatedCatalog(structuredClone(state._catalogState));
+      }
+      return select(...args);
+    });
+    try {
+      await f.advance(3_001);
+      expect(replaced).toBe(true);
+      expect(subscribe.mock.calls.filter(([, name]) => dec.decode(name) === 'nextVideo')).toHaveLength(1);
+      expect(f.events.filter(e => e.startsWith('quality_switching'))).toHaveLength(2);
+      expect(f.unsubscribed.filter(e => e.id === target.id)).toHaveLength(1);
+    } finally { await f.destroy(); }
+  });
+
+  it.each(['healthy', 'gap', 'starvation', 'selection', 'migration', 'unavailable', 'upshift hold', 'recovery'] as const)(
+    'does not resurrect a held decision after %s', async ending => {
+      const { f, target } = await waiting(ending === 'recovery' ? 'recovery' : 'bandwidth', true, false, 'avc1.42001e');
+      let release!: () => void;
+      const retype = vi.spyOn(f.adapter, 'changeType').mockImplementation(() => new Promise<void>(resolve => { release = resolve; }));
+      try {
+        vi.mocked(f.adapter.getBufferAheadUs).mockReturnValue(2_000_000);
+        await f.advance(3_001);
+        if (ending === 'unavailable') vi.mocked(f.adapter.isStartupPending).mockReturnValue(true);
+        if (ending === 'upshift hold') {
+          vi.mocked(f.adapter.getBufferAheadUs).mockReturnValue(30_000_000);
+          const state = f.player as unknown as AdmissionState;
+          state.lastAbrDownshiftUs = f.now();
+          vi.spyOn(state.bufferAbrController, 'evaluate').mockReturnValue({ action: 'upshift' });
+        }
+        f.player.tick();
+        if (ending === 'upshift hold') expect((f.player as unknown as AdmissionState).bufferAbrController.evaluate).toHaveBeenCalledTimes(1);
+        // Model an already-in-flight Group start after local cancellation.
+        f.pub.stop('nextVideo');
+        await f.pub.publish('nextVideo', 2n, 0n);
+        f.client.onObject?.(9900n, { kind: 'data', trackAlias: varint(ALIAS.nextVideo), groupId: varint(2),
+          subgroupId: varint(0), objectId: varint(0), publisherPriority: 128, payload: f.pub.cache.nextVideo.at(-1)!.payload });
+        await settle();
+        if (ending === 'gap') {
+          const recover = vi.spyOn(f.adapter, 'tryRecoverBufferedGap').mockReturnValue(true);
+          f.adapter.onError?.(Object.assign(new Error('missing media'), { name: 'MediaGapUnrecoverableError' }));
+          expect(recover).toHaveBeenCalledTimes(1);
+          expect(f.fatal).toEqual([]);
+        } else if (ending === 'starvation') {
+          const refresh = vi.spyOn(f.client, 'requestUpdate');
+          const monitor = f.player as unknown as { handleTrackStarvation(track: { requestId: bigint; trackAlias: bigint; trackName: string; mediaType: 'video' }, starved: number, healthy: number): Promise<void> };
+          void monitor.handleTrackStarvation({ requestId: f.oldRequest.id, trackAlias: ALIAS.video, trackName: 'video', mediaType: 'video' }, 3_000, 0);
+          await settle();
+          expect(refresh.mock.calls.filter(([id]) => id === f.oldRequest.id)).toHaveLength(1);
+        } else if (ending === 'selection') {
+          await f.player.selectMedia({ videoTrack: { name: 'video' } });
+        } else if (ending === 'migration') {
+          const next = new MoqtConnection(draft);
+          vi.spyOn(next, 'connect').mockRejectedValue(new Error('replacement unavailable'));
+          await expect(f.player.migrate(next)).rejects.toThrow('replacement unavailable');
+        }
+        expect(retype).not.toHaveBeenCalled();
+        expect(f.events.filter(event => event.startsWith('quality_switched'))).toHaveLength(0);
+        expect(f.unsubscribed.filter(entry => entry.id === target.id)).toHaveLength(1);
+      } finally { release?.(); await settle(); await f.destroy(); }
+    });
+
+  it('gives a late automatic retype its ordinary committing deadline', async () => {
+    const { f } = await waiting('bandwidth', true, false, 'avc1.42001e');
+    let release!: () => void;
+    const retype = vi.spyOn(f.adapter, 'changeType').mockImplementation(() => new Promise<void>(resolve => { release = resolve; }));
+    try {
+      await f.advance(3_001);
+      await f.advance(3_001);
+      await f.advance(3_001);
+      await f.advance(850);
+      await f.player.selectVideoTrack('nextVideo', 'bandwidth', 'downshift');
+      await f.pub.publish('nextVideo', 2n, 0n);
+      expect(retype).toHaveBeenCalledTimes(1);
+      await f.advance(300);
+      expect(f.fatal).toEqual([]);
+      release(); await settle();
+      expect(f.events.filter(event => event.startsWith('quality_switched'))).toHaveLength(1);
+    } finally { release?.(); await settle(); await f.destroy(); }
+  });
+
+  it('a manual join keeps ordinary timeout and pause behavior', async () => {
+    const { f, target } = await waiting();
+    const state = f.player as unknown as AdmissionState;
+    try {
+      await f.advance(3_001);
+      await f.advance(3_001);
+      await f.advance(3_001);
+      await f.advance(850);
+      await f.player.selectVideoTrack('nextVideo');
+      const hold = state.lastAbrSwitchFailureUs;
+      f.player.pause();
+      expect(f.unsubscribed.filter(entry => entry.id === target.id)).toHaveLength(0);
+      await f.advance(500);
+      expect(f.unsubscribed.filter(entry => entry.id === target.id)).toHaveLength(0);
+      await f.advance(2_501);
+      expect(f.unsubscribed.filter(entry => entry.id === target.id)).toHaveLength(1);
+      expect(f.events.filter(event => event.startsWith('quality_switch_failed'))).toHaveLength(1);
+      expect(f.errors).toHaveLength(1);
+      expect(state.lastAbrSwitchFailureUs).toBe(hold);
+    } finally { await f.destroy(); }
+  });
+
+  it.each(['REQUEST_ERROR', 'PUBLISH_DONE'] as const)('sends no unsubscribe after an adopted target ends with %s', async terminal => {
+    const { f, target } = await waiting();
+    try {
+      await f.advance(3_001);
+      await f.player.selectVideoTrack('nextVideo', 'bandwidth', 'downshift');
+      f.client.onMessage?.(terminal === 'REQUEST_ERROR'
+        ? { type: 'REQUEST_ERROR', requestId: varint(target.id), errorCode: varint(0), retryInterval: varint(0), errorReason: 'ended' }
+        : { type: 'PUBLISH_DONE', requestId: varint(target.id), statusCode: varint(0), streamCount: varint(0), errorReason: 'ended' });
+      await f.advance(10_001);
+      expect(f.unsubscribed.filter(entry => entry.id === target.id)).toHaveLength(0);
+      expect(f.events.filter(event => event.startsWith('quality_switch_failed'))).toHaveLength(0);
+      expect(f.errors).toEqual([]);
+      await f.player.selectMedia({ videoTrack: { name: 'video' } });
+    } finally { await f.destroy(); }
+  });
+
+  it.each(['stall', 'later stall', 'manual', 'custom'] as const)('admits %s after an unanswered automatic timeout', async action => {
+    const { f, target } = await waiting('bandwidth', false);
+    try {
+      await f.advance(3_001);
+      expect(f.unsubscribed.filter(r => r.id === target.id)).toHaveLength(1);
+      if (action === 'later stall') await f.advance(1_001);
+      if (action === 'manual' || action === 'custom') await f.player.selectVideoTrack('nextVideo', action);
+      else f.adapter.onStall?.(1_000);
+      await settle();
+      expect(f.requests.filter(r => r.name === 'nextVideo')).toHaveLength(2);
+      const replacement = await f.pub.accept('nextVideo');
+      if (draft === 22) await f.pub.answerFill('nextVideo');
+      await f.pub.publish('nextVideo', 2n, 0n);
+      await settle();
+      expect(f.events.filter(e => e.startsWith('quality_switched'))).toHaveLength(1);
+      expect(f.unsubscribed.filter(r => r.id === replacement.id)).toHaveLength(0);
+      expect(f.fatal).toEqual([]);
+    } finally { await f.destroy(); }
+  });
+
+  it.each([false, true])('keeps the running deadline on a late manual join near cap=%s', async nearCap => {
+    const { f, target } = await waiting();
+    try {
+      await f.advance(3_001);
+      if (nearCap) { await f.advance(3_001); await f.advance(3_001); }
+      await f.player.selectVideoTrack('nextVideo', 'bandwidth', 'downshift');
+      await f.advance(nearCap ? 800 : 2_500);
+      await f.player.selectVideoTrack('nextVideo');
+      expect.soft(f.requests.filter(r => r.name === 'nextVideo')).toHaveLength(1);
+      expect.soft(f.unsubscribed.filter(r => r.id === target.id)).toHaveLength(0);
+      await f.advance(350);
+      expect.soft(f.unsubscribed.filter(r => r.id === target.id)).toHaveLength(0);
+      await f.advance(nearCap ? 2_000 : 300);
+      expect.soft(f.unsubscribed.filter(r => r.id === target.id)).toHaveLength(1);
+      const recover = vi.spyOn(f.adapter, 'tryRecoverBufferedGap').mockReturnValue(true);
+      f.adapter.onError?.(Object.assign(new Error('missing media'), { name: 'MediaGapUnrecoverableError' }));
+      expect(f.fatal).toEqual([]);
+      expect(recover).toHaveBeenCalledOnce();
+    } finally { await f.destroy(); }
+  });
+
+  it.each(['buffer', 'lag'] as const)('caps a %s re-adoption without phantom attempt accounting', async trigger => {
+    const { f, target } = await waiting();
+    try {
+      if (trigger === 'lag') await f.advance(3_001);
+      // Isolate the boundary from lag sampling; the paired case exercises the real detector.
+      const state = f.player as unknown as {
+        lastAbrDownshiftUs: number;
+        risingVideoDeliveryLag(): { state: { lastAttemptUs: number }; nowUs: number; excessUs: number } | null;
+        log: { warn(...args: unknown[]): void };
+      };
+      const lag = { lastAttemptUs: 100 };
+      if (trigger === 'lag') vi.spyOn(state, 'risingVideoDeliveryLag').mockReturnValue({ state: lag, nowUs: f.now(), excessUs: 500_000 });
+      const downshiftUs = state.lastAbrDownshiftUs;
+      const warn = vi.spyOn(state.log, 'warn');
+      const subscribe = vi.spyOn(f.client, 'subscribe');
+      vi.mocked(f.adapter.getBufferAheadUs).mockImplementation(() => {
+        vi.mocked(performance.now).mockReturnValue(10_001);
+        return 0;
+      });
+      await f.advance(3_001);
+      expect(state.lastAbrDownshiftUs).toBe(downshiftUs);
+      expect(lag.lastAttemptUs).toBe(100);
+      expect(warn.mock.calls.filter(([message]) => /Video delivery trend|Buffer %.1fs/.test(String(message)))).toHaveLength(0);
+      expect(subscribe).not.toHaveBeenCalled();
+      expect(f.unsubscribed.filter(r => r.id === target.id)).toHaveLength(1);
+      expect(f.events.filter(e => e.startsWith('quality_switch_failed'))).toHaveLength(1);
+      await f.advance(999);
+      f.player.tick();
+      expect(subscribe).not.toHaveBeenCalled();
+    } finally { await f.destroy(); }
+  });
+
+  it('does not revive a withdrawn target when its end of track arrives', async () => {
+    const { f, target } = await waiting();
+    try {
+      vi.mocked(f.adapter.getBufferAheadUs).mockReturnValue(2_000_000);
+      await f.advance(3_001);
+      expect(f.unsubscribed.filter(r => r.id === target.id)).toHaveLength(1);
+      f.client.onObject?.(9900n, { kind: 'gap', trackAlias: varint(ALIAS.nextVideo), groupId: varint(2),
+        subgroupId: varint(0), objectId: varint(0), status: ObjectStatus.END_OF_TRACK });
+      await settle();
+      expect(f.unsubscribed.filter(r => r.id === target.id)).toHaveLength(1);
+      await f.advance(10_001);
+      expect(f.events.filter(e => e.startsWith('quality_switch_failed'))).toHaveLength(0);
+      expect(f.unsubscribed.filter(r => r.id === target.id)).toHaveLength(1);
+      expect(f.errors).toEqual([]);
+    } finally { await f.destroy(); }
+  });
+
+  it.each(['bandwidth', 'recovery'] as const)('a %s target arrival after a hold decision cannot start a turn', async reason => {
+    const { f, target } = await waiting(reason);
+    try {
+      vi.mocked(f.adapter.getBufferAheadUs).mockReturnValue(2_000_000);
+      await f.advance(3_001);
+      if (f.unsubscribed.some(e => e.id === target.id)) f.pub.stop('nextVideo');
+      await f.pub.publish('nextVideo', 2n, 0n);
+      expect(f.events.filter(e => e.startsWith('quality_switched'))).toHaveLength(0);
+      expect(f.unsubscribed.filter(e => e.id === target.id)).toHaveLength(1);
+      expect(f.requests.filter(e => e.name === 'nextVideo')).toHaveLength(1);
+    } finally { await f.destroy(); }
+  });
+
+  it('same-target adoption charges the ordinary lag attempt cooldown', async () => {
+    const { f } = await waiting();
+    try {
+      vi.mocked(f.adapter.getBufferAheadUs).mockReturnValue(2_000_000);
+      await f.pub.publish('video', 1n, 1n);
+      for (let object = 2n; object <= 6n; object++) {
+        await f.advance(600);
+        await f.pub.publish('video', 1n, object);
+      }
+      f.player.tick();
+      await settle();
+      if (f.requests.filter(r => r.name === 'nextVideo').length === 2) {
+        await f.pub.accept('nextVideo');
+        if (draft === 22) await f.pub.answerFill('nextVideo');
+      }
+      // Observe accounting without replacing the real lag detector or its decision.
+      const state = f.player as unknown as {
+        pendingVideoSwitch: unknown; lastAbrDownshiftUs: number;
+        videoDeliveryLag: { lastAttemptUs: number | null } | null;
+      };
+      const attempt = state.videoDeliveryLag?.lastAttemptUs;
+      expect.soft(attempt).toBeGreaterThan(0);
+      expect.soft(state.lastAbrDownshiftUs).toBeGreaterThan(0);
+      for (let object = 7n; object <= 11n; object++) {
+        await f.advance(600);
+        await f.pub.publish('video', 1n, object);
+      }
+      f.player.tick();
+      await settle();
+      expect(state.videoDeliveryLag?.lastAttemptUs).toBe(attempt);
+      await expect(f.player.selectMedia({ videoTrack: { name: 'video' } })).resolves.toBeUndefined();
+      expect(state.pendingVideoSwitch).toBeNull();
+    } finally { await f.destroy(); }
+  });
+
+});
+
+it('resumes across common buffered media while a video switch is still pending', async () => {
+  const f = await fixture(18, { controlledClock: true });
+  try {
+    await playOldPartial(f);
+    await f.pub.publish('video', 3n, 1n); await f.pub.publish('video', 3n, 2n, { closeGroup: true });
+    f.stallAt(4.5);
+    const arm = vi.spyOn(f.adapter, 'setLiveResumePending');
+    const switching = f.player.selectVideoTrack('nextVideo'); switching.catch(() => {});
+    await settle();
+    expect(f.pub.requestOf('nextVideo')).toBeDefined();
+    f.player.pause(); f.player.play();
+    expect.soft(arm).toHaveBeenCalledWith(true); await settle();
+    await f.pub.publishGroup('video', 7n); await f.advance(300);
+    expect(f.video.seekCount).toBe(0); // Audio still ends before the resumed video.
+    await f.pub.publishGroup('audio', 7n); await f.advance(300);
+    expect(f.elementRanges()).toContainEqual([9, 10.5]);
+    expect(f.video.currentTime).toBe(9); expect(f.video.seekCount).toBe(1);
+    expect(f.events.some(event => event.startsWith('quality_switched'))).toBe(false);
+    expect(f.jumps).toEqual([]); expect(f.fatal).toEqual([]);
+  } finally { await f.destroy(); }
 });

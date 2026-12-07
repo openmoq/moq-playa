@@ -19,6 +19,7 @@ export interface PlaybackSample {
   frameTimestampUs?: number;
   nativeDrawTimestampUs?: number;
   nativeDrawTimeMs?: number;
+  nativeDrawAudioTimeUs?: number;
   nativeFrameWidth?: number;
   nativeFrameHeight?: number;
   nativeFrameAtMs?: number;

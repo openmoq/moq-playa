@@ -1,7 +1,8 @@
+import { CanvasRenderer } from '../../browser/src/canvas-renderer.js';
 import { locSeekFixture as fixture } from '../test-support/loc-seek.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flush } from '../../webtransport/src/testkit/loopback.js';
-import { createMediaDiagnostics } from './media-diagnostics.js';
+import { createMediaDiagnostics, createStatsSource } from './media-diagnostics.js';
 import type { MediaStageObservation } from './media-diagnostic-types.js';
 import { encodeLocHeaders, locWireProfileForDraft } from '@openmoq/loc';
 import { PlaybackPipeline, SyncController } from '@openmoq/playback';
@@ -43,6 +44,94 @@ async function sendPreparedAvGroup(f: Awaited<ReturnType<typeof fixture>>, index
 }
 
 describe.each([18, 22] as const)('LOC historical request ownership draft%i', draft => {
+  it('breaks display history on pause and committed seek but not preparation', async () => {
+    const f = await fixture(draft, false, true, { producingOutput: true });
+    const oldBreak = vi.fn(); f.renderer.breakVideoContinuity = oldBreak;
+    const adoptedBreak = vi.spyOn(CanvasRenderer.prototype, 'breakVideoContinuity');
+    try {
+      f.player.pause(); expect(oldBreak).toHaveBeenCalledOnce(); oldBreak.mockClear();
+      await f.player.seek(2000); await flush(128);
+      expect(oldBreak).not.toHaveBeenCalled(); expect(adoptedBreak).not.toHaveBeenCalled();
+      await sendPreparedGroup(f, 0, 2100n);
+      expect(f.seeked).toHaveBeenCalledOnce();
+      expect(oldBreak).toHaveBeenCalled(); expect(adoptedBreak).toHaveBeenCalled();
+    } finally { adoptedBreak.mockRestore(); await f.destroy(); }
+  });
+
+  it('adopts frame seek output when both continuity hooks throw', async () => {
+    const f = await fixture(draft, false, true, { producingOutput: true });
+    const oldBreak = vi.fn(() => { throw new Error('measurement unavailable'); }); f.renderer.breakVideoContinuity = oldBreak;
+    const adoptedBreak = vi.spyOn(CanvasRenderer.prototype, 'breakVideoContinuity').mockImplementation(() => { throw new Error('measurement unavailable'); });
+    try {
+      await f.player.seek(2000); await flush(128);
+      expect(oldBreak).not.toHaveBeenCalled(); expect(adoptedBreak).not.toHaveBeenCalled();
+      await sendPreparedGroup(f, 0, 2100n);
+      expect(f.seeked).toHaveBeenCalledOnce();
+      expect(oldBreak).toHaveBeenCalled(); expect(adoptedBreak).toHaveBeenCalled();
+    } finally { adoptedBreak.mockRestore(); f.renderer.breakVideoContinuity = () => {}; await f.destroy(); }
+  });
+
+  it('counts submitted keyframes once across landed seek replacements', async () => {
+    const f = await fixture(draft, false, true, { producingOutput: true });
+    try {
+      const before = f.player.diagnosticSnapshot().keyframesSubmitted!;
+      expect(before).toBeTypeOf('number');
+      await f.player.seek(2000); await flush(128); await sendPreparedGroup(f, 0, 2100n);
+      expect(f.seeked).toHaveBeenCalledTimes(1);
+      expect(f.player.diagnosticSnapshot().keyframesSubmitted).toBe(before + 1);
+      expect(f.player.diagnosticSnapshot().keyframesSubmitted).toBe(before + 1);
+      await f.player.seek(2200); await flush(128); await sendPreparedGroup(f, 1, 2300n);
+      expect(f.seeked).toHaveBeenCalledTimes(2);
+      expect(f.player.diagnosticSnapshot().keyframesSubmitted).toBe(before + 2);
+      expect(f.player.diagnosticSnapshot().keyframesSubmitted).toBe(before + 2);
+    } finally { await f.destroy(); }
+  });
+
+  it.each([false, true])('retains keyframes from a superseded preparing seek; read while preparing=%s', async readWhilePreparing => {
+    // The modeled decoder accepts input without producing output, so the seek cannot land.
+    const f = await fixture(draft, false, true, { producingOutput: false });
+    try {
+      await f.player.seek(2000); await flush(128); await sendPreparedGroup(f, 0, 2100n);
+      expect(vi.mocked(f.outputs[0]!.decoder.decode).mock.calls.filter(([chunk]) => chunk.type === 'key')).toHaveLength(1);
+      expect(f.seeked).not.toHaveBeenCalled();
+      if (readWhilePreparing) expect(f.player.diagnosticSnapshot().keyframesSubmitted).toBe(1);
+      await f.player.seek(2200); await flush(128);
+      expect(f.seeked).not.toHaveBeenCalled();
+      expect(f.player.diagnosticSnapshot().keyframesSubmitted).toBe(1);
+      expect(f.player.diagnosticSnapshot().keyframesSubmitted).toBe(1);
+    } finally { await f.destroy(); }
+  });
+
+  it('freezes preparing seek keyframes on destroy without a prior read', async () => {
+    const f = await fixture(draft, false, true, { producingOutput: false });
+    const source = createStatsSource(f.player);
+    try {
+      await f.player.seek(2000); await flush(128); await sendPreparedGroup(f, 0, 2100n);
+      expect(vi.mocked(f.outputs[0]!.decoder.decode).mock.calls.filter(([chunk]) => chunk.type === 'key')).toHaveLength(1);
+      expect(f.seeked).not.toHaveBeenCalled();
+      await f.player.destroy();
+      const snapshot = f.player.diagnosticSnapshot().keyframesSubmitted;
+      expect(snapshot).toBe(1);
+      expect((await source.getStats()).get('video-playout')).toMatchObject({ keyframesSubmitted: snapshot });
+      expect((await source.getStats()).get('video-playout')).toMatchObject({ keyframesSubmitted: snapshot });
+    } finally { await f.destroy(); }
+  });
+
+  it.each(['landed', 'failed', 'superseded'] as const)('counts admitted seek outcomes: %s', async outcome => {
+    const f = await fixture(draft, false, true, { producingOutput: true });
+    try {
+      await f.player.seek(2000); await flush(256);
+      if (outcome === 'superseded') { await f.player.seek(2200); await flush(256); }
+      const index = f.fetchIds.length - 1;
+      if (outcome === 'failed') { await f.server.rejectFetch(f.fetchIds[index]!, 3n, 'history unavailable'); await flush(256); }
+      else await sendPreparedGroup(f, index, 2300n);
+      expect(f.seeked).toHaveBeenCalledTimes(outcome === 'failed' ? 0 : 1);
+      expect(f.errors).toHaveLength(outcome === 'failed' ? 1 : 0);
+      expect(f.player.stats).toMatchObject({ seeksStarted: outcome === 'superseded' ? 2 : 1,
+        seeksLanded: outcome === 'failed' ? 0 : 1, seeksFailed: outcome === 'failed' ? 1 : 0 });
+    } finally { await f.destroy(); }
+  });
+
   it.each([false, true])('retrieves a finite snapshot beyond its last indexed Object; audio-only=%s', async audioOnly => {
     const f = await fixture(draft, audioOnly, true, { producingOutput: true, audioOnly, singleTimelineEntry: true });
     const fetch = vi.spyOn(f.client, 'fetch');
@@ -493,6 +582,7 @@ describe.each([18, 22] as const)('LOC resume output continuity draft%i', draft =
       f.player.play(); await flush(128);
       expect(f.player.state).toBe('paused'); expect(f.player.playbackPositionMs).toBe(2100);
       expect(f.errors).toHaveLength(1); expect(f.errors[0]).toMatch(/could not resume/);
+      expect(f.player.stats).toMatchObject({ seeksStarted: 1, seeksLanded: 1, seeksFailed: 0 });
       expect(f.fetchIds).toHaveLength(1); expect(f.outputs).toHaveLength(1);
       refuse = false;
       f.player.play(); await flush(128); await sendPreparedGroup(f, 1, 2100n, 2300n);
@@ -1033,6 +1123,7 @@ describe.each([18, 22] as const)('LOC indexed continuity draft%i', draft => {
         expect(decoded).not.toContain(4_000_000);
         expect(f.outputs[0]!.decoder.destroy).toHaveBeenCalledOnce();
       } else { expect(f.errors).toEqual([]); expect(decoded).toContain(3_000_000); }
+      expect(f.player.stats).toMatchObject({ seeksStarted: 1, seeksLanded: 1, seeksFailed: inconsistent ? 1 : 0 });
     } finally { await f.destroy(); }
   });
 
@@ -1271,6 +1362,7 @@ describe.each([18, 22] as const)('LOC historical-to-live continuation draft%i', 
       const sub = f.requests.filter(request => request.name === 'video')[1]!;
       expect(sub).toBeDefined(); await f.server.rejectSubscribe(sub.id, 3n, 'live request refused'); await flush(512);
       expect(f.errors).toHaveLength(1); expect(f.errors[0]).toMatch(/Live video continuation unavailable/);
+      expect(f.player.stats).toMatchObject({ seeksStarted: 1, seeksLanded: 1, seeksFailed: 1 });
       expect(f.outputs[0]!.decoder.destroy).not.toHaveBeenCalled(); expect(f.outputs).toHaveLength(1);
       f.advance(2_000_000); await flush(256); expect(f.player.playbackPositionMs).toBe(3000);
       expect(f.requests.filter(request => request.name === 'video')).toHaveLength(2);

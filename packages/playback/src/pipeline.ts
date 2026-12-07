@@ -25,7 +25,7 @@ import { SyncController } from './sync.js';
 import { AdaptiveToleranceController, DEFAULT_TOLERANCE_CONFIG } from './adaptive-tolerance.js';
 import type { RecoveryController } from './recovery.js';
 import { PipelineInputs } from './pipeline-inputs.js';
-import type { PlaybackInputObserver, PlaybackInputDiscardReason, PlaybackSample } from './types.js';
+import type { PlaybackInputObserver, PlaybackInputDiscardReason, PlaybackObjectDiscardCounts, PlaybackSample } from './types.js';
 import type { ClockSource, DecoderCommand, PlaybackEvent, PlaybackConfig, DecoderFeedback, AudioTimingSource, VideoTimingSource, AudioRenderTiming, VideoRenderTiming } from './types.js';
 
 // ─── Pipeline ────────────────────────────────────────────────────────
@@ -59,6 +59,7 @@ interface SampleBatch {
     readonly samples: (PlaybackSample | undefined)[];
     cursor: number;
     processing: boolean;
+    submitted: number;
     inputs: PipelineInputs | undefined;
     input: object | undefined;
     discardReported: boolean;
@@ -427,6 +428,66 @@ export class PlaybackPipeline {
         return this.minAcceptGroupId;
     }
 
+    private readonly countEndedGroups = new Set<bigint>();
+    private readonly discardedObjects = {
+        'stale group': 0, 'treated as a replay': 0, 'buffer full': 0, 'buffer eviction': 0, 'backlog shed': 0,
+        'skipped': 0, 'awaiting keyframe': 0, 'late frame': 0, 'track superseded': 0, 'decoder reset': 0, 'decoder policy': 0,
+    };
+    /** Instance lifetime pre-decode discards by their first discard reason, in wire Objects,
+     * including skipped, late, reset and superseded Objects and duplicate arrivals.
+     * This includes all stale Objects; staleObjectsDiscardedFromSkippedGroups identifies
+     * the viewer-loss subset. Survives reset and track switches.
+     * Optional for consumers; absence contributes zero. Snapshots are immutable. */
+    get objectsDiscardedBeforeDecodeByReason(): PlaybackObjectDiscardCounts {
+        return Object.freeze({ ...this.discardedObjects });
+    }
+
+    private readonly skippedGroups = new Map<bigint, bigint>();
+    private _staleObjectsDiscardedFromSkippedGroups = 0;
+    /** Instance lifetime subset of 'stale group' at or beyond the first unplayed Object
+     * in one of the 32 most recently skipped Groups. Played-frame duplicates are excluded;
+     * another copy of an unplayed skipped frame can count again. A late-filled hole
+     * in the played prefix is rejected as a replay and excluded.
+     * Reset/track switch clear the record, not this count. Very late arrivals from
+     * forgotten Groups are omitted. Optional for consumers; absence contributes zero. */
+    get staleObjectsDiscardedFromSkippedGroups(): number { return this._staleObjectsDiscardedFromSkippedGroups; }
+
+    private rememberSkippedGroup(groupId: bigint): void {
+        if (this.skippedGroups.has(groupId)) return;
+        this.skippedGroups.set(groupId, groupId === this.lastConsumedGroupId ? this.nextExpectedObjectId : 0n);
+        if (this.skippedGroups.size > 32) this.skippedGroups.delete(this.skippedGroups.keys().next().value!);
+    }
+    private countStaleObject(obj: MoqtObjectData): void {
+        this.discardedObjects['stale group']++;
+        const firstUnplayed = this.skippedGroups.get(obj.groupId);
+        if (firstUnplayed !== undefined && obj.objectId >= firstUnplayed) this._staleObjectsDiscardedFromSkippedGroups++;
+    }
+
+    /** Current jitter in milliseconds, measured per frame from capture timestamps,
+     * not per-packet RTP jitter. Restarts on reset() and when a timing source is installed;
+     * continues across resetForTrackSwitch().
+     * Undefined when adaptive tolerance is off or before the first transit difference. */
+    get jitterEmaMs(): number | undefined {
+        return this.adaptiveTolerance?.hasMeasuredJitter ? this.adaptiveTolerance.jitterEmaMs : undefined;
+    }
+
+    /** Current faster-gain average of absolute transit differences in milliseconds, not statistical variance.
+     * Measured per frame from capture timestamps, not per-packet RTP jitter.
+     * Restarts on reset() and when a timing source is installed; continues across resetForTrackSwitch().
+     * Undefined when adaptive tolerance is off or before the first transit difference. */
+    get jitterVarMs(): number | undefined {
+        return this.adaptiveTolerance?.hasMeasuredJitter ? this.adaptiveTolerance.jitterVarMs : undefined;
+    }
+
+    private _keyframesSubmitted = 0;
+    /** Instance lifetime video keyframes submitted to the decoder, not decoded; submission can still fail.
+     * Survives reset(); unavailable for audio pipelines. */
+    get keyframesSubmitted(): number | undefined { return this.mediaType === 'video' ? this._keyframesSubmitted : undefined; }
+
+    private _gapCount = 0;
+    /** Instance lifetime missing-group skip decisions, including decisions interrupted by callbacks; survives reset. */
+    get gapCount(): number { return this._gapCount; }
+
     /** Distinct Groups with queued Objects or an unfinished sample cursor. */
     get bufferedGroupCount(): number {
         return this.bufferedGroupCounts.size;
@@ -556,6 +617,7 @@ export class PlaybackPipeline {
         if (obj.kind !== 'data' || !Array.isArray(samples)) throw new TypeError('Expected wire DATA and sample array');
         const length = samples.length;
         if (length > this.maxPendingSamples) {
+            this.discardedObjects['buffer full']++;
             if (revision === this.playbackRevision && inputs === this.inputState) inputs?.report(input, 'buffer full');
             return;
         }
@@ -564,7 +626,7 @@ export class PlaybackPipeline {
         const byteCharge = sampleBatchByteCharge(obj, snapshot, this.maxPendingSampleBytes);
         // Host getters may reset/reassign the pipeline while snapshotting.
         if (revision !== this.playbackRevision) return;
-        if (byteCharge === undefined) { if (inputs === this.inputState) inputs?.report(input, 'buffer full'); return; }
+        if (byteCharge === undefined) { this.discardedObjects['buffer full']++; if (inputs === this.inputState) inputs?.report(input, 'buffer full'); return; }
         const first = snapshot[0];
         // Container framing is host-owned. Do not reinterpret parsed sample
         // bytes as four-byte-length AVC here; independence was established
@@ -592,21 +654,21 @@ export class PlaybackPipeline {
         // from groups already consumed during normal forward progress.
         // Late-arriving old groups from QUIC reordering can poison decode
         // order and cause blockiness.
-        if (obj.groupId < this.minAcceptGroupId) { inputs?.report(token, 'stale group'); return; }
-        if (this.lastConsumedGroupId >= 0n && obj.groupId < this.lastConsumedGroupId) { inputs?.report(token, 'stale group'); return; }
-        if (this.pendingBatch && obj.groupId < this.pendingBatch.wireObject.groupId) { inputs?.report(token, 'stale group'); return; }
+        if (obj.groupId < this.minAcceptGroupId) { this.countStaleObject(obj); inputs?.report(token, 'stale group'); return; }
+        if (this.lastConsumedGroupId >= 0n && obj.groupId < this.lastConsumedGroupId) { this.countStaleObject(obj); inputs?.report(token, 'stale group'); return; }
+        if (this.pendingBatch && obj.groupId < this.pendingBatch.wireObject.groupId) { this.countStaleObject(obj); inputs?.report(token, 'stale group'); return; }
         const initialObject = this.initialSampleKey === undefined ? undefined : this.sampleBatches?.get(this.initialSampleKey)?.wireObject;
-        if (initialObject && obj.groupId < initialObject.groupId) { inputs?.report(token, 'stale group'); return; }
-        if (initialObject && obj.groupId === initialObject.groupId && obj.objectId < initialObject.objectId) { inputs?.report(token, 'treated as a replay'); return; }
+        if (initialObject && obj.groupId < initialObject.groupId) { this.countStaleObject(obj); inputs?.report(token, 'stale group'); return; }
+        if (initialObject && obj.groupId === initialObject.groupId && obj.objectId < initialObject.objectId) { this.discardedObjects['treated as a replay']++; inputs?.report(token, 'treated as a replay'); return; }
         // Reject already-consumed objects from the current group.
-        if (obj.groupId === this.lastConsumedGroupId && obj.objectId < this.nextExpectedObjectId) { inputs?.report(token, 'treated as a replay'); return; }
+        if (obj.groupId === this.lastConsumedGroupId && obj.objectId < this.nextExpectedObjectId) { this.discardedObjects['treated as a replay']++; inputs?.report(token, 'treated as a replay'); return; }
 
         // Dedup: reject if this (groupId, objectId) is already buffered.
         const key = `${obj.groupId}:${obj.objectId}`;
         if (this.headerMap.has(key) || (this.pendingBatch?.wireObject.groupId === obj.groupId
-            && this.pendingBatch.wireObject.objectId === obj.objectId)) { inputs?.report(token, 'treated as a replay'); return; }
-        if (samples && samples.length > this.maxPendingSamples - this.pendingSamples) { inputs?.report(token, 'buffer full'); return; }
-        if (samples && byteCharge > this.maxPendingSampleBytes - this.pendingSampleBytes) { inputs?.report(token, 'buffer full'); return; }
+            && this.pendingBatch.wireObject.objectId === obj.objectId)) { this.discardedObjects['treated as a replay']++; inputs?.report(token, 'treated as a replay'); return; }
+        if (samples && samples.length > this.maxPendingSamples - this.pendingSamples) { this.discardedObjects['buffer full']++; inputs?.report(token, 'buffer full'); return; }
+        if (samples && byteCharge > this.maxPendingSampleBytes - this.pendingSampleBytes) { this.discardedObjects['buffer full']++; inputs?.report(token, 'buffer full'); return; }
 
         let discarded: object[] | undefined, refused = false;
         // Data object — try to buffer it
@@ -626,7 +688,7 @@ export class PlaybackPipeline {
         // Install before clock/recovery/discard callbacks can drain or reset it.
         if (!refused && samples) {
             (this.sampleBatches ??= new Map()).set(key, {
-                wireObject: obj, samples, cursor: 0, processing: false, inputs: undefined, input: undefined, discardReported: false,
+                wireObject: obj, samples, cursor: 0, processing: false, submitted: 0, inputs: undefined, input: undefined, discardReported: false,
                 backfill: delivery?.backfill === true, allowIndependentGap: delivery?.allowIndependentGap === true,
                 byteCharge,
             });
@@ -638,7 +700,7 @@ export class PlaybackPipeline {
             (this.backfillObjects ??= new Set()).add(key);
         }
 
-        if (refused) this.rememberDroppedObject(obj);
+        if (refused) { this.discardedObjects['buffer full']++; this.rememberDroppedObject(obj); }
         else if (this.locallyDroppedObjects.get(obj.groupId) === obj.objectId) {
             this.locallyDroppedObjects.delete(obj.groupId);
         }
@@ -670,6 +732,7 @@ export class PlaybackPipeline {
     endGroup(groupId: bigint): void {
         this.gapDetector.observeEndOfGroup(groupId);
         this.endedGroups.add(groupId);
+        this.countEndedGroups.add(groupId);
         if (groupId === this.lastConsumedGroupId) this.activeGroupWaitStartUs = null;
     }
 
@@ -723,6 +786,8 @@ export class PlaybackPipeline {
         const pending = this.pendingBatch;
         const pendingInput = pending?.inputs === inputs && !pending?.discardReported ? pending?.input : undefined;
         if (pendingInput) dropped?.push(pendingInput);
+        this.discardedObjects['track superseded'] += this.buffer.size + (pending && !pending.discardReported && pending.submitted < pending.samples.length ? 1 : 0);
+        if (pending) pending.discardReported = true;
         this.clearSampleBatches();
         this.buffer.clear();
         this.headerMap.clear();
@@ -738,7 +803,9 @@ export class PlaybackPipeline {
         this.activeGroupWaitStartUs = null;
         this.objectWait = undefined;
         this.locallyDroppedObjects.clear();
+        this.skippedGroups.clear();
         this.gapDetector.reset();
+        this.countEndedGroups.clear();
         // Force decoder back to NEEDS_KEYFRAME so partial-group deltas
         // from a mid-stream subscription are skipped, not decoded.
         const decision = this.decoderState.notifyTrackSwitch();
@@ -752,6 +819,8 @@ export class PlaybackPipeline {
         const pending = this.pendingBatch;
         const pendingInput = pending?.inputs === inputs && !pending?.discardReported ? pending?.input : undefined;
         if (pendingInput) dropped?.push(pendingInput);
+        this.discardedObjects['decoder reset'] += this.buffer.size + (pending && !pending.discardReported && pending.submitted < pending.samples.length ? 1 : 0);
+        if (pending) pending.discardReported = true;
         this.clearSampleBatches();
         this.buffer.clear();
         this.headerMap.clear();
@@ -769,7 +838,9 @@ export class PlaybackPipeline {
         this.activeGroupWaitStartUs = null;
         this.objectWait = undefined;
         this.locallyDroppedObjects.clear();
+        this.skippedGroups.clear();
         this.gapDetector.reset();
+        this.countEndedGroups.clear();
         this.adaptiveTolerance?.reset();
         const decision = this.decoderState.notifyGap();
         try { this.emitFsmDecision(decision); }
@@ -816,6 +887,7 @@ export class PlaybackPipeline {
             const initialBatch = this.sampleBatches?.has(`${top.groupId}:${top.objectId}`) === true;
             if (!initialBatch && top.objectId !== 0n) {
                 if (this.mediaType === 'audio') {
+                    this.discardedObjects['awaiting keyframe']++;
                     this.buffer.extract();
                     this.decrementGroupCount(top.groupId);
                     const key = `${top.groupId}:${top.objectId}`; this.forgetHeaders(key);
@@ -858,6 +930,9 @@ export class PlaybackPipeline {
 
         if (gapDecision.action === GapAction.SKIP_FORWARD && gapDecision.targetGroupId !== undefined) {
             const target = gapDecision.targetGroupId;
+            let missing = this.lastConsumedGroupId + 1n;
+            while (missing < target && this.countEndedGroups.has(missing)) missing++;
+            if (missing < target) this._gapCount++;
 
             // Emit partial_group_abandoned if the current video group wasn't
             // ended normally. This makes the transition observable for diagnostics.
@@ -893,6 +968,10 @@ export class PlaybackPipeline {
             }
 
             // Reject future pushObject() calls for groups before the target
+            const skipped: bigint[] = [];
+            for (let group = target - 1n; group >= this.lastConsumedGroupId && group >= 0n && skipped.length < 32; group--)
+                skipped.push(group);
+            for (const group of skipped.reverse()) this.rememberSkippedGroup(group);
             this.minAcceptGroupId = target;
 
             // Discard old groups from buffer
@@ -912,6 +991,7 @@ export class PlaybackPipeline {
 
             // Advance consumed position so we start from the target group
             this.lastConsumedGroupId = target - 1n;
+            for (const group of this.countEndedGroups) if (group < target) this.countEndedGroups.delete(group);
             this.endedGroups.add(this.lastConsumedGroupId);
             this.nextExpectedObjectId = 0n;
             this.activeGroupWaitStartUs = null;
@@ -955,6 +1035,7 @@ export class PlaybackPipeline {
                     reason: 'intra-group timeout',
                 } as PlaybackEvent);
                 if (revision !== this.playbackRevision) return;
+                this.rememberSkippedGroup(this.lastConsumedGroupId);
                 this.endedGroups.add(this.lastConsumedGroupId);
                 const decision = this.decoderState.notifyGap();
                 this.emitFsmDecision(decision);
@@ -1021,6 +1102,7 @@ export class PlaybackPipeline {
             if (top.groupId > this.lastConsumedGroupId) {
                 this.activeGroupWaitStartUs = null;
                 this.endedGroups.delete(this.lastConsumedGroupId);
+                this.countEndedGroups.delete(this.lastConsumedGroupId);
                 this.nextExpectedObjectId = expectedObjectId;
             }
 
@@ -1080,6 +1162,7 @@ export class PlaybackPipeline {
         if (loss !== undefined && loss < objectId) this.locallyDroppedObjects.delete(top.groupId);
         const inputs = this.inputState, dropped: object[] | undefined = inputs ? [] : undefined;
         while (this.buffer.peek()?.groupId === top.groupId && this.buffer.peek()!.objectId < objectId) {
+            this.discardedObjects['awaiting keyframe']++;
             const old = this.buffer.extract()!, key = `${old.groupId}:${old.objectId}`;
             this.forgetHeaders(key);
             this.decrementGroupCount(old.groupId);
@@ -1103,6 +1186,7 @@ export class PlaybackPipeline {
     }
 
     private abandonVideoGroup(groupId: bigint): void {
+        this.rememberSkippedGroup(groupId);
         // Publish the floor before reset/discard observers can reenter. A late
         // RAP cannot resurrect a Group whose dependants were abandoned.
         if (this.minAcceptGroupId <= groupId) this.minAcceptGroupId = groupId + 1n;
@@ -1110,6 +1194,7 @@ export class PlaybackPipeline {
         this.locallyDroppedObjects.delete(groupId);
         const inputs = this.inputState, dropped: object[] | undefined = inputs ? [] : undefined;
         while (this.buffer.peek()?.groupId === groupId) {
+            this.discardedObjects['skipped']++;
             const obj = this.buffer.extract()!;
             const key = `${obj.groupId}:${obj.objectId}`;
             this.forgetHeaders(key);
@@ -1175,6 +1260,7 @@ export class PlaybackPipeline {
 
     private reportBatch(batch: SampleBatch, reason: PlaybackInputDiscardReason): void {
         if (batch.discardReported) return;
+        this.discardedObjects[reason]++;
         batch.discardReported = true; // Reserve notification before observer reentry.
         const input = batch.input;
         // A receipt can describe discarded AND surviving samples. Its association
@@ -1244,8 +1330,9 @@ export class PlaybackPipeline {
 
         const groupsToShed = groupIds.slice(0, excess);
         const cutoff = groupsToShed[groupsToShed.length - 1]! + 1n;
-        this.buffer.discardBefore(cutoff);
+        this.discardedObjects['backlog shed'] += this.buffer.discardBefore(cutoff);
         for (const gid of groupsToShed) {
+            this.rememberSkippedGroup(gid);
             this.bufferedGroupCounts.delete(gid);
         }
         // Clean up leaked header entries for shed groups
@@ -1309,6 +1396,7 @@ export class PlaybackPipeline {
         if (!evicted) return false; // No evictable candidate
 
         if (evicted.publisherPriority! > obj.publisherPriority!) {
+            this.discardedObjects['buffer eviction']++;
             // Evicted is less important — insert incoming
             this.decrementGroupCount(evicted.groupId);
             const evictedKey = `${evicted.groupId}:${evicted.objectId}`;
@@ -1352,7 +1440,7 @@ export class PlaybackPipeline {
     private reportSample(inputs: PipelineInputs | undefined, input: object | undefined,
         batch: SampleBatch | undefined, reason: PlaybackInputDiscardReason): void {
         if (batch) this.reportBatch(batch, reason);
-        else inputs?.report(input, reason);
+        else { this.discardedObjects[reason]++; inputs?.report(input, reason); }
     }
 
     /** The one sync/timing/decoder/FSM path for LOC and explicit coded units. */
@@ -1592,6 +1680,8 @@ export class PlaybackPipeline {
                         ? { captureTimestampUs: headers.captureTimestamp }
                         : {}),
                 };
+                if (batch) batch.submitted++;
+                if (decision.chunk.type === 'key') this._keyframesSubmitted++;
                 this.onCommand(renderTiming ? { ...command, renderTiming } : command);
             } else if (decision.action === 'skip') {
                 this.reportSample(inputs, input, batch, decision.reason === 'waiting for keyframe' ? 'awaiting keyframe' : 'decoder policy');
@@ -1608,6 +1698,7 @@ export class PlaybackPipeline {
             const decision = this.decoderState.processAudioChunk(chunk);
 
             if (decision.action === 'decode') {
+                if (batch) batch.submitted++;
                 this.onCommand({
                     type: 'decode_audio',
                     ...(audioRenderTiming ? { renderTiming: audioRenderTiming } : {}),
@@ -1638,7 +1729,7 @@ export class PlaybackPipeline {
         this.objectWait = undefined;
         const inputs = this.inputState, dropped: object[] | undefined = inputs ? [] : undefined;
         // Remove from buffer
-        this.buffer.discardBefore(groupId);
+        this.discardedObjects['skipped'] += this.buffer.discardBefore(groupId);
 
         // Clean up group counts and headers for removed groups
         for (const [gid] of this.bufferedGroupCounts) {

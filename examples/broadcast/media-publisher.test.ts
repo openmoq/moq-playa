@@ -783,3 +783,84 @@ describe('MediaPublisher — LOC version', () => {
     expect(parseLocHeaders(conn.sends[0]!.extensions!).version).toBe(1);
   });
 });
+
+it.each(['video', 'audio'] as const)('counts %s queue drops without changing publication policy', async kind => {
+  const conn = recordingConnection({ holdSends: true });
+  const pub = makePublisher(conn, { videoQueueMax: 2, audioQueueMax: 2, audioMaxInFlight: 1 });
+  const bind = (alias: bigint) => kind === 'video' ? pub.setVideoAlias(alias) : pub.setAudioAlias(alias);
+  const send = (tag: number, key = false) => kind === 'video'
+    ? pub.publishVideo(chunk(tag), key ? kf(tag) : delta(tag)) : pub.publishAudio(chunk(tag), { timestampUs: tag });
+  send(0);
+  expect(pub.getStats(kind).objectsDroppedByReason).toEqual({ unbound: 1 });
+  bind(1n);
+  send(1, true);
+  await settle();
+  send(2); send(3);
+  const snapshot = pub.getStats(kind);
+  expect(snapshot.objectsQueued).toBe(2);
+  send(4); send(5);
+  expect(pub.getStats(kind)).toMatchObject({ queueOverflowCount: kind === 'video' ? 1 : 2,
+    objectsDroppedByReason: kind === 'video' ? { overflow: 2, dependent: 2 } : { overflow: 2 } });
+  expect(snapshot.objectsDroppedByReason).toEqual({ unbound: 1 });
+  send(6, true);
+  await conn.releaseAll();
+  expect(pub.getStats(kind).objectsQueued).toBe(0);
+  expect(conn.sends.map(s => s.payload[0])).toEqual(kind === 'video' ? [1, 6] : [1, 5, 6]);
+  send(7, true); await settle(); send(8);
+  bind(2n);
+  expect(pub.getStats(kind).objectsDroppedByReason['alias-change']).toBe(1);
+  send(9, true); send(10);
+  const queued = pub.getStats(kind).objectsQueued;
+  pub.retire(); send(11);
+  expect(pub.getStats(kind)).toMatchObject({ objectsQueued: 0, objectsDroppedByReason: { retired: queued + 1 }, objectsDroppedByReasonOverflow: 0 });
+  await conn.releaseAll();
+  await pub.drain();
+});
+
+it('bounds drop reasons and detaches the overflow count', () => {
+  const pub = makePublisher(recordingConnection());
+  // Exercise the private map bound with future reasons beyond today's fixed policies.
+  const counter = pub as unknown as { drop(kind: 'video', reason: string, count: number): void };
+  for (let i = 0; i < 16; i++) counter.drop('video', `reason-${i}`, 1);
+  const before = pub.getStats('video');
+  counter.drop('video', 'extra', 3);
+  counter.drop('video', 'reason-0', 2);
+  expect(Object.keys(pub.getStats('video').objectsDroppedByReason)).toHaveLength(16);
+  expect(pub.getStats('video').objectsDroppedByReasonOverflow).toBe(3);
+  expect(pub.getStats('video').objectsDroppedByReason['reason-0']).toBe(3);
+  expect(before.objectsDroppedByReasonOverflow).toBe(0);
+});
+
+it('counts dependents dropped before an open keyframe subgroup exists', async () => {
+  const conn = recordingConnection();
+  const pub = makePublisher(conn);
+  pub.setVideoAlias(1n);
+  pub.publishVideo(chunk(1), delta());
+  await pub.drain();
+  expect(pub.getStats('video').objectsDroppedByReason).toEqual({ dependent: 1 });
+  expect(conn.sends).toEqual([]);
+});
+
+it.each(['video', 'audio'] as const)('observes %s discarded during pending open alias change', async kind => {
+ let release!: (id: bigint) => void;
+ const sends: unknown[] = [];
+ const closed: bigint[] = [];
+ const pub = new MediaPublisher({
+  openSubgroup: () => new Promise<bigint>(r => { release=r; }),
+  sendObject: async (...args) => { sends.push(args); },
+  closeSubgroup: async id => { closed.push(id); },
+ }, { wrapInt: n => n, draft: 16 });
+ if(kind==='video'){pub.setVideoAlias(1n);pub.publishVideo(new Uint8Array([1]),{isKeyframe:true,timestampUs:1});pub.setVideoAlias(2n);}
+ else {pub.setAudioAlias(1n);pub.publishAudio(new Uint8Array([1]),{timestampUs:1});pub.setAudioAlias(2n);}
+ release(9n); await pub.drain();
+ expect(sends).toEqual([]);expect(closed).toEqual([9n]);
+ expect(pub.getStats(kind)).toMatchObject({ objectsQueued: 0, objectsDroppedByReason: { 'alias-change': 1 } });
+});
+
+it('counts prototype member names as ordinary drop reasons', () => {
+  const pub = makePublisher(recordingConnection());
+  // Exercise the private bounded map with a future reason name.
+  const counter = pub as unknown as { drop(kind: 'video', reason: string): void };
+  counter.drop('video', 'toString');
+  expect(pub.getStats('video').objectsDroppedByReason.toString).toBe(1);
+});

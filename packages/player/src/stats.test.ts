@@ -14,6 +14,11 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { StatsAccumulator } from './stats.js';
 import type { PlayerStats, TTFFBreakdown } from './stats.js';
 
+function recordCommittedQualitySwitch(stats: StatsAccumulator, track: Parameters<StatsAccumulator['recordQualitySwitch']>[0],
+  fromBitrate: number | undefined, reason: string): void {
+  stats.recordCommittedQualitySwitch(track, fromBitrate, reason);
+}
+
 describe('StatsAccumulator', () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -353,6 +358,8 @@ describe('StatsAccumulator', () => {
 
       const snap = stats.snapshot();
       expect(snap.qualitySwitchCount).toBe(1);
+      expect(snap.qualitySwitchCountByDirection).toEqual({ up: 0, down: 0, equal: 0, unknown: 1 });
+      expect(snap.qualitySwitchCountByReason).toEqual({ unknown: 1 });
       expect(snap.currentVideoCodec).toBe('av01.0.04M.10');
       expect(snap.currentBitrate).toBe(750_000);
       expect(snap.currentResolution).toEqual({ width: 1280, height: 720 });
@@ -493,4 +500,83 @@ describe('gap-jump stats', () => {
     stats.recordGapJump();
     expect(stats.snapshot().gapJumpCount).toBe(2);
   });
+});
+
+it('includes an early literal other reason in the per-reason total', () => {
+  const stats = new StatsAccumulator();
+  recordCommittedQualitySwitch(stats, { bitrate: 2 }, 1, 'other');
+  const first = stats.snapshot();
+  expect(first.qualitySwitchCountByReason).toEqual({ other: 1 });
+  expect(Object.values(first.qualitySwitchCountByReason!).reduce((a, b) => a + b, 0)).toBe(first.qualitySwitchCount);
+  recordCommittedQualitySwitch(stats, { bitrate: 1 }, 2, 'manual');
+  const next = stats.snapshot();
+  expect(next.qualitySwitchCountByReason).toEqual({ other: 1, manual: 1 });
+  expect(Object.values(next.qualitySwitchCountByReason!).reduce((a, b) => a + b, 0)).toBe(next.qualitySwitchCount);
+});
+
+it('bounds committed reason strings while preserving totals and snapshots', () => {
+  const stats = new StatsAccumulator();
+  for (let i = 0; i < 16; i++) recordCommittedQualitySwitch(stats, { bitrate: 2 }, 1, `reason-${i}`);
+  const before = stats.snapshot();
+  for (let i = 16; i < 100; i++) recordCommittedQualitySwitch(stats, { bitrate: 2 }, 1, `reason-${i}`);
+  recordCommittedQualitySwitch(stats, { bitrate: 2 }, 1, 'reason-0');
+  recordCommittedQualitySwitch(stats, { bitrate: 2 }, 1, 'other');
+  const after = stats.snapshot();
+  expect(Object.keys(after.qualitySwitchCountByReason!)).toHaveLength(16);
+  expect(after.qualitySwitchCountByReason).toMatchObject({ 'reason-0': 2, 'reason-15': 1 });
+  expect(after.qualitySwitchCountByReason).not.toHaveProperty('reason-16');
+  expect(after.qualitySwitchCountByReason).not.toHaveProperty('other');
+  expect(after.qualitySwitchCountByReasonOverflow).toBe(85);
+  expect(before.qualitySwitchCountByReasonOverflow).toBe(0);
+  expect(Object.values(after.qualitySwitchCountByReason!).reduce((a, b) => a + b, 0) + after.qualitySwitchCountByReasonOverflow!).toBe(after.qualitySwitchCount);
+  expect(Object.keys(before.qualitySwitchCountByReason!)).toHaveLength(16);
+  expect(before.qualitySwitchCountByReason).not.toHaveProperty('other');
+  expect(stats.snapshot().qualitySwitchCountByReason).toEqual(after.qualitySwitchCountByReason);
+});
+
+it('keeps direct nonfinite bitrate inputs in the unknown direction', () => {
+  const stats = new StatsAccumulator();
+  recordCommittedQualitySwitch(stats, { bitrate: Infinity }, 1, 'manual');
+  recordCommittedQualitySwitch(stats, { bitrate: 1 }, NaN, 'manual');
+  expect(stats.snapshot().qualitySwitchCountByDirection).toEqual({ up: 0, down: 0, equal: 0, unknown: 2 });
+});
+
+
+it('classifies equal and unavailable bitrates without using retained track metadata', () => {
+  const stats = new StatsAccumulator();
+  stats.setTrackInfo({ bitrate: 100 });
+  recordCommittedQualitySwitch(stats, { bitrate: 100 }, 100, '__proto__');
+  recordCommittedQualitySwitch(stats, {}, 100, 'constructor');
+  recordCommittedQualitySwitch(stats, { bitrate: 200 }, undefined, 'manual');
+  expect(stats.snapshot().qualitySwitchCountByDirection).toEqual({ up: 0, down: 0, equal: 1, unknown: 2 });
+  expect(stats.snapshot().qualitySwitchCountByReason).toEqual(JSON.parse('{"__proto__":1,"constructor":1,"manual":1}'));
+});
+
+it('counts each admitted seek outcome once and forgets superseded pending admissions', () => {
+  const stats = new StatsAccumulator(), first = {}, second = {}, internal = {};
+  stats.recordSeek('started', first);
+  stats.recordSeek('started', second);
+  for (const owner of [first, internal]) {
+    stats.recordSeek('landed', owner); stats.recordSeek('failed', owner);
+  }
+  stats.recordSeek('landed', second);
+  stats.recordSeek('failed', second); stats.recordSeek('failed', second);
+  const before = stats.snapshot();
+  expect(before).toMatchObject({ seeksStarted: 2, seeksLanded: 1, seeksFailed: 1 });
+  stats.recordSeek('started', {});
+  expect(before).toMatchObject({ seeksStarted: 2, seeksLanded: 1, seeksFailed: 1 });
+  expect(stats.snapshot()).toMatchObject({ seeksStarted: 3, seeksLanded: 1, seeksFailed: 1 });
+});
+
+it('retains a literal other among the first sixteen reasons', () => {
+  const stats = new StatsAccumulator();
+  recordCommittedQualitySwitch(stats, {}, undefined, 'other');
+  for (let i = 0; i < 16; i++) recordCommittedQualitySwitch(stats, {}, undefined, `reason-${i}`);
+  recordCommittedQualitySwitch(stats, {}, undefined, 'other');
+  const snapshot = stats.snapshot();
+  expect(snapshot.qualitySwitchCountByReason).toMatchObject({ other: 2, 'reason-14': 1 });
+  expect(snapshot.qualitySwitchCountByReason).not.toHaveProperty('reason-15');
+  expect(snapshot.qualitySwitchCountByReasonOverflow).toBe(1);
+  expect(Object.values(snapshot.qualitySwitchCountByReason!).reduce((a, b) => a + b, 0)
+    + snapshot.qualitySwitchCountByReasonOverflow!).toBe(snapshot.qualitySwitchCount);
 });

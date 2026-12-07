@@ -11,6 +11,7 @@
 
 import type { AudioOutputLike, AudioScheduleObservation, AudioScheduleObserver, AudioScheduleReason, AudioProducedTiming, AudioSourcePosition } from '@openmoq/player';
 import type { ClockSource } from '@openmoq/playback';
+import { resetAudioRunDry } from './audio-run-dry.js';
 
 
 /**
@@ -42,6 +43,24 @@ export class WebAudioOutput implements AudioOutputLike {
    * Tracks the end of the last scheduled buffer for seamless playback.
    */
   private nextScheduledTime: number | null = null;
+  // Measurement survives scheduler ring pruning and never drives playout.
+  private lastStartedEnd: number | null = null;
+  private _runDryCount = 0;
+  private _runDrySilenceMs = 0;
+  private _scheduledDurationMs = 0;
+  get runDryCount(): number { return this._runDryCount; }
+  get runDrySilenceMs(): number { return this._runDrySilenceMs; }
+  get scheduledDurationMs(): number { return this._scheduledDurationMs; }
+
+  get audioContextPlaybackStats(): AudioOutputLike['audioContextPlaybackStats'] {
+    try {
+      const stats = (this.audioCtx as AudioContext & { readonly playbackStats?: AudioOutputLike['audioContextPlaybackStats'] }).playbackStats;
+      if (!stats) return undefined;
+      const { underrunDuration, underrunEvents, totalDuration, averageLatency, minimumLatency, maximumLatency } = stats;
+      if (![underrunDuration, underrunEvents, totalDuration, averageLatency, minimumLatency, maximumLatency].every(Number.isFinite)) return undefined;
+      return { underrunDuration, underrunEvents, totalDuration, averageLatency, minimumLatency, maximumLatency };
+    } catch { return undefined; }
+  }
 
   /** Active source nodes — tracked for flush/destroy. */
   private readonly activeSources: AudioBufferSourceNode[] = [];
@@ -131,6 +150,7 @@ export class WebAudioOutput implements AudioOutputLike {
   private readonly clock: ClockSource;
 
   constructor(audioCtx: AudioContext, destination?: AudioNode, playbackDelayMs = 0, clock?: ClockSource) {
+    resetAudioRunDry.set(this, () => { this.lastStartedEnd = null; });
     this.audioCtx = audioCtx;
     this.destination = destination ?? audioCtx.destination;
     this.playbackDelaySec = playbackDelayMs / 1000;
@@ -301,6 +321,13 @@ export class WebAudioOutput implements AudioOutputLike {
       if (this.destroyed || this.scheduleRevision !== revision || !this.activeSources.includes(source)) return;
       // Commit timeline state before notifying; reentrant flush must remain authoritative.
       const rate = outputTiming ? scheduledRate : this._playbackRate;
+      if (this.lastStartedEnd !== null
+          && this.lastStartedEnd < startTime && this.audioCtx.state === 'running') {
+        this._runDryCount++;
+        this._runDrySilenceMs += (startTime - this.lastStartedEnd) * 1000;
+      }
+      this._scheduledDurationMs += buf.duration / scheduledRate * 1000;
+      this.lastStartedEnd = startTime + buf.duration / scheduledRate;
       this.nextScheduledTime = startTime + buf.duration / rate;
       const entry: (typeof this.scheduledRing)[number] = { captureUs, startSec: startTime, durSec: buf.duration / rate, rate };
       if (outputTiming) {
@@ -399,6 +426,7 @@ export class WebAudioOutput implements AudioOutputLike {
       }
       if (this.destroyed || this.scheduleRevision !== revision) return;
       entry.startSec = start; entry.durSec = duration; entry.rate = rate;
+      if (this.lastStartedEnd !== null && entry === this.scheduledRing.at(-1)) this.lastStartedEnd = start + duration;
     }
     if (this.nextScheduledTime !== null) {
       const last = this.scheduledRing.at(-1);
@@ -443,6 +471,7 @@ export class WebAudioOutput implements AudioOutputLike {
     this.scheduledRing.length = 0;
     this.hasOwnedSources = false;
     this.nextScheduledTime = null;
+    this.lastStartedEnd = null;
     // Detach ALL token ownership before stop/onended or observers can reenter.
     const tokens = sources.map(source => {
       const token = this.scheduleTokens?.get(source);

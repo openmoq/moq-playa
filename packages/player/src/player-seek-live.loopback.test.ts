@@ -83,6 +83,7 @@ it('a refused pending live probe preserves the native output and does not repeat
     await landHistory(f);const sub=await freshLiveSubscription(f);f.player.play();await flush(256);
     await f.server.rejectSubscribe(sub.id,3n,'fixture live probe refused');await flush(1024);
     expect(f.errors).toHaveLength(1);expect(f.errors[0]).toMatch(/Live video continuation unavailable/);
+    expect(f.player.stats).toMatchObject({ seeksStarted: 1, seeksLanded: 1, seeksFailed: 1 });
     await f.updateIndex(locations);for(let i=0;i<3;i++){f.player.tick();await flush(256);}
     await vi.advanceTimersByTimeAsync(250);await flush(1024);
     expect(f.errors).toHaveLength(1);expect(f.subscriptions.filter(s=>s.name==='video')).toHaveLength(2);expect(f.fetches).toHaveLength(1);

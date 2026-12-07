@@ -273,3 +273,10 @@ describe('retained sample Object backing bytes', () => {
     expect(f.discarded).not.toHaveBeenCalled();
   });
 });
+
+it.each(['individual', 'aggregate'] as const)('counts %s byte-capacity refusals in Objects', mode => {
+  const f = fixture({ maxPendingSampleBytes: mode === 'individual' ? 1 : 12 });
+  if (mode === 'aggregate') f.pipeline.pushSampleObject(wire(), [sample()]);
+  f.pipeline.pushSampleObject(wire(1), [sample()]);
+  expect(f.pipeline.objectsDiscardedBeforeDecodeByReason['buffer full']).toBe(1);
+});

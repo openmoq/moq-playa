@@ -116,8 +116,10 @@ player.play();
 
 ## Browser & Codec Support
 
-Browser playback requires WebTransport in a secure context. The selected media
-path also needs these APIs:
+Browser playback requires WebTransport in a secure context, and
+`Player.isSupported()` and `Player.checkSupport()` report this requirement.
+`MoqtPlayer.checkSupport()` also counts WebSocket, for integrators that supply
+their own `createTransport`. The selected media path also needs these APIs:
 
 | Path | Required browser APIs |
 |------|-----------------------|
@@ -183,6 +185,7 @@ await player.load();        // connect, subscribe to catalog, subscribe to track
 player.play();              // start rendering
 player.pause();             // pause rendering
 await player.seek(30_000);  // request a seek; see completion semantics below
+player.jumpToLive();        // live: move to the newest received media; false if nothing newer
 await player.destroy();     // tear down connection and clean up
 
 // State
@@ -225,6 +228,7 @@ player.on('audiochangefailed', ({ trackId, message }) => console.warn(trackId, m
 player.on('programchange',  ({ program }) => console.log(program));
 player.on('viewchange',     ({ view }) => console.log(view));
 player.on('stall',          ({ durationMs }) => console.log(durationMs));
+player.on('unstall',        ({ durationMs }) => console.log(durationMs)); // Full outage from stall onset to recovery.
 player.on('error',          ({ severity, code, message }) => console.error(severity, code, message));
 player.on('statechange',    ({ state }) => console.log(state));
 ```
@@ -250,6 +254,17 @@ optimistically, before output is proven. Historical frame quality selection is
 limited to paused, video-only draft-18/22 playback in the same declared alternate
 set, configuration, shape and common index; historical MSE quality requires matching
 codec and initialization. These limits do not expand ordinary live selection.
+
+`jumpToLive()` needs no timeline. While live playback is playing, MSE playback seeks
+to 2 s before the end of the newest buffered range, crossing a buffered hole if there
+is one, and LOC playback skips received backlog down to a 500 ms cushion when that
+moves it by at least the live buffer floor (the larger of the catalog's minimum and
+target buffers, 500 ms by default). It emits `seeking`, then `seeked` once the video element lands (at once for
+LOC, whose `currentTime` does not move). It returns `false`, with no other effect,
+while paused (resuming LOC already lands at live), when nothing newer is buffered or
+received, when a LOC jump would be shorter than that floor, during a seek or media
+switch, and for output that mixes MSE and LOC. Requested jumps do not increment
+`recoveryActionCount` or emit `recovery_action`; those describe automatic recovery.
 
 ### Options
 
@@ -369,6 +384,44 @@ an intervening program lacks that language. Exact track pins stay local to the
 program. `audioConstraints.lang` is an exact startup filter and does not override
 a later viewer choice.
 
+### Errors
+
+Each `error` event carries a `severity`, a numeric `code` and a `message`.
+`fatal` means playback cannot continue: `state` becomes `'error'`. `recoverable`
+covers the engine's transient and degraded errors: `state` does not change, and
+the player carries on or keeps trying. Some arrive before playback has started,
+such as `CATALOG_WAIT_TIMEOUT` while the catalog is still awaited. The
+severity belongs to each event, not to the code: some codes are fatal in one
+situation and recoverable in another.
+
+`@openmoq/playa` exports `PlayerErrorCode`, to compare `code` by name, and its
+`PlayerErrorCodeValue` type.
+
+| Code | Value | Meaning |
+|------|-------|---------|
+| `CONTROL_STREAM_LOST` | `0x1000` | The MOQT control stream was lost; the session is over |
+| `DATA_STREAM_RESET` | `0x1001` | The publisher reset a data stream |
+| `DATAGRAM_DECODE_ERROR` | `0x1002` | A datagram could not be decoded |
+| `CONNECTION_LOST` | `0x1003` | The WebTransport connection was lost |
+| `REQUEST_UPDATE_FAILED` | `0x1004` | A REQUEST_UPDATE that changes forward state could not be sent |
+| `MEDIA_STARVED` | `0x1005` | Media stopped arriving and every restart attempt failed |
+| `REQUEST_FAILED` | `0x1006` | One request failed; the session continues |
+| `VIDEO_DECODE_ERROR` | `0x1100` | The WebCodecs video decoder failed |
+| `AUDIO_DECODE_ERROR` | `0x1101` | The WebCodecs audio decoder failed |
+| `MEDIA_ELEMENT_WEDGED` | `0x1102` | The MSE video element stopped advancing and its recovery steps were exhausted |
+| `CODEC_UNSUPPORTED` | `0x1103` | MSE rejected a selected track's codec string |
+| `MEDIA_GAP_UNRECOVERABLE` | `0x1104` | A buffered gap could not be skipped, or playback did not resume after a skip |
+| `CATALOG_PARSE_ERROR` | `0x1200` | A catalog could not be parsed |
+| `CATALOG_DELTA_ERROR` | `0x1201` | A catalog delta update could not be applied |
+| `CMAF_INIT_INVALID` | `0x1202` | A selected CMAF track's codec string or inline init data is missing or invalid |
+| `CMAF_INIT_TIMEOUT` | `0x1203` | A CMAF track produced no init segment, or no frame rendered, before the bootstrap deadline |
+| `CATALOG_WAIT_TIMEOUT` | `0x1204` | The catalog has not arrived by the diagnostic deadline; the player keeps waiting |
+| `SEEK_FAILED` | `0x1300` | A seek failed |
+| `LOAD_FAILED` | `0x1301` | Startup could not subscribe to the catalog or to the media tracks |
+| `SUBSCRIPTION_REFUSED` | `0x1302` | The relay refused a subscription |
+| `ALL_TRACKS_REFUSED` | `0x1303` | The relay refused every media track; nothing is playable |
+| `SELECTION_FAILED` | `0x1304` | An explicit selection, such as an audio track, could not be adopted |
+
 ---
 
 ## `@openmoq/player` MoqtPlayer API
@@ -411,7 +464,7 @@ object; the higher-level `Player` instead emits `severity`, `code` and `message`
 | `knownTracks` | object | — | Pre-known codec metadata for TTFF optimization |
 | `catalog` | `{tracks}` | — | Inject catalog externally, skip catalog subscription |
 | `targetLatencyMs` | number | — | Live catch-up target |
-| `liveJumpThresholdMs` | number | 3000 | Live LOC jumps toward received media after 1 s of excess above this threshold; 0 disables |
+| `liveJumpThresholdMs` | number | 3000 | Live LOC jumps toward received media after 1 s of excess above this threshold; 0 disables; `jumpToLive()` works regardless |
 | `maxCatchUpRate` | number | 1.0 | Max playback rate for catch-up |
 | `authority` | string | — | CLIENT_SETUP AUTHORITY for tenant-routed relays (interop override; spec prohibits it over WebTransport) |
 | `warmStartCurrentGroup` | boolean | false | Join live LOC/CMAF/LOCMAF tracks mid-group via Joining FETCH on drafts 14/16/18, or a fill on drafts 22/23; non-fatal if refused |

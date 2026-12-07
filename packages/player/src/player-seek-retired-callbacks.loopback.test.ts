@@ -19,6 +19,7 @@ function object(f: Fixture, timestamp: bigint, independent: boolean) {
     { wireProfile: locWireProfileForDraft(f.draft), locVersion: 4 }) };
 }
 function retained(f: Fixture, kind: Callback) {
+  if (kind === 'stall-recovered') f.renderer.onStall?.(250);
   const callback = kind === 'stall' ? f.renderer.onStall
     : kind === 'stall-recovered' ? f.renderer.onStallRecovered : f.decoder.onError;
   expect(callback, 'the actual ordinary dispatcher must install this adapter callback').toBeTypeOf('function');

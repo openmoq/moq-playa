@@ -738,15 +738,31 @@ describe('MoqtPlayer', () => {
     );
   });
 
+  it('destroys after a fatal error on an already closed mock session', async () => {
+    const adapter = createMockAdapter(), player = new MoqtPlayer(createConfig(adapter));
+    const loading = player.load();
+    await resolveConnect(adapter);
+    // Model a post-close error with no subsequent onClose callback.
+    (adapter.session as unknown as { state: string }).state = 'closed';
+    adapter._triggerError(new MoqtConnectionError('transport lost', { errorSource: 'transport', isFatal: true }));
+    await expect(loading).rejects.toThrow('during establishment');
+    let destroyed = false;
+    const destruction = player.destroy().then(() => { destroyed = true; });
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    expect(destroyed).toBe(true);
+    await destruction;
+  });
+
   it('emits session_closed when adapter closes', async () => {
     const adapter = createMockAdapter();
     const player = new MoqtPlayer(createConfig(adapter));
     const fn = vi.fn();
     player.on('session_closed', fn);
-    player.load();
+    const loading = player.load();
     await resolveConnect(adapter);
 
     adapter._triggerClose(0, 'clean close');
+    await expect(loading).rejects.toThrow('during establishment');
 
     expect(fn).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1010,6 +1026,19 @@ describe('MoqtPlayer', () => {
       expect(fn).toHaveBeenCalledWith(
         expect.objectContaining({ type: 'session_established' }),
       );
+    });
+
+    it('carries the negotiated draft in session_established', async () => {
+      const adapter = createMockAdapter();
+      adapter.draftVersion = 18;
+      const player = new MoqtPlayer(createConfig(adapter));
+      const fn = vi.fn();
+      player.on('session_established', fn);
+      const loadPromise = player.load();
+      await resolveConnect(adapter);
+      await loadPromise;
+
+      expect(fn).toHaveBeenCalledExactlyOnceWith({ type: 'session_established', selectedVersion: 18n });
     });
   });
 
@@ -1755,6 +1784,7 @@ describe('MoqtPlayer', () => {
           },
         });
         expect((adapter.subscribe as any).mock.calls.length).toBe(before + 1);
+        expect(player.stats.recoveryActionCount).toBe(1);
       });
 
       it('emits nothing for draft-18 EXPIRED, which reuses 0x06', async () => {
@@ -3466,6 +3496,138 @@ describe('MoqtPlayer', () => {
         expect(player.stats.totalStallDurationMs).toBe(43_360);
       });
 
+      it.each(['ignored', 'uncancellable'] as const)('counts only admitted stall time after a late-audio slip: %s', async (episode) => {
+        const { player, renderer } = await playerWithRenderer(createMockAdapter());
+        // Model ending video and sustained late audio through the real dispatcher.
+        const internal = player as unknown as {
+          videoDeliveryEnding(): boolean;
+          stateMachine: { transition(state: 'playing'): void };
+          absorbLateAudio(offset: number, object: object, pipeline: unknown, sync: unknown): boolean;
+          audioPipeline: unknown;
+          liveAudioObjects: WeakSet<object>;
+          playbackIntent: boolean;
+          syncController: { hasReference: boolean; slipReference(byUs: number): void };
+        };
+        internal.stateMachine.transition('playing');
+        if (episode === 'ignored') vi.spyOn(internal, 'videoDeliveryEnding').mockReturnValue(true);
+        else delete renderer.cancelStallEpisode;
+        internal.playbackIntent = true;
+        vi.spyOn(internal.syncController, 'hasReference', 'get').mockReturnValue(true);
+        const slip = vi.spyOn(internal.syncController, 'slipReference');
+        const recovered: number[] = [];
+        player.on('stall_recovered', event => recovered.push(event.durationMs));
+        clockTime = 1_000_000;
+        renderer.onStall(250);
+        expect(player.stats.stallCount).toBe(episode === 'ignored' ? 0 : 1);
+        renderer.flush.mockClear();
+        const late = {};
+        internal.liveAudioObjects.add(late);
+        clockTime = 7_600_000;
+        expect(internal.absorbLateAudio(-200_000, late, internal.audioPipeline, internal.syncController)).toBe(false);
+        clockTime = 8_000_000;
+        expect(internal.absorbLateAudio(-200_000, late, internal.audioPipeline, internal.syncController)).toBe(true);
+        expect(slip).toHaveBeenCalledWith(700_000);
+        expect(renderer.flush).toHaveBeenCalledOnce();
+        expect(player.stats.totalStallDurationMs).toBe(episode === 'ignored' ? 0 : 7250);
+        renderer.onStallRecovered(8000);
+        expect(recovered).toEqual(episode === 'ignored' ? [] : [8000]);
+        expect(player.stats.totalStallDurationMs).toBe(episode === 'ignored' ? 0 : 7250);
+        await player.destroy();
+      });
+
+      it.each(['jump', 'slip', 'pause', 'recovery'] as const)('totals a stall ended by %s without changing output or events', async (ending) => {
+        const adapter = createMockAdapter();
+        const { player, renderer } = await playerWithRenderer(adapter);
+        // Model the live edge while exercising the real jump and dispatcher.
+        const internal = player as unknown as {
+          checkLiveJump(): void;
+          absorbLateAudio(offset: number, object: object, pipeline: unknown, sync: unknown): boolean;
+          audioPipeline: unknown;
+          liveAudioObjects: WeakSet<object>;
+          playbackIntent: boolean;
+          stateMachine: { transition(state: 'playing'): void };
+          _selection: { video: unknown };
+          livePlaybackRecord(): { newest: Map<string, number>; since: number | null };
+          syncController: { hasReference: boolean; computeAudioRenderTime(): { offsetUs: number }; advanceReference(byUs: number): void; slipReference(byUs: number): void };
+          commandDispatcher: { dispatch(command: unknown): void };
+        };
+        internal.stateMachine.transition('playing');
+        internal._selection = { ...internal._selection, video: { name: 'video' } };
+        const record = { newest: new Map([['video', 10_000_000], ['audio', 10_000_000]]), since: 0 };
+        vi.spyOn(internal, 'livePlaybackRecord').mockReturnValue(record);
+        vi.spyOn(internal.syncController, 'hasReference', 'get').mockReturnValue(true);
+        vi.spyOn(internal.syncController, 'computeAudioRenderTime').mockReturnValue({ offsetUs: 5_000_000 });
+        const advance = vi.spyOn(internal.syncController, 'advanceReference');
+        const slip = vi.spyOn(internal.syncController, 'slipReference');
+        const dispatch = vi.spyOn(internal.commandDispatcher, 'dispatch');
+        const events: unknown[] = [];
+        player.on('stall', event => events.push(event));
+        player.on('stall_recovered', event => events.push(event));
+        player.on('recovery_action', event => events.push(event));
+        clockTime = 1_000_000;
+        renderer.onStall(250);
+        const detectionEvents = events.slice();
+        expect(detectionEvents).toEqual([
+          { type: 'stall', durationMs: 250 },
+          { type: 'recovery_action', action: { type: 'skip_forward' } },
+        ]);
+        dispatch.mockClear();
+        renderer.flush.mockClear();
+        const lateObject = {};
+        if (ending === 'slip') {
+          internal.playbackIntent = true;
+          internal.liveAudioObjects.add(lateObject);
+          clockTime = 7_600_000;
+          expect(internal.absorbLateAudio(-200_000, lateObject, internal.audioPipeline, internal.syncController)).toBe(false);
+        }
+        clockTime = 8_000_000;
+        if (ending === 'jump') internal.checkLiveJump();
+        else if (ending === 'slip') expect(internal.absorbLateAudio(-200_000, lateObject, internal.audioPipeline, internal.syncController)).toBe(true);
+        else if (ending === 'pause') player.pause();
+        else renderer.onStallRecovered(7250);
+        expect(events).toEqual([...detectionEvents, ...(ending === 'jump'
+          ? [{ type: 'recovery_action', action: { type: 'jump_to_live', trigger: 'latency', byMs: 4500 } }]
+          : ending === 'recovery' ? [{ type: 'stall_recovered', durationMs: 7250 }] : [])]);
+        expect(dispatch.mock.calls).toEqual(ending === 'jump'
+          ? [[{ type: 'reset', mediaType: 'audio', reason: 'live latency jump' }]]
+          : ending === 'slip' ? [[{ type: 'reset', mediaType: 'audio', reason: 'sustained late audio' }]] : []);
+        expect(advance.mock.calls).toEqual(ending === 'jump' ? [[4_500_000]] : []);
+        expect(slip.mock.calls).toEqual(ending === 'slip' ? [[700_000]] : []);
+        expect(renderer.flush).toHaveBeenCalledTimes(ending === 'recovery' ? 0 : 1);
+        expect(renderer.cancelStallEpisode).toHaveBeenCalledTimes(ending === 'recovery' ? 0 : 1);
+        expect(player.stats.recoveryActionCount).toBe(ending === 'jump' ? 2 : 1);
+        expect(player.stats.stallCount).toBe(1);
+        expect(player.stats.totalStallDurationMs).toBe(ending === 'pause' ? 0 : 7250);
+        // Another catch-up cannot count a recovered or cancelled episode again.
+        clockTime = 14_000_000;
+        internal.checkLiveJump();
+        expect(player.stats.totalStallDurationMs).toBe(ending === 'pause' ? 0 : 7250);
+        await player.destroy();
+      });
+
+      it.each([false, true])('counts stall actions and only an admitted pipeline recovery: suppressed=%s', async (suppressed) => {
+        const { player, renderer } = await playerWithRenderer(createMockAdapter());
+        // Drive pipeline event delivery without requiring missing media groups.
+        const internal = player as unknown as {
+          handlePipelineEvent(mediaType: 'video', event: { type: 'recovery'; action: { type: 'skip_forward' } }): void;
+        };
+        const actions: unknown[] = [];
+        player.on('recovery_action', event => actions.push(event.action));
+        renderer.onStall(250);
+        renderer.onStallRecovered(500);
+        renderer.onStall(250);
+        renderer.onStallRecovered(500);
+        renderer.onStall(250);
+        if (suppressed) player.hooks.onRecovery.add(() => null);
+        internal.handlePipelineEvent('video', { type: 'recovery', action: { type: 'skip_forward' } });
+        expect(actions).toEqual([
+          { type: 'skip_forward' }, { type: 'skip_forward' },
+          { type: 'jump_to_live', trigger: 'stalls' }, ...(suppressed ? [] : [{ type: 'skip_forward' }]),
+        ]);
+        expect(player.stats.recoveryActionCount).toBe(suppressed ? 3 : 4);
+        await player.destroy();
+      });
+
       it('counts a detected stall that never recovers, without duration', async () => {
         const adapter = createMockAdapter();
         const { player, renderer } = await playerWithRenderer(adapter);
@@ -4930,7 +5092,7 @@ describe('MoqtPlayer', () => {
       expect(errors[0].error.severity).toBe('fatal');
     });
 
-    it('maps MoqtConnectionError errorSource "control" to CONTROL_STREAM_LOST code', async () => {
+    it.each([true, false])('maps control error fatality %s to its connection code', async isFatal => {
       const adapter = createMockAdapter();
       const player = new MoqtPlayer(createConfig(adapter));
       const loadPromise = player.load();
@@ -4941,10 +5103,10 @@ describe('MoqtPlayer', () => {
       player.on('error', (e) => errors.push(e));
 
       adapter._triggerError(new MoqtConnectionError('control stream error', {
-        errorSource: 'control',
+        errorSource: 'control', isFatal,
       }));
 
-      expect(errors[0].error.code).toBe(0x1000); // CONTROL_STREAM_LOST
+      expect(errors[0].error.code).toBe(isFatal ? 0x1000 : 0x1006);
     });
 
     it('maps MoqtConnectionError errorSource "data" to DATA_STREAM_RESET code', async () => {
@@ -5811,6 +5973,39 @@ describe('MoqtPlayer', () => {
       expect(snap.ttffBreakdown!.setupCompleteMs).toBe(50);
 
       dateSpy.mockRestore();
+    });
+
+    it('stamps transport connection and session setup at their own moments', async () => {
+      const adapter = createMockAdapter();
+      const now = Date.now();
+      const dateSpy = vi.spyOn(Date, 'now').mockReturnValue(now);
+      let resolveTransport!: (transport: never) => void;
+      const config = { ...createConfig(adapter),
+        createTransport: vi.fn(() => new Promise<never>(resolve => { resolveTransport = resolve; })) };
+      const player = new MoqtPlayer(config);
+      const loadPromise = player.load();
+      await vi.waitFor(() => expect(config.createTransport).toHaveBeenCalled());
+      dateSpy.mockReturnValue(now + 20);
+      resolveTransport({} as never);
+      await vi.waitFor(() => expect(adapter.connect).toHaveBeenCalled());
+      dateSpy.mockReturnValue(now + 50);
+      adapter._connectResolve?.();
+      await loadPromise;
+
+      expect(player.stats.ttffBreakdown).toMatchObject({ transportConnectedMs: 20, setupCompleteMs: 50 });
+      dateSpy.mockRestore();
+    });
+
+    it('leaves transport and setup times unknown for an already-connected adapter', async () => {
+      const adapter = createMockAdapter();
+      const player = new MoqtPlayer({ url: 'https://relay.example.com/moq', namespace: 'live/broadcast',
+        catalogBootstrap: 'subscribe', connection: adapter as unknown as MoqtConnection });
+      try {
+        await player.load();
+        expect(player.stats.ttffBreakdown!.transportConnectedMs).toBeNull();
+        expect(player.stats.ttffBreakdown!.setupCompleteMs).toBeNull();
+        expect(adapter.connect).not.toHaveBeenCalled();
+      } finally { await player.destroy(); }
     });
 
     it('records catalogReceived after catalog object', async () => {
@@ -8563,7 +8758,7 @@ describe('MoqtPlayer', () => {
     });
 
     /** Helper: load player with multi-track catalog. */
-    async function loadMultitrack(adapter: ReturnType<typeof createMockAdapter>) {
+    async function loadMultitrack(adapter: ReturnType<typeof createMockAdapter>, catalog = MULTITRACK_CATALOG_JSON) {
       const player = new MoqtPlayer(createConfig(adapter));
       const loadPromise = player.load();
       await resolveConnect(adapter);
@@ -8577,7 +8772,7 @@ describe('MoqtPlayer', () => {
         groupId: varint(0),
         subgroupId: varint(0),
         objectId: varint(0),
-        payload: new TextEncoder().encode(MULTITRACK_CATALOG_JSON),
+        payload: new TextEncoder().encode(catalog),
       } as MoqtObject);
 
       await new Promise(r => setTimeout(r, 0));
@@ -8748,6 +8943,34 @@ describe('MoqtPlayer', () => {
       expect(switchedFn).not.toHaveBeenCalled();
 
       await player.destroy();
+    });
+
+    it.each([
+      {
+        packaging: 'x-custom',
+        locmafVersion: undefined,
+        message: 'unsupported packaging "x-custom" (MSF-00 §5.1.12; MSF-01/02 §5.2.4)',
+      },
+      {
+        packaging: 'locmaf',
+        locmafVersion: '99.0',
+        message: 'unsupported locmafVersion "99.0" (LOCMAF §5)',
+      },
+    ])('selectVideoTrack() reports the unsupported $packaging reason', async ({ packaging, locmafVersion, message }) => {
+      // Exercise public selection with a parsed catalog and the transport double.
+      const catalog = JSON.parse(MULTITRACK_CATALOG_JSON);
+      catalog.tracks.push({ ...catalog.tracks[0], name: 'unsupported', packaging, locmafVersion });
+      const adapter = createMockAdapter();
+      const player = await loadMultitrack(adapter, JSON.stringify(catalog));
+      try {
+        const subscriptions = adapter.subscribe.mock.calls.length;
+        await expect(player.selectVideoTrack('unsupported')).rejects.toThrow(
+          `Cannot switch to "unsupported": ${message}`,
+        );
+        expect(adapter.subscribe.mock.calls).toHaveLength(subscriptions);
+      } finally {
+        await player.destroy();
+      }
     });
 
     it('selectVideoTrack() throws for unknown track name', async () => {
@@ -10631,10 +10854,10 @@ describe('MoqtPlayer', () => {
       // Populate a 3-track ladder
       qc.selectInitialTracks({
         tracks: [
-          { name: 'v0', role: 'video', altGroup: 1, codec: 'avc1.640028', bitrate: 3_000_000 },
-          { name: 'v1', role: 'video', altGroup: 1, codec: 'avc1.64001f', bitrate: 1_500_000 },
-          { name: 'v2', role: 'video', altGroup: 1, codec: 'avc1.4d4015', bitrate: 500_000 },
-          { name: 'v3', role: 'video', altGroup: 1, codec: 'avc1.64000d', bitrate: 250_000 },
+          { name: 'v0', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.640028', bitrate: 3_000_000 },
+          { name: 'v1', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.64001f', bitrate: 1_500_000 },
+          { name: 'v2', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.4d4015', bitrate: 500_000 },
+          { name: 'v3', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.64000d', bitrate: 250_000 },
         ],
       } as any, {});
 
@@ -10707,9 +10930,9 @@ describe('MoqtPlayer', () => {
       });
       qc.selectInitialTracks({
         tracks: [
-          { name: 'v0', role: 'video', altGroup: 1, codec: 'avc1.640028', bitrate: 3_000_000 },
-          { name: 'v1', role: 'video', altGroup: 1, codec: 'avc1.64001f', bitrate: 1_500_000 },
-          { name: 'v2', role: 'video', altGroup: 1, codec: 'avc1.4d4015', bitrate: 500_000 },
+          { name: 'v0', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.640028', bitrate: 3_000_000 },
+          { name: 'v1', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.64001f', bitrate: 1_500_000 },
+          { name: 'v2', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.4d4015', bitrate: 500_000 },
         ],
       } as any, {});
 
@@ -10739,8 +10962,8 @@ describe('MoqtPlayer', () => {
       });
       qc.selectInitialTracks({
         tracks: [
-          { name: 'v0', role: 'video', altGroup: 1, codec: 'avc1.640028', bitrate: 3_000_000 },
-          { name: 'v1', role: 'video', altGroup: 1, codec: 'avc1.64001f', bitrate: 1_500_000 },
+          { name: 'v0', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.640028', bitrate: 3_000_000 },
+          { name: 'v1', packaging: 'cmaf', role: 'video', altGroup: 1, codec: 'avc1.64001f', bitrate: 1_500_000 },
         ],
       } as any, {});
 
@@ -11830,7 +12053,7 @@ describe('MoqtPlayer — LOC wire profile follows the NEGOTIATED draft, not conf
     await player.destroy();
   });
 
-  it('a degraded candidate error does not abort the migration', async () => {
+  it.each(['data', 'control'] as const)('a degraded %s candidate error does not abort the migration', async errorSource => {
     const a1 = createMockAdapter();
     a1.draftVersion = 16;
     const player = new MoqtPlayer(createConfig(a1));
@@ -11846,18 +12069,20 @@ describe('MoqtPlayer — LOC wire profile follows the NEGOTIATED draft, not conf
     await vi.waitFor(() => expect(a2.subscribe).toHaveBeenCalled());
 
     const errorFn = vi.fn();
-    player.on('session_error', errorFn);
+    player.on('error', errorFn);
 
     // A degraded (data-stream) error on the candidate — e.g. a subgroup reset —
     // must NOT abort the migration, but IS relevant to the session about to become
     // current, so it is STAGED (not emitted yet).
-    a2._triggerError(new MoqtConnectionError('subgroup reset during establishment', { errorSource: 'data' }));
+    a2._triggerError(new MoqtConnectionError('subgroup reset during establishment', { errorSource, isFatal: false }));
     expect(errorFn).not.toHaveBeenCalled(); // deferred, not emitted during establishment
 
     await completeHeldReplacement(a2, sub, 7n);
     await expect(m).resolves.toBeUndefined();
     expect((player as unknown as { connection: unknown }).connection).toBe(a2);
-    expect(errorFn).toHaveBeenCalled(); // the staged diagnostic emits AFTER commit
+    expect(errorFn).toHaveBeenCalledWith(expect.objectContaining({ error: expect.objectContaining({
+      severity: 'degraded', code: errorSource === 'control' ? 0x1006 : 0x1001,
+    }) }));
     await player.destroy();
   });
 
@@ -11997,6 +12222,49 @@ describe('MoqtPlayer — LOC wire profile follows the NEGOTIATED draft, not conf
     expect(a2.onObject).toBeDefined();
     const pending = (player as unknown as { pendingObjectsByAlias: Map<bigint, unknown[]> }).pendingObjectsByAlias;
     expect(pending.has(999n)).toBe(false); // never re-buffered for the closed session
+    await player.destroy();
+  });
+
+  it('a request failure during committed drain preserves migration', async () => {
+    const a1 = createMockAdapter();
+    a1.draftVersion = 16;
+    const player = new MoqtPlayer(createConfig(a1));
+    const loadPromise = player.load();
+    await resolveConnect(a1);
+    await loadPromise;
+
+    const a2 = createMockAdapter();
+    a2.draftVersion = 18;
+    a2.close = vi.fn(async () => {});
+    const sub = holdSubscribe(a2);
+    const m = player.migrate(a2 as unknown as MoqtConnection);
+    await resolveConnect(a2);
+    await vi.waitFor(() => expect(a2.subscribe).toHaveBeenCalled());
+
+    const errors: Array<{ severity: string; code: number }> = [];
+    player.on('error', event => errors.push(event.error));
+    const migrated = vi.fn();
+    player.on('session_migrated', migrated);
+
+    const mgr = mgrOf(player) as unknown as { registerTrack: (a: bigint, n: string, t: string) => void; routeObject: (...a: unknown[]) => unknown };
+    // Staged on the alias the REPLACEMENT binds for video (its catalog is 7,
+    // video 8): adoption installs the prepared registrations and drops the
+    // retired session's, so an old-session alias would no longer route.
+    const obj = (alias: bigint): MoqtObject => ({ publisherPriority: 128,
+      kind: 'data', trackAlias: varint(alias),
+      groupId: varint(1), subgroupId: varint(0), objectId: varint(0),
+      extensions: new Uint8Array(0), payload: new Uint8Array([0x00]),
+    } as MoqtObject);
+    a2.onObject?.(9n, obj(8n));
+    a2.onObject?.(10n, obj(8n));
+    let routeCalls = 0;
+    vi.spyOn(mgr, 'routeObject').mockImplementation(() => { routeCalls++; a2._triggerError(new MoqtConnectionError('request reset during drain', { errorSource: 'control', isFatal: false })); });
+
+    await completeHeldReplacement(a2, sub, 7n);
+    await expect(m).resolves.toBeUndefined();
+    expect(migrated).toHaveBeenCalledOnce();
+    expect(routeCalls).toBe(2);
+    expect(errors).toContainEqual(expect.objectContaining({ severity: 'degraded', code: 0x1006 }));
     await player.destroy();
   });
 
