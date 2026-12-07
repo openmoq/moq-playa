@@ -40,6 +40,10 @@ export interface PlayerEventMap {
 
   /** Quality levels available from catalog. */
   'levelsloaded': LevelsloadedEvent;
+  /** Ordered quality list contents changed after ready. */
+  'levelschange': LevelschangeEvent;
+  /** Ordered audio list contents changed after ready. */
+  'audiotrackschange': AudiotrackschangeEvent;
   /** Quality level switched (ABR or manual). */
   'qualitychange': QualitychangeEvent;
   /** Audio output selection was adopted. */
@@ -105,6 +109,14 @@ export interface VolumechangeEvent {
 
 export interface LevelsloadedEvent {
   readonly levels: Level[];
+}
+
+export interface LevelschangeEvent {
+  readonly levels: Level[];
+}
+
+export interface AudiotrackschangeEvent {
+  readonly audioTracks: AudioTrack[];
 }
 
 export interface QualitychangeEvent {

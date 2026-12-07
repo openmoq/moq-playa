@@ -25,6 +25,8 @@ export type {
   SeekedEvent,
   VolumechangeEvent,
   LevelsloadedEvent,
+  LevelschangeEvent,
+  AudiotrackschangeEvent,
   QualitychangeEvent,
   AudiochangeEvent,
   AudiochangefailedEvent,

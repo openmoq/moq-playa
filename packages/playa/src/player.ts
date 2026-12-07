@@ -161,6 +161,8 @@ export class Player {
   // Keep ready readback stable while reentrant selections commit their final value.
   private readyLiveness: boolean | undefined;
   private reportedLiveness: boolean | undefined;
+  private reportedLevels = '';
+  private reportedAudioTracks = '';
   private liveTracks = new Map<string, CatalogTrack>();
   private _currentTime = 0;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
@@ -913,6 +915,7 @@ export class Player {
   }
 
   private applySelection(selection: MediaSelectionSnapshot, catalog: CatalogState | null, updateOutput: boolean): void {
+    if (this.presentationRetired) return;
     const previous = this.adoptedSelection?.audio;
     this.adoptedSelection = selection;
     this._autoQuality = selection.autoQuality;
@@ -954,7 +957,35 @@ export class Player {
       const views = programs.programs.find(item => item.id === this.acceptedProgram)?.views;
       this.emitter.emit('viewchange', { view: views?.find(item => item.id === this.acceptedView) ?? null });
     }
-    if (this.adoptedSelection === selection) this.emitLiveness();
+    if (this.adoptedSelection === selection) {
+      this.emitListChanges();
+      this.emitLiveness();
+    }
+  }
+
+  // Ordered public contents define equality; index is derived from the position.
+  private levelsKey(): string {
+    return JSON.stringify(this._levels.map(t => [t.id, t.namespace, t.trackName, t.label, t.codec, t.width, t.height, t.bitrate]));
+  }
+
+  private audioTracksKey(): string {
+    return JSON.stringify(this._audioTracks.map(t => [t.id, t.namespace, t.trackName, t.label, t.language, t.codec]));
+  }
+
+  private emitListChanges(): void {
+    if (this.presentationRetired || !this.catalogReady || this.readyLiveness !== undefined) return;
+    const levels = this.levelsKey();
+    if (levels !== this.reportedLevels) {
+      this.reportedLevels = levels;
+      this.emitter.emit('levelschange', { levels: this._levels });
+    }
+    // A listener can destroy the player or synchronously replace both lists.
+    if (this.presentationRetired) return;
+    const audioTracks = this.audioTracksKey();
+    if (audioTracks !== this.reportedAudioTracks) {
+      this.reportedAudioTracks = audioTracks;
+      this.emitter.emit('audiotrackschange', { audioTracks: this._audioTracks });
+    }
   }
 
   private updateLiveness(video: CatalogTrack | undefined, audio: CatalogTrack | undefined, selection?: MediaSelectionSnapshot): void {
@@ -993,12 +1024,15 @@ export class Player {
 
   private emitCatalogReady(): void {
     if (this.presentationRetired || this._isLive === undefined) return;
+    this.reportedLevels = this.levelsKey();
+    this.reportedAudioTracks = this.audioTracksKey();
     this.readyLiveness = this.reportedLiveness = this._isLive;
     try {
       this.emitter.emit('ready', { levels: this._levels, audioTracks: this._audioTracks, duration: this._duration, isLive: this._isLive });
     } finally {
       this.readyLiveness = undefined;
       this.catalogReady = true;
+      this.emitListChanges();
       this.emitLiveness();
     }
     this.emitter.emit('levelsloaded', { levels: this._levels });

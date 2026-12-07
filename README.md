@@ -222,6 +222,8 @@ player.on('ready',          ({ levels, audioTracks, isLive }) => console.log(lev
 player.on('timeupdate',     ({ currentTime }) => console.log(currentTime));
 player.on('durationchange', ({ duration }) => console.log(duration));
 player.on('livechange',     ({ isLive }) => console.log(isLive)); // Changed catalog or adopted selection after ready; never after destroy.
+player.on('levelschange',   ({ levels }) => console.log(levels)); // Changed list contents after ready; never after destroy.
+player.on('audiotrackschange', ({ audioTracks }) => console.log(audioTracks)); // Changed list contents after ready; never after destroy.
 player.on('seeking',        ({ targetTime }) => console.log(targetTime));
 player.on('seeked',         ({ currentTime }) => console.log(currentTime));
 player.on('qualitychange',  ({ level, auto }) => console.log(level, auto));
@@ -234,6 +236,8 @@ player.on('unstall',        ({ durationMs }) => console.log(durationMs)); // Ful
 player.on('error',          ({ severity, code, message }) => console.error(severity, code, message));
 player.on('statechange',    ({ state }) => console.log(state));
 ```
+
+`levelschange` and `audiotrackschange` report changed list contents after `ready`: an entry added, removed or moved, or a change to its identity or displayed fields (`index` follows position). A program or view selection can change the lists; a quality or audio switch that leaves the choices unchanged fires neither. The new list is already in `player.levels` or `player.audioTracks` when the event fires, and changes made during `ready` are reported after it. `levelsloaded` still fires once per catalog arrival.
 
 Register event listeners before `load()` to observe startup events. The lifecycle,
 state and event lines above illustrate separate API calls, not a playback script.
