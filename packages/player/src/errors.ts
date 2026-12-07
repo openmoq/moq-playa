@@ -112,6 +112,8 @@ export const PlayerErrorCode = {
   CMAF_INIT_TIMEOUT: 0x1203,
   /** Catalog delivery is still pending after the diagnostic deadline; nonfatal. */
   CATALOG_WAIT_TIMEOUT: 0x1204,
+  /** Catalog subscription send failed, ended before arrival, or retrieval overflowed. Fatal. */
+  CATALOG_LOAD_FAILED: 0x1205,
 
   // ── Playback (0x1300) ────────────────────────────────────
   /** Seek failed — timeline lookup or REQUEST_UPDATE error. @see MSF §7 */

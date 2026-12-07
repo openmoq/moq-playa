@@ -11,7 +11,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { MoqtPlayer } from './player.js';
+import { MoqtPlayer, PlayerErrorCode } from './index.js';
 import { CATALOG_BOOTSTRAP_INACTIVITY_MS } from './catalog-bootstrap.js';
 import type { MoqtPlayerConfig } from './config.js';
 import type { MoqtConnection, GoawayNotice } from '@openmoq/webtransport';
@@ -4276,5 +4276,77 @@ describe('catalog bootstrap wiring — terminal evidence requires a peer FIN', (
         await flush();
 
         expect(kinds).toEqual(['fin']);
+    });
+});
+
+
+describe('catalog and media failure codes with a modeled connection', () => {
+    it('exports the catalog failure value from the public entry point', () => {
+        expect(PlayerErrorCode.CATALOG_LOAD_FAILED).toBe(0x1205);
+    });
+
+    it('reports a catalog send failure through the engine event', async () => {
+        const adapter = createMockAdapter();
+        adapter.subscribe.mockRejectedValueOnce(new Error('send failed'));
+        const player = makePlayer(adapter, { catalogBootstrap: 'subscribe' });
+        const errors: unknown[] = [];
+        player.on('error', e => errors.push(e.error));
+        try {
+            const loaded = expect(player.load()).rejects.toThrow('send failed');
+            await vi.waitFor(() => expect(adapter.connect).toHaveBeenCalled());
+            adapter._connectResolve();
+            await loaded;
+            expect(errors).toEqual([expect.objectContaining({ severity: 'fatal', source: 'catalog',
+                code: 0x1205, message: 'Catalog subscription failed to send: send failed' })]);
+        } finally { await player.destroy(); }
+    });
+
+    it.each(['subscribe', 'auto'] as const)('distinguishes an ended catalog from a media send failure in %s mode', async mode => {
+        const endedAdapter = createMockAdapter();
+        const ended = await loadPlayer(endedAdapter, { catalogBootstrap: 'subscribe' });
+        try {
+            ackCatalog(endedAdapter);
+            endedAdapter._triggerMessage({ type: 'PUBLISH_DONE', requestId: varint(1n),
+                statusCode: varint(2n), streamCount: varint(0n), errorReason: 'track ended',
+            } as ControlMessage);
+            endedAdapter.subscribe.mock.calls[0]![2].onDrained(1n);
+            expect.soft(ended.errors).toEqual([expect.objectContaining({ severity: 'fatal', source: 'player',
+                code: 0x1205, message: 'catalog track ended before a catalog was received' })]);
+        } finally { await ended.player.destroy(); }
+        const adapter = createMockAdapter();
+        const { player, errors } = await loadPlayer(adapter, { catalogBootstrap: mode });
+        try {
+            adapter.subscribe.mockRejectedValueOnce(new Error('media send failed'));
+            ackCatalog(adapter);
+            if (mode === 'auto') {
+                adapter._triggerMessage({ type: 'FETCH_OK', requestId: varint(3n), endOfTrack: 0,
+                    endLocation: { group: varint(0n), object: varint(0n) }, parameters: new Map(),
+                } as ControlMessage);
+                await deliverFetchObject(adapter, 3n, 400n, 0n, 0n, enc(CATALOG));
+                adapter._triggerStreamClosed(400n);
+            } else {
+                adapter._triggerObject(400n, { kind: 'data', trackAlias: varint(1n), groupId: varint(0n),
+                    subgroupId: varint(0n), objectId: varint(0n), publisherPriority: 128, payload: enc(CATALOG),
+                } as MoqtObject);
+            }
+            await vi.waitFor(() => expect(errors).toEqual([expect.objectContaining({ severity: 'fatal',
+                source: 'player', code: PlayerErrorCode.LOAD_FAILED, message: 'Media subscription failed: media send failed' })]));
+            expect(PlayerErrorCode.LOAD_FAILED).toBe(0x1301);
+        } finally { await player.destroy(); }
+    });
+
+    it('reports catalog retrieval overflow with the catalog code', async () => {
+        const adapter = createMockAdapter();
+        const { player, errors } = await loadPlayer(adapter, { catalogBootstrap: 'subscribe' });
+        try {
+            for (let i = 0; i < 257; i++) {
+                adapter._triggerObject(BigInt(4000 + i), { kind: 'data', trackAlias: varint(1n),
+                    groupId: varint(0n), subgroupId: varint(0n), objectId: varint(BigInt(i)),
+                    publisherPriority: 128, payload: enc(CATALOG),
+                } as MoqtObject);
+            }
+            expect(errors).toEqual([expect.objectContaining({ severity: 'fatal', source: 'player', code: 0x1205,
+                message: 'catalog pre-alias parking overflow during legacy retrieval — a truncated catalog cannot be accepted' })]);
+        } finally { await player.destroy(); }
     });
 });

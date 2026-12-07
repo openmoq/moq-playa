@@ -5851,7 +5851,7 @@ export class MoqtPlayer {
           throw err;
         }
         this.failCatalogPlayback(createPlayerError(
-          'fatal', 'catalog', PlayerErrorCode.LOAD_FAILED,
+          'fatal', 'catalog', PlayerErrorCode.CATALOG_LOAD_FAILED,
           `Catalog subscription failed to send: ${err instanceof Error ? err.message : String(err)}`,
         ));
       }
@@ -9996,7 +9996,7 @@ export class MoqtPlayer {
       // Ended OR retriable and still no base after the whole drain window:
       // nothing further can arrive.
       this.failCatalogPlayback(createPlayerError(
-        'fatal', 'player', PlayerErrorCode.LOAD_FAILED,
+        'fatal', 'player', PlayerErrorCode.CATALOG_LOAD_FAILED,
         'catalog track ended before a catalog was received',
       ));
       return;
@@ -10602,7 +10602,7 @@ export class MoqtPlayer {
    * legacy terminal, and unsubscribe exactly once. All CLEANUP runs before
    * any publication, and the slot is nulled ONLY while it still holds the
    * terminating request — re-entrant application code that installed a newer
-   * request is never disturbed. `fatalReason` surfaces LOAD_FAILED last,
+   * request is never disturbed. `fatalReason` surfaces CATALOG_LOAD_FAILED last,
    * when the caller has not already surfaced one.
    */
   private terminateCatalogRetrieval(conn: MoqtConnection, terminatingReqId: bigint | null, fatalReason: string | null): void {
@@ -10617,7 +10617,7 @@ export class MoqtPlayer {
     }
     if (fatalReason !== null) {
       this.failCatalogPlayback(createPlayerError(
-        'fatal', 'player', PlayerErrorCode.LOAD_FAILED, fatalReason,
+        'fatal', 'player', PlayerErrorCode.CATALOG_LOAD_FAILED, fatalReason,
       ));
     }
   }

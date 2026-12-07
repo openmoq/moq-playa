@@ -409,6 +409,8 @@ situation and recoverable in another.
 `@openmoq/playa` exports `PlayerErrorCode`, to compare `code` by name, and its
 `PlayerErrorCodeValue` type.
 
+`MoqtPlayer` and facade integrators now receive `CATALOG_LOAD_FAILED` (0x1205) instead of `LOAD_FAILED` (0x1301) when the catalog subscription cannot be sent, ends before a catalog arrives, or catalog retrieval overflows.
+
 | Code | Value | Meaning |
 |------|-------|---------|
 | `CONTROL_STREAM_LOST` | `0x1000` | The MOQT control stream was lost; the session is over |
@@ -428,8 +430,9 @@ situation and recoverable in another.
 | `CMAF_INIT_INVALID` | `0x1202` | A selected CMAF track's codec string or inline init data is missing or invalid |
 | `CMAF_INIT_TIMEOUT` | `0x1203` | A CMAF track produced no init segment, or no frame rendered, before the bootstrap deadline |
 | `CATALOG_WAIT_TIMEOUT` | `0x1204` | The catalog has not arrived by the diagnostic deadline; the player keeps waiting |
+| `CATALOG_LOAD_FAILED` | `0x1205` | Catalog subscription send failed, the track ended before a catalog arrived, or retrieval overflowed; fatal |
 | `SEEK_FAILED` | `0x1300` | A seek failed |
-| `LOAD_FAILED` | `0x1301` | Startup could not subscribe to the catalog or to the media tracks |
+| `LOAD_FAILED` | `0x1301` | Startup could not subscribe to the media tracks (media subscriptions only) |
 | `SUBSCRIPTION_REFUSED` | `0x1302` | The relay refused a subscription |
 | `ALL_TRACKS_REFUSED` | `0x1303` | The relay refused every media track; nothing is playable |
 | `SELECTION_FAILED` | `0x1304` | An explicit selection, such as an audio track, could not be adopted |
