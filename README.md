@@ -192,6 +192,7 @@ await player.destroy();     // tear down connection and clean up
 player.state          // 'idle' | 'loading' | 'playing' | 'paused' | 'ended' | 'error'
 player.currentTime    // ms; sampled on access, including hidden/no-RAF reads
 player.duration       // known timeline duration in ms, otherwise undefined
+player.isLive         // planned selection at ready, then adopted video or audio is live; undefined before catalog acceptance
 player.seekable       // current timeline covers the selected media identities
 player.volume         // 0–1
 player.muted          // boolean
@@ -217,9 +218,10 @@ if (spanish?.id) await player.selectAudioTrack(spanish.id);
 player.setAudioTrack(index);     // compatibility wrapper; handles rejection
 
 // Events
-player.on('ready',          ({ levels, audioTracks }) => console.log(levels, audioTracks));
+player.on('ready',          ({ levels, audioTracks, isLive }) => console.log(levels, audioTracks, isLive)); // Planned selection at catalog acceptance.
 player.on('timeupdate',     ({ currentTime }) => console.log(currentTime));
 player.on('durationchange', ({ duration }) => console.log(duration));
+player.on('livechange',     ({ isLive }) => console.log(isLive)); // Changed catalog or adopted selection after ready; never after destroy.
 player.on('seeking',        ({ targetTime }) => console.log(targetTime));
 player.on('seeked',         ({ currentTime }) => console.log(currentTime));
 player.on('qualitychange',  ({ level, auto }) => console.log(level, auto));

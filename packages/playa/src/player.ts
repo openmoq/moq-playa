@@ -156,6 +156,12 @@ export class Player {
   private _volume: number;
   private _muted: boolean;
   private _duration: number | undefined;
+  private _isLive: boolean | undefined;
+  private catalogReady = false;
+  // Keep ready readback stable while reentrant selections commit their final value.
+  private readyLiveness: boolean | undefined;
+  private reportedLiveness: boolean | undefined;
+  private liveTracks = new Map<string, CatalogTrack>();
   private _currentTime = 0;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -294,6 +300,11 @@ export class Player {
     const observation = this.engine.videoPresentation;
     return this.presentationRetired ? null : observation;
   }
+
+  /** Whether the planned selection at ready, then adopted video or audio, is live. Undefined before catalog acceptance.
+   * Empty or unresolved selections retain the last known value.
+   * Retains its last value after destroy; no further livechange events are emitted. */
+  get isLive(): boolean | undefined { return this.readyLiveness ?? this._isLive; }
 
   /** Stream duration in ms, or undefined for live. */
   get duration(): number | undefined { return this._duration; }
@@ -928,6 +939,7 @@ export class Player {
         this.setRenderSelection(menu.video, menu.audio, selection.audio === null && selection.audioChoices.length > 0);
       } else if (this.webAudioRequired !== previousAudioOutput) this.applyVolumeState();
     }
+    this.updateLiveness(menu.video, menu.audio, selection);
     if (updateOutput && selection.audio !== null && this._currentAudioTrack >= 0
         && (previous === undefined || previous === null
           || identityKey(previous.namespaceFields, previous.name) !== identityKey(selection.audio.namespaceFields, selection.audio.name))) {
@@ -942,6 +954,32 @@ export class Player {
       const views = programs.programs.find(item => item.id === this.acceptedProgram)?.views;
       this.emitter.emit('viewchange', { view: views?.find(item => item.id === this.acceptedView) ?? null });
     }
+    if (this.adoptedSelection === selection) this.emitLiveness();
+  }
+
+  private updateLiveness(video: CatalogTrack | undefined, audio: CatalogTrack | undefined, selection?: MediaSelectionSnapshot): void {
+    if (this.presentationRetired) return;
+    const selected = { video, audio };
+    if (selection) {
+      const retained = new Map<string, CatalogTrack>();
+      for (const role of ['video', 'audio'] as const) {
+        const identity = selection[role];
+        const key = identity === null ? undefined : identityKey(identity.namespaceFields, identity.name);
+        selected[role] = key === undefined ? undefined : selected[role] ?? this.liveTracks.get(key);
+        if (key !== undefined && selected[role] !== undefined) retained.set(key, selected[role]);
+      }
+      this.liveTracks = retained;
+    }
+    if (selected.video === undefined && selected.audio === undefined) return;
+    this._isLive = selected.video?.isLive === true || selected.audio?.isLive === true;
+  }
+
+  private emitLiveness(): void {
+    const isLive = this._isLive;
+    if (this.presentationRetired || !this.catalogReady || this.readyLiveness !== undefined
+        || isLive === undefined || isLive === this.reportedLiveness) return;
+    this.reportedLiveness = isLive;
+    this.emitter.emit('livechange', { isLive });
   }
 
   private programChoices(): ReturnType<typeof programMenu> {
@@ -954,7 +992,15 @@ export class Player {
   }
 
   private emitCatalogReady(): void {
-    this.emitter.emit('ready', { levels: this._levels, audioTracks: this._audioTracks, duration: this._duration });
+    if (this.presentationRetired || this._isLive === undefined) return;
+    this.readyLiveness = this.reportedLiveness = this._isLive;
+    try {
+      this.emitter.emit('ready', { levels: this._levels, audioTracks: this._audioTracks, duration: this._duration, isLive: this._isLive });
+    } finally {
+      this.readyLiveness = undefined;
+      this.catalogReady = true;
+      this.emitLiveness();
+    }
     this.emitter.emit('levelsloaded', { levels: this._levels });
     if (this.options.autoplay ?? DEFAULTS.autoplay) this.play();
   }
@@ -1041,6 +1087,7 @@ export class Player {
         audio: composed.audio.state === 'selected' ? composed.audio.track.track : undefined,
       };
       this.setRenderSelection(selected.video, selected.audio);
+      this.updateLiveness(selected.video, selected.audio);
       if (selected.video !== undefined || selected.audio !== undefined) this.emitCatalogReady();
     });
 

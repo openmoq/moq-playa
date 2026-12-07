@@ -28,6 +28,8 @@ export interface PlayerEventMap {
   'timeupdate': TimeupdateEvent;
   /** Duration became available or changed. */
   'durationchange': DurationchangeEvent;
+  /** Selected liveness changed after ready; unchanged catalog or quality updates emit nothing. */
+  'livechange': LivechangeEvent;
   /** Seek started. */
   'seeking': SeekingEvent;
   /** Seek completed. */
@@ -69,6 +71,8 @@ export interface PlayerEventMap {
 }
 
 export interface ReadyEvent {
+  /** Whether the planned video or audio selection is live at catalog acceptance. */
+  readonly isLive: boolean;
   readonly levels: Level[];
   readonly audioTracks: AudioTrack[];
   readonly duration?: number | undefined;
@@ -80,6 +84,10 @@ export interface TimeupdateEvent {
 
 export interface DurationchangeEvent {
   readonly duration: number;
+}
+
+export interface LivechangeEvent {
+  readonly isLive: boolean;
 }
 
 export interface SeekingEvent {

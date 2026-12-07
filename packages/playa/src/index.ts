@@ -20,6 +20,7 @@ export type {
   ReadyEvent,
   TimeupdateEvent,
   DurationchangeEvent,
+  LivechangeEvent,
   SeekingEvent,
   SeekedEvent,
   VolumechangeEvent,
