@@ -129,7 +129,7 @@ it('starts a fresh read after reattachment when the previous read settles', asyn
     expect(h.read).toHaveBeenCalledTimes(2);
     const reports = h.drain().filter(f => f.kind === 'stats_report');
     expect(reports).toHaveLength(1);
-    expect(JSON.stringify(reports)).not.toContain('999');
+    expect(reports.flatMap(report => report.kind === 'stats_report' ? report.entries.map(entry => entry.id) : [])).not.toContain('old');
   } finally { await h.close(); }
 });
 it('registry disposal suppresses pending reads and all subsequent sampling', async () => {
