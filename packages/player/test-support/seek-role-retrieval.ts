@@ -32,7 +32,7 @@ async function fixture(draft: 18 | 22, live = false, observation?: NonNullable<C
   const timeline: TimelineState = { trackName: 'timeline', trackDuration: undefined, isLive: live,
     depends: ['video', 'audio'], entries: [{ mediaPts: 4000, location: [3, 0], wallclockTime: 0 },
       ...(live ? [{ mediaPts: 4020, location: [3, 1] as const, wallclockTime: 0 }] : [])] };
-  function role(name: 'video' | 'audio') {
+  function role(name: 'video' | 'audio', overrides: Partial<ConstructorParameters<typeof SeekRoleRetrieval>[0]> = {}) {
     const track: SeekRetrievalTrack = { role: name, name, namespace: ['a/b', 'show'] };
     const received: number[] = [], ended = vi.fn(), failures = vi.fn(), accepted = vi.fn();
     const liveProperties: Array<ReadonlyMap<bigint, readonly TrackPropertyValue[]>> = [];
@@ -59,7 +59,7 @@ async function fixture(draft: 18 | 22, live = false, observation?: NonNullable<C
       consume: async (object, _input, current, deliver) => { if (current()) await deliver(object); },
       onBridgeAdded: bridge => { if (!live) throw new Error('Finite fixture cannot open a bridge'); bridges.push(bridge); },
       onBridgeRemoved: bridge => { const index = bridges.indexOf(bridge); if (index >= 0) bridges.splice(index, 1); },
-      onEnded: ended, onProgress: vi.fn(), onFailure: failures,
+      onEnded: ended, onProgress: vi.fn(), onFailure: failures, ...overrides,
     });
     accepted.mockImplementation((page: object) => {
       // The output host completes only after both its data FIN and response.

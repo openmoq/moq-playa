@@ -16,16 +16,18 @@ export const init = buildInit({ trackId: 1, timescale: 1000, handler: 'vide' });
 export const locations = [[4000, [3, 0], 0], [6000, [3, 1], 0], [8000, [3, 2], 0]] as const;
 export const expectedPayloads = [Uint8Array.of(41, 42, 43, 44), Uint8Array.of(51, 52, 53, 54), Uint8Array.of(61, 62, 63, 64), Uint8Array.of(71, 72, 73, 74)];
 
-function objects() {
-  const encoder = new LocmafEncoder(), state = new LocmafGroupState(), context = parseLocmafTrackContext(init);
+export const soundInit = buildInit({ trackId: 2, timescale: 1000, handler: 'soun' });
+function objects(initial = init, trackId = 1) {
+  const encoder = new LocmafEncoder(), state = new LocmafGroupState(), context = parseLocmafTrackContext(initial);
   return [4000n, 6000n, 8000n, 10000n].map((bmdt, index) => {
-    const cmaf = buildChunk({ trackId: 1, bmdt, samples: [{ duration: 2000, size: 4, flags: index ? NON_SYNC_FLAGS : SYNC_FLAGS }], mdat: expectedPayloads[index]! });
+    const cmaf = buildChunk({ trackId, bmdt, samples: [{ duration: 2000, size: 4, flags: index ? NON_SYNC_FLAGS : SYNC_FLAGS }], mdat: expectedPayloads[index]! });
     const object = encoder.encode(cmaf, state, context, false, BigInt(index));
     if (object.kind !== 'moof' || object.header.full !== (index === 0)) throw new Error('Expected one full LOCMAF header followed by a delta');
     return serializeLocmafObject(object);
   });
 }
 export const payloads = objects();
+export const soundPayloads = objects(soundInit, 2);
 export function mdat(bytes: Uint8Array): Uint8Array {
   for (let offset = 0; offset + 8 <= bytes.length;) {
     const size = new DataView(bytes.buffer, bytes.byteOffset + offset, 4).getUint32(0);
@@ -38,7 +40,7 @@ export function mdat(bytes: Uint8Array): Uint8Array {
 
 type WireFetch = { id: bigint; namespace: string[]; name: string; start: { group: bigint; object: bigint }; end: { group: bigint; object: bigint }; filter?: readonly bigint[] };
 // Real player + SDK/Session + format consumers. Native append and landing are controlled witnesses, not browser decoding.
-export async function fixture(draft: 18 | 22, live: boolean, indexed: readonly (readonly [number, readonly [number, number], number])[] = locations, options: {connectionTimeoutMs?:number; receiptClock?:boolean; startPaused?: boolean; playerConfig?: Partial<MoqtPlayerConfig>; buffers?: { min?: number; target?: number }; rateOutput?: Pick<MediaSourceLike, 'setPlaybackRate' | 'getBufferAheadUs'>} = {}) {
+export async function fixture(draft: 18 | 22, live: boolean, indexed: readonly (readonly [number, readonly [number, number], number])[] = locations, options: {audio?: boolean; reconnect?: () => MoqtConnection; connectionTimeoutMs?:number; receiptClock?:boolean; startPaused?: boolean; playerConfig?: Partial<MoqtPlayerConfig>; buffers?: { min?: number; target?: number }; rateOutput?: Pick<MediaSourceLike, 'setPlaybackRate' | 'getBufferAheadUs'>} = {}) {
   let now = 100_000;
   const { a, b } = createLoopback();
   const client = new MoqtConnection(draft, { terminatedAliasTtlMs: 50 }), server = new MoqtConnection(draft, { role: 'server' });
@@ -98,10 +100,11 @@ export async function fixture(draft: 18 | 22, live: boolean, indexed: readonly (
   };
   server.onError = error => { errors.push(`peer: ${error.message}`); };
   const connected = server.connect(b); void connected.catch(error => { errors.push(String(error)); });
+  let connections = 0;
   const player = new MoqtPlayer({ ...options.playerConfig, url: 'https://seek-live.invalid/moq', namespace: ['live', 'show'], draftVersion: draft,
     ...(options.receiptClock ? { clock: { now: () => now } } : {}),
-    connectionTimeoutMs: options.connectionTimeoutMs ?? 10_000, disableAudio: true, catalogBootstrap: 'subscribe', locmafDecoding: 'mse', logLevel: 'none',
-    createConnection: () => client, createTransport: async () => a, createMediaSource: () => source,
+    connectionTimeoutMs: options.connectionTimeoutMs ?? 10_000, disableAudio: !options.audio, catalogBootstrap: 'subscribe', locmafDecoding: 'mse', logLevel: 'none',
+    createConnection: () => connections++ && options.reconnect ? options.reconnect() : client, createTransport: async () => a, createMediaSource: () => source,
     createCmafAssembler: callbacks => {
       const assembler = new CmafAssembler(callbacks); placements.push(vi.spyOn(assembler, 'setPresentationPlacement')); return assembler;
     },
@@ -122,13 +125,17 @@ export async function fixture(draft: 18 | 22, live: boolean, indexed: readonly (
     const onStreamClosed = client.onStreamClosed;
     client.onStreamClosed = (id, error, terminal) => { terminals.push({ id, terminal }); onStreamClosed?.(id, error, terminal); };
     await server.acceptSubscribe(subscriptions.find(sub => sub.name === 'catalog')!.id, 100n);
-    await send(100n, enc.encode(JSON.stringify({ version: '1', initDataList: [{ id: 'video-init', type: 'inline', data: Buffer.from(init).toString('base64') }], tracks: [
+    await send(100n, enc.encode(JSON.stringify({ version: '1', initDataList: [{ id: 'video-init', type: 'inline', data: Buffer.from(init).toString('base64') },
+      ...(options.audio ? [{ id: 'audio-init', type: 'inline', data: Buffer.from(soundInit).toString('base64') }] : [])], tracks: [
       { name: 'video', packaging: 'locmaf', locmafVersion: '0.3', role: 'video', isLive: live, buffers: options.buffers, codec: 'avc1.640028', width: 640, height: 360, bitrate: 500000, initRef: 'video-init' },
-      { name: 'timeline', packaging: 'mediatimeline', isLive: live, mimeType: 'application/json', depends: ['video'] },
+      ...(options.audio ? [{ name: 'audio', packaging: 'locmaf', locmafVersion: '0.3', role: 'audio', isLive: live,
+        codec: 'mp4a.40.2', samplerate: 48000, channelConfig: '2', initRef: 'audio-init' }] : []),
+      { name: 'timeline', packaging: 'mediatimeline', isLive: live, mimeType: 'application/json', depends: options.audio ? ['video', 'audio'] : ['video'] },
     ] })));
     expect(subscriptions.find(sub => sub.name === 'video'), JSON.stringify({ subscriptions, errors }, (_key, value) => typeof value === 'bigint' ? value.toString() : value)).toBeDefined();
     await server.acceptSubscribe(subscriptions.find(sub => sub.name === 'video')!.id, 200n);
     await server.acceptSubscribe(subscriptions.find(sub => sub.name === 'timeline')!.id, 300n);
+    if (options.audio) await server.acceptSubscribe(subscriptions.find(sub => sub.name === 'audio')!.id, 203n);
     await send(300n, enc.encode(JSON.stringify(live ? indexed : locations.slice(0, 2))));
     expect(source.initialize).toHaveBeenCalledOnce(); player.play(); if (options.startPaused !== false) player.pause();
     async function accept(index: number, endObject: bigint, endOfTrack: 0 | 1) {

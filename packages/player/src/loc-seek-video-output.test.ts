@@ -545,3 +545,69 @@ describe('inactive decoded-target readiness', () => {
     } finally { f.stop(); }
   });
 });
+
+it.each(['video', 'external'] as const)('control: an unpositioned replacement admits a fresh independent live frame after restart (%s)', async reference => {
+  const f = fixture('playing', reference);
+  try {
+    f.output.start(); f.output.activate();
+    expect(f.emit(3_100_000n).decision).toBe('hold');
+    f.output.restartClock();
+    expect(f.emit(9_000_000n).decision).toBe('enqueue');
+    f.renderer.renderTick(f.clock.now()); await f.flushMicrotasks();
+    expect(f.output.readPositionMs()).toBe(9000); expect(f.presented).toHaveBeenCalledExactlyOnceWith(9000); expect(f.error).not.toHaveBeenCalled();
+  } finally { f.stop(); }
+});
+
+it('preserves the reference owned by a live sibling during a replacement restart', async () => {
+  const f = fixture('playing', 'external');
+  try {
+    f.output.start(); f.output.activate(); f.sync.setAudioReference(9_000_000n);
+    // The caller owns the shared clock and asks only to retire video admission.
+    (f.output.restartClock as (resetSync?: boolean) => void)(false);
+    expect(f.sync.hasReference).toBe(true);
+    expect(f.emit(9_000_000n).decision).toBe('enqueue');
+    f.renderer.renderTick(f.clock.now()); await f.flushMicrotasks();
+    expect(f.output.readPositionMs()).toBe(9000); expect(f.error).not.toHaveBeenCalled();
+  } finally { f.stop(); }
+});
+
+it.each(['audio', 'video'] as const)('consumes the restart clock permission when %s establishes the reference', async reference => {
+  const f = fixture('playing', 'external');
+  try {
+    f.output.start(); f.output.activate(); f.sync.setAudioReference(3_000_000n);
+    expect(f.emit(3_000_000n).decision).toBe('enqueue');
+    f.renderer.renderTick(f.clock.now()); await f.flushMicrotasks();
+    f.output.restartClock();
+    if (reference === 'audio') f.sync.setAudioReference(9_000_000n);
+    expect(f.emit(9_000_000n).decision).toBe('enqueue');
+    f.renderer.renderTick(f.clock.now()); await f.flushMicrotasks();
+    expect(f.output.readPositionMs()).toBe(9000);
+    f.sync.reset(); const claim = vi.spyOn(f.sync, 'setVideoReference');
+    expect(f.emit(9_100_000n).decision).toBe('hold'); expect(claim).not.toHaveBeenCalled();
+  } finally { f.stop(); }
+});
+
+it('does not grant clock authority when preserving a temporarily absent external reference', () => {
+  const f = fixture('playing', 'external');
+  try {
+    f.output.start(); f.output.activate(); f.output.restartClock(false);
+    const claim = vi.spyOn(f.sync, 'setVideoReference');
+    expect(f.emit(9_000_000n).decision).toBe('hold'); expect(claim).not.toHaveBeenCalled();
+    expect(f.sync.hasReference).toBe(false);
+  } finally { f.stop(); }
+});
+
+it('consumes fresh-target admission at the first post-restart presentation', async () => {
+  const f = fixture('playing', 'external');
+  try {
+    f.output.start(); f.output.activate(); f.output.restartClock();
+    f.sync.setAudioReference(9_000_000n);
+    expect(f.emit(9_000_000n).decision).toBe('enqueue');
+    f.renderer.renderTick(f.clock.now()); await f.flushMicrotasks();
+    expect(f.output.firstPresented).toBe(true);
+    // Isolate the unpositioned admission rule without granting another restart.
+    (f.output as unknown as { positioned: boolean }).positioned = false;
+    expect(f.emit(9_100_000n).decision).toBe('hold');
+    expect(f.error).not.toHaveBeenCalled();
+  } finally { f.stop(); }
+});

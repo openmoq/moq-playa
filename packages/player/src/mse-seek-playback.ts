@@ -303,6 +303,31 @@ export class MseSeekPlayback {
       onClosed: terminal => this.finish(output, page, terminal) };
   }
 
+  async restartInput(): Promise<void> {
+    this.assertCurrent();
+    const outputs = [...this.outputs.values()].filter(output => !output.live && !output.ended);
+    const work = outputs.map(output => output.page?.work);
+    for (const output of outputs) {
+      this.assertOutput(output);
+      const page = output.page;
+      if (page) this.failPage(output, page, new Error('Historical input abandoned'));
+    }
+    // Submitted native work keeps its existing barrier; no global preparation gate.
+    await Promise.all(work.map(pending => pending?.catch(() => {})));
+    for (const output of outputs) {
+      this.assertCurrent();
+      if (!this.installed(output) || output.live || output.ended) continue;
+      this.assertOutput(output);
+      output.page = null;
+      if (output.hold) this.resumeHold(output, output.hold);
+      if (!this.installed(output)) continue;
+      this.assertOutput(output);
+      output.input.restart();
+      output.retainedRawObjects = output.retainedRawBytes = output.work.rawObjects = output.work.rawBytes = 0;
+      this.assertOutput(output);
+    }
+  }
+
   /** Keeps the adopted consumer; the engine owns live ordering and stream admission. */
   beginLive(role: Role, owner: object): SeekLiveInput {
     const output = this.outputs.get(role);

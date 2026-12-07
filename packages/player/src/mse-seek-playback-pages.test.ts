@@ -378,3 +378,41 @@ it.each([{ draft: 18, target: 0 }, { draft: 22, target: 0 }, { draft: 18, target
     expect(generic).not.toHaveBeenCalled(); expect(f.failed).not.toHaveBeenCalled(); expect(f.pageError).not.toHaveBeenCalled(); expect(errors).toEqual([]);
   } finally { f.playback.cancel(); await client.close(); await server.close(); }
 });
+
+
+it('retains native append ownership while abandoning historical input for live', async () => {
+  const f = fixture(false, false, 'cmaf'); f.playback.start();
+  const first = f.page(), initial = first.receiver.onObject(object(cmaf(0)));
+  void initial.catch(() => {}); await settle(); f.complete(0); await initial;
+  first.receiver.onClosed('fin'); f.land(); await settle();
+  const next = f.page();
+  const receiving = next.receiver.onObject(object(cmaf(1), 1n));
+  void receiving.catch(() => {}); await settle(); expect(f.tokens).toHaveLength(2);
+  let restarted = false;
+  const restart = f.playback.restartInput().then(() => { restarted = true; });
+  await settle(); expect(restarted).toBe(false); expect(f.resource.cancel).not.toHaveBeenCalled();
+  f.complete(1); await restart;
+  const fresh = f.page();
+  const replacement = buildChunk({ trackId: 1, bmdt: 8000n,
+    samples: [{ duration: 2000, size: 4, flags: SYNC_FLAGS }], mdat: Uint8Array.of(81, 82, 83, 84) });
+  const delivered = fresh.receiver.onObject({ ...object(replacement), groupId: varint(4n) });
+  void delivered.catch(() => {}); await settle(); f.complete(2); await delivered;
+  fresh.receiver.onClosed('fin'); await settle();
+  expect(f.resource.initialize).toHaveBeenCalledOnce(); expect(f.resource.position).toHaveBeenCalledOnce();
+  expect(f.failed).not.toHaveBeenCalled(); expect(f.tokens).toHaveLength(3);
+});
+
+it('discards an incomplete box before accepting a fresh live group', async () => {
+  const f = fixture(false, true, 'cmaf'); await f.first();
+  const next = f.page(), bytes = cmaf(1);
+  const moofSize = new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0);
+  await next.receiver.onObject(object(bytes.slice(0, moofSize), 1n)); await settle();
+  await f.playback.restartInput();
+  const fresh = f.page();
+  const replacement = buildChunk({ trackId: 1, bmdt: 8000n,
+    samples: [{ duration: 2000, size: 4, flags: SYNC_FLAGS }], mdat: Uint8Array.of(81, 82, 83, 84) });
+  await fresh.receiver.onObject({ ...object(replacement), groupId: varint(4n) });
+  fresh.receiver.onClosed('fin'); await settle();
+  expect(f.appended.at(-1)).toEqual(replacement); expect(f.failed).not.toHaveBeenCalled();
+  expect(f.resource.initialize).toHaveBeenCalledOnce();
+});

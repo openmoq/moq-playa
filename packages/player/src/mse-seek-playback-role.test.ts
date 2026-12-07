@@ -853,3 +853,45 @@ it('enrolls queued prepared preroll and preserves cumulative spending after prom
   expect(f.appended).toHaveLength(4); expect(options.onPageError).not.toHaveBeenCalled(); expect(f.failed).not.toHaveBeenCalled();
   expect(f.resource.initialize).toHaveBeenCalledOnce(); expect(f.resource.position).toHaveBeenCalledOnce();
 });
+
+it('verify-first: replacement within the same attempt supersedes a pending input restart', async () => {
+  const f = fixture(); await f.first(); const p = await prepared(f);
+  const hold = f.playback.holdRole('video', f.playback.roleOwner('video')!); await hold.nativeSettled;
+  const restart = f.playback.restartInput();
+  hold.commit(p.candidate);
+  await expect(restart).resolves.toBeUndefined();
+  await p.work; p.receiver.onClosed('fin'); await settle();
+  expect(p.candidate.requiresReset).toBe(false); expect(f.failed).not.toHaveBeenCalled();
+  expect(f.appended.at(-1)!.slice(-4)).toEqual(Uint8Array.of(71, 72, 73, 0));
+});
+
+for (const ended of [false, true]) it(`keeps an ${ended ? 'ended' : 'already live'} role intact when its sibling restarts`, async () => {
+  const f = fixture(true); await allLanded(f);
+  const audio = f.playback.roleOwner('audio');
+  const live = f.playback.beginLive('audio', {});
+  if (ended) await live.endTrack();
+  const inputRestart = vi.spyOn(SeekCmafInput.prototype, 'restart');
+  await f.playback.restartInput();
+  expect(inputRestart).toHaveBeenCalledTimes(1); expect(f.playback.roleOwner('audio')).toBe(audio);
+  if (!ended) await live.onObject({ ...object(cmaf(2, 2000, 'audio')), groupId: varint(4) });
+  expect(f.failed).not.toHaveBeenCalled();
+});
+
+it('verify-first: restart releases an idle native role hold', async () => {
+  const f = fixture(); await f.first();
+  const hold = f.playback.holdRole('video', f.playback.roleOwner('video')!); await hold.nativeSettled;
+  expect(hold.current).toBe(true); await f.playback.restartInput();
+  expect(hold.current).toBe(false);
+  expect(() => f.playback.beginLive('video', {})).not.toThrow();
+});
+
+it('verify-first: restart releases the raw-byte budget of an abandoned partial box', async () => {
+  const f = fixture(false, true, 'cmaf'); await f.first();
+  const page = f.page(), chunk = cmaf(1), moof = new DataView(chunk.buffer, chunk.byteOffset).getUint32(0);
+  await page.receiver.onObject(object(chunk.slice(0, moof), 1n));
+  // Retention is private accounting; observe it without replacing the consumer.
+  const output = (f.playback as unknown as { outputs: Map<string, { retainedRawObjects: number; retainedRawBytes: number; work: { rawObjects: number; rawBytes: number } }> }).outputs.get('video')!;
+  expect(output.retainedRawBytes).toBeGreaterThan(0);
+  await f.playback.restartInput();
+  expect([output.retainedRawObjects, output.retainedRawBytes, output.work.rawObjects, output.work.rawBytes]).toEqual([0, 0, 0, 0]);
+});

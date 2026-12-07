@@ -790,6 +790,7 @@ type SeekRoleConsumer = Pick<SeekRoleCandidate, 'beginPage' | 'acceptPage' | 'be
 type SeekRoleFailure = ConstructorParameters<typeof SeekRoleRetrieval>[0]['onFailure'];
 
 interface MseSeekAttempt {
+  readonly failReturn: (error: Error) => void;
   readonly epoch: object;
   readonly connection: MoqtConnection;
   readonly source: MediaSourceLike;
@@ -814,6 +815,7 @@ interface MseSeekAttempt {
 
 
 interface LocSeekAttempt {
+  readonly failReturn: (error: Error) => void;
   readonly epoch: object;
   readonly reason: 'seek' | 'resume' | 'quality';
   readonly quality?: LocSeekQuality;
@@ -6014,6 +6016,7 @@ export class MoqtPlayer {
     this.livePlaybackOwner = null;
     this.stopLiveCatchUp();
     this.playbackIntent = false;
+    if (this.pendingSeekLiveJump) this.pendingSeekLiveJump.deadline = null;
     this.pendingVideoSwitch?.frame?.cancelPending();
     this.seekPosition?.setPlaying(false);
     this.activeMseSeek?.playback.setPlaying(false);
@@ -10898,6 +10901,11 @@ export class MoqtPlayer {
     this.syncResetThisTick = false;
     this.pendingVideoSwitch?.historical?.checkCoast();
     if (this.activeMseSeek?.completion === null) this.activeMseSeek.playback.tick();
+    this.finishSeekLiveJump();
+    const failedSeek = this.pendingFailedSeekReturn;
+    if (failedSeek && !this.preparingLocSeek && !this.preparingMseSeek) {
+      void this.returnFailedSeekToLive(failedSeek.attempt, failedSeek.cause, failedSeek.failedReturn);
+    }
     this.preparingMseSeek?.playback.tick();
     this.preparingLocSeek?.playback.tick();
     this.activeLocSeek?.playback.tick();
@@ -17474,6 +17482,8 @@ export class MoqtPlayer {
   private retireMseSeek(attempt: MseSeekAttempt | null): void {
     if (!attempt || attempt.retired) return;
     attempt.retired = true;
+    if (this.pendingSeekLiveJump?.attempt === attempt) this.pendingSeekLiveJump = null;
+    if (this.pendingFailedSeekReturn?.attempt === attempt) this.pendingFailedSeekReturn = null;
     if (this.preparingMseSeek === attempt) this.preparingMseSeek = null;
     if (this.activeMseSeek === attempt) this.activeMseSeek = null;
     const failures: unknown[] = [];
@@ -17486,6 +17496,93 @@ export class MoqtPlayer {
     if (failures.length > 1) throw new AggregateError(failures, 'MSE seek retirement failed');
   }
 
+
+  private readonly failedSeekReturns = new WeakSet<object>();
+  private pendingFailedSeekReturn: { attempt: LocSeekAttempt | MseSeekAttempt; cause: Error; failedReturn?: boolean } | null = null;
+  private pendingSeekLiveJump: { attempt: MseSeekAttempt; deadline: number | null } | null = null;
+
+  private finishSeekLiveJump(): void {
+    const pending = this.pendingSeekLiveJump;
+    if (!pending) return;
+    const { attempt } = pending;
+    const output = this.ownedSeekOutput;
+    if (attempt.retired || this.activeMseSeek !== attempt || !output || this._destroyed || this.isTerminalState()) {
+      this.pendingSeekLiveJump = null;
+      return;
+    }
+    if (this.state !== PlayerState.PLAYING || this.preparingMseSeek) { pending.deadline = null; return; }
+    const role = attempt.roles.includes('video') ? 'video' : 'audio';
+    const ended = attempt.ended.has(role) || [...attempt.bridges].some(owner => owner.role === role && owner.ending)
+      || this.timelineState?.isLive !== true;
+    if (ended || !attempt.source.seekToLiveEdge) { this.pendingSeekLiveJump = null; return; }
+    // Prefix work retains the bridge's native-work barrier, outside its peer wait.
+    if ([...attempt.bridges].some(owner => !owner.input && !owner.ending)) return;
+    pending.deadline ??= performance.now() + this.config.connectionTimeoutMs!;
+    try {
+      const positioned = attempt.source.seekToLiveEdge();
+      if (this.pendingSeekLiveJump !== pending || this.preparingMseSeek) return;
+      if (positioned) { this.pendingSeekLiveJump = null; return; }
+      if (performance.now() >= pending.deadline) throw new Error('Live positioning timed out');
+    } catch (cause) {
+      if (this.pendingSeekLiveJump !== pending) return;
+      this.pendingSeekLiveJump = null;
+      void this.returnFailedSeekToLive(attempt, cause instanceof Error ? cause : new Error(String(cause)), true);
+    }
+  }
+
+  /** Keep output and reuse its live bridge after a landed request fails.
+   * A newer seek owns intent; an adapter without live positioning keeps its picture. */
+  private async returnFailedSeekToLive(attempt: LocSeekAttempt | MseSeekAttempt, cause: Error, failedReturn = false): Promise<void> {
+    const reported = this.failedSeekReturns.has(attempt);
+    if (!failedReturn && reported && this.pendingFailedSeekReturn?.attempt !== attempt) return;
+    this.pendingFailedSeekReturn = null;
+    if (attempt.retired) return;
+    this.failedSeekReturns.add(attempt);
+    const current = () => !this._destroyed && !this.isTerminalState() && !attempt.retired
+      && this.connection === attempt.connection
+      && (this.activeLocSeek === attempt || this.activeMseSeek === attempt);
+    const newer = () => this.preparingLocSeek !== null || this.preparingMseSeek !== null;
+    if (failedReturn) {
+      if (current()) {
+        if (newer()) this.pendingFailedSeekReturn = { attempt, cause, failedReturn };
+        else attempt.failReturn(cause);
+      }
+      return;
+    }
+    for (const retrieval of attempt.retrievals.values()) {
+      if (!current()) return;
+      retrieval.stopHistory();
+    }
+    if (!current()) return;
+    if (!reported) {
+      this._stats.recordSeek('failed', attempt.epoch);
+      this.emitError(createPlayerError('degraded', 'player', PlayerErrorCode.SEEK_FAILED,
+        `Historical retrieval stopped: ${cause.message}`, { cause }));
+    }
+    if (!current()) return;
+    const tracks = 'roles' in attempt ? [...attempt.tracks.values()] : attempt.tracks;
+    const hasLive = this.timelineState?.isLive === true && tracks.filter(track => attempt.retrievals.get(track.role)?.needsLiveReturn).every(track =>
+      this.catalogTrackFor(track.name, track.namespace, track.role)?.isLive === true);
+    if (newer()) { this.pendingFailedSeekReturn = { attempt, cause }; return; }
+    if (!hasLive || 'source' in attempt && !attempt.source.seekToLiveEdge) {
+      for (const retrieval of attempt.retrievals.values()) if (retrieval.needsLiveReturn) retrieval.cancel();
+      return;
+    }
+    if (!current()) return;
+    if (newer()) { this.pendingFailedSeekReturn = { attempt, cause }; return; }
+    try {
+      await attempt.playback.restartInput();
+      if (!current()) return;
+      if (newer()) { this.pendingFailedSeekReturn = { attempt, cause }; return; }
+      for (const retrieval of attempt.retrievals.values()) {
+        if (!current()) return;
+        if (newer()) { this.pendingFailedSeekReturn = { attempt, cause: new Error('Live return interrupted by a newer seek'), failedReturn: true }; return; }
+        retrieval.returnToLive();
+      }
+    } catch (error) {
+      if (current()) void this.returnFailedSeekToLive(attempt, error instanceof Error ? error : new Error(String(error)), true);
+    }
+  }
 
   private failOwnedSeekOutput(attempt: MseSeekAttempt, output: MseSeekAdoption, error: PlayerError): void {
     if (attempt.retired || this.activeMseSeek !== attempt || this.ownedSeekOutput !== output
@@ -17529,6 +17626,7 @@ export class MoqtPlayer {
   private retireLocSeek(attempt: LocSeekAttempt | null, cause = new Error('LOC seek output retired')): void {
     if (!attempt || attempt.retired) return;
     attempt.retired = true;
+    if (this.pendingFailedSeekReturn?.attempt === attempt) this.pendingFailedSeekReturn = null;
     const prior = attempt.quality?.preparation?.previous;
     attempt.quality?.settle(cause);
     if (attempt.quality) attempt.quality.preparation = null;
@@ -17683,9 +17781,9 @@ export class MoqtPlayer {
           toTrackName: quality.toTrackName, reason: quality.reason, error: cause });
         return;
       }
-      this._stats.recordSeek('failed', epoch);
+      if (!this.failedSeekReturns.has(attempt)) this._stats.recordSeek('failed', epoch);
       const report = createPlayerError(committed ? 'fatal' : 'degraded', 'player', PlayerErrorCode.SEEK_FAILED,
-        `LOC seek media preparation failed: ${cause.message}`, { cause });
+        `${this.failedSeekReturns.has(attempt) ? 'Could not return to live' : 'LOC seek media preparation failed'}: ${cause.message}`, { cause });
       if (committed) this.failCatalogPlayback(report); else this.emitError(report);
     };
     const playback = new LocSeekPlayback({ config: this.config, wireProfile: locWireProfileForDraft(connection.draftVersion),
@@ -17793,6 +17891,7 @@ export class MoqtPlayer {
         this.emitter.emit('decoder_command', { type: 'decoder_command', command });
       },
       onEvent: (role, event) => { if (live()) this.handlePipelineEvent(role, event); },
+      onStallRecovered: duration => this._stats.recordStallRecovered(duration),
       onDiscard: (input, reason) => this.discardMediaInput(input, reason),
       onPageDrained: (role, identity) => attempt.retrievals.get(role)?.onPageDrained(identity),
       onPageError: (role, identity, error) => attempt.retrievals.get(role)?.onPageError(identity, error), onError: failed,
@@ -17823,7 +17922,14 @@ export class MoqtPlayer {
       onEnded: () => playback.endInput(track.role), onProgress() {},
       onFailure: (error, kind, current) => {
         if (!current()) return;
-        if (kind !== 'live') { failed(error); return; }
+        if (kind !== 'live') {
+          if (attempt.positioned && kind === 'page') void this.returnFailedSeekToLive(attempt, error); else failed(error);
+          return;
+        }
+        if (this.failedSeekReturns.has(attempt)) {
+          void this.returnFailedSeekToLive(attempt, error, true);
+          return;
+        }
         this._stats.recordSeek('failed', epoch);
         this.emitError(createPlayerError('degraded', 'player', PlayerErrorCode.SEEK_FAILED,
           `Live ${track.role} continuation unavailable: ${error.message}`, { cause: error }));
@@ -17831,7 +17937,7 @@ export class MoqtPlayer {
     });
       retrievals.set(track.role, retrieval);
     }
-    attempt = { epoch, reason: continuation?.reason ?? 'seek', ...(quality ? { quality } : {}), tracks, initialDispatcher: oldDispatcher,
+    attempt = { epoch, failReturn: failed, reason: continuation?.reason ?? 'seek', ...(quality ? { quality } : {}), tracks, initialDispatcher: oldDispatcher,
       connection, timelineSource: context.source,
       playback, retrievals, preparingRetrievals: new Set(), bridges: new Set(), output: null, videoOutput: null, positioned: false, retired: false };
     oldDispatcher = null;
@@ -17988,9 +18094,9 @@ export class MoqtPlayer {
     const failed = (error: Error): void => {
       if (!live()) return;
       const committed = attempt.committed;
-      this._stats.recordSeek('failed', epoch);
+      if (!this.failedSeekReturns.has(attempt)) this._stats.recordSeek('failed', epoch);
       const report = createPlayerError(committed ? 'fatal' : 'degraded', 'player', PlayerErrorCode.SEEK_FAILED,
-        `Seek media preparation failed: ${error.message}`, { cause: error });
+        `${this.failedSeekReturns.has(attempt) ? 'Could not return to live' : 'Seek media preparation failed'}: ${error.message}`, { cause: error });
       if (committed && adopted !== null && this.ownedSeekOutput === adopted && this.mseOutputEpoch === epoch
           && this.activeMseSeek === attempt) {
         this.failOwnedSeekOutput(attempt, adopted, report);
@@ -18061,16 +18167,27 @@ export class MoqtPlayer {
       const retrieval = createRetrieval(track, location, {
         beginPage: identity => playback.beginPage(role, identity),
         acceptPage: (identity, endOfTrack) => playback.acceptPage(role, identity, endOfTrack),
-        beginLive: owner => playback.beginLive(role, owner),
+        beginLive: owner => {
+          const input = playback.beginLive(role, owner);
+          if (this.failedSeekReturns.has(attempt) && role === (tracks.some(track => track.role === 'video') ? 'video' : 'audio')) {
+            this.pendingSeekLiveJump = { attempt, deadline: null };
+          }
+          return input;
+        },
       }, () => outputs.get(role) === retrieval && !attempt.retiringRoles.has(role), (error, kind, admitted) => {
         if (!admitted()) return;
-        if (kind === 'page') {
+        if (kind === 'live' && this.failedSeekReturns.has(attempt)) {
+          void this.returnFailedSeekToLive(attempt, error, true);
+          return;
+        }
+        if (kind === 'page' || kind === 'output') {
           // Already accepted native output survives a later cache refusal,
           // including while its asynchronous position witness is pending.
           const accepted = adopted;
           const owned = accepted !== null && accepted === this.ownedSeekOutput && accepted.resource.current;
           if (!admitted()) return;
           if (!owned || accepted !== this.ownedSeekOutput) { failed(error); return; }
+          if (attempt.positioned && kind === 'page') { void this.returnFailedSeekToLive(attempt, error); return; }
         } else if (kind === 'planning' && !attempt.positioned) { failed(error); return; }
         this._stats.recordSeek('failed', epoch);
         this.emitError(createPlayerError('degraded', 'player', PlayerErrorCode.SEEK_FAILED,
@@ -18142,7 +18259,7 @@ export class MoqtPlayer {
       onError: failed,
     });
     const videoSelection = this.mseSelection('video');
-    attempt = { epoch, connection, source, playback, retrievals: outputs, tracks: new Map(tracks.map(track => [track.role, track])),
+    attempt = { epoch, failReturn: failed, connection, source, playback, retrievals: outputs, tracks: new Map(tracks.map(track => [track.role, track])),
       preparingRetrievals: new Set(), retiringRoles: new Set(),
       createRetrieval, bridges: new Set(), roles: tracks.map(track => track.role),
       videoSelection: videoSelection?.key === tracks.find(track => track.role === 'video')?.sourceKey ? videoSelection : null,

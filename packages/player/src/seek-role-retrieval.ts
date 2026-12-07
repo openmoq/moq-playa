@@ -64,7 +64,7 @@ interface Options {
   readonly onBridgeRemoved: (owner: SeekRoleBridgeOwner) => void;
   readonly onEnded: () => void;
   readonly onProgress: () => void;
-  readonly onFailure: (error: Error, kind: 'page' | 'planning' | 'live', current: () => boolean) => void;
+  readonly onFailure: (error: Error, kind: 'page' | 'planning' | 'live' | 'output', current: () => boolean) => void;
 }
 
 /** One media role's requests and ordered continuation; its output host owns parsing and native work. */
@@ -84,6 +84,7 @@ export class SeekRoleRetrieval {
   private bridge: SeekRoleBridgeOwner | null = null;
   private first = true;
   private stopped = false;
+  private returning = false;
   private ended = false;
   private retired = false;
 
@@ -145,7 +146,7 @@ export class SeekRoleRetrieval {
 
   onPageError(identity: object, error: Error): void {
     const page = this.page;
-    if (page?.identity === identity) this.failPage(page, error);
+    if (page?.identity === identity) this.failPage(page, error, 'output');
   }
 
   cancel(): void {
@@ -155,6 +156,25 @@ export class SeekRoleRetrieval {
     this.settleFirst(Object.assign(new Error('Seek role issuance retired'), { name: 'AbortError' }));
     this.bridge?.cancel();
     this.requests.dispose();
+  }
+
+  get needsLiveReturn(): boolean { return !this.ended && !this.bridge?.input; }
+
+  stopHistory(): void {
+    if (!this.needsLiveReturn) return;
+    this.clearResponseDeadline();
+    this.page = null; this.stopped = true;
+    this.bridge?.cancel();
+    this.requests.dispose();
+  }
+
+  /** Keep the output owner and replace failed history with the existing live bridge. */
+  returnToLive(): void {
+    if (!this.current() || this.returning || !this.needsLiveReturn) return;
+    this.returning = true;
+    this.stopHistory();
+    this.stopped = false;
+    this.openBridge(undefined, true);
   }
 
   private settleFirst(result: Error | bigint): void {
@@ -179,13 +199,13 @@ export class SeekRoleRetrieval {
     this.responseTimer = null;
   }
 
-  private failPage(page: Page, error: Error): void {
+  private failPage(page: Page, error: Error, kind: 'page' | 'output' = 'page'): void {
     if (!this.current() || this.page !== page) return;
     this.clearResponseDeadline();
     if (page.transport === this.firstReceiver) this.settleFirst(error);
     this.page = null; this.stopped = true;
     page.cancel?.(); page.receiver.onClosed('error');
-    if (this.current()) this.options.onFailure(error, 'page', () => this.current());
+    if (this.current()) this.options.onFailure(error, this.returning ? 'live' : kind, () => this.current());
   }
 
   private openPage(): void {
@@ -221,7 +241,11 @@ export class SeekRoleRetrieval {
         const captured = this.options.capture(object);
         await this.options.consume(object, captured, current, (value, input) => receiver.onObject(value, input));
       },
-      onClosed: terminal => receiver.onClosed(terminal),
+      onClosed: terminal => {
+        if (terminal === 'fin') receiver.onClosed(terminal);
+        // REQUEST_ERROR follows SDK closure in the same turn; preserve its cause.
+        else queueMicrotask(() => { if (this.page === page) receiver.onClosed(terminal); });
+      },
     };
     const page: Page = { start, identity, receiver, transport, proof: plan?.proof, accepted: null, cancel: null };
     const first = this.first;
@@ -244,11 +268,17 @@ export class SeekRoleRetrieval {
     if (!this.current() || this.page !== page) cancel(); else page.cancel = cancel;
   }
 
-  private openBridge(proof: SeekFetchPageProof): void {
+  private openBridge(proof: SeekFetchPageProof | undefined, newest = false): void {
     const draft = this.draft;
-    if (this.cut.kind !== 'before' || !this.options.canProbeLive() || !this.current()) return;
-    const start = Object.freeze({ groupId: this.cut.groupId, objectId: this.cut.objectId });
-    this.options.validateLocation?.(start);
+    if (!this.current()) return;
+    if (!this.options.canProbeLive()) {
+      if (newest && this.current()) this.options.onFailure(new Error('Live return is unavailable'), 'live', () => this.current());
+      return;
+    }
+    if (!newest && this.cut.kind !== 'before') return;
+    let start = Object.freeze(this.cut.kind === 'before' && !newest
+      ? { groupId: this.cut.groupId, objectId: this.cut.objectId } : { groupId: 0n, objectId: 0n });
+    if (!newest) this.options.validateLocation?.(start);
     const track = this.options.track, abort = new AbortController();
     let retired = false, timer: ReturnType<typeof setTimeout> | null = null;
     const current = () => this.current() && !retired && this.bridge === owner && !this.stopped;
@@ -265,7 +295,7 @@ export class SeekRoleRetrieval {
       if (!current()) return;
       const page = this.page;
       if (page) { this.failPage(page, error ?? new Error('Live catch-up was declined')); return; }
-      if (owner.accepted) this.stopped = true;
+      if (owner.accepted || newest) this.stopped = true;
       this.lastNonProgress = proof; cancel();
       if (error && this.current()) this.options.onFailure(error, 'live', () => this.current());
       queueMicrotask(() => { if (this.current()) this.pump(); });
@@ -277,12 +307,16 @@ export class SeekRoleRetrieval {
     const owner: SeekRoleBridgeOwner = { track, role: track.role, bridge: null, input: null, accepted: false, ending: false, drained: null, cancel };
     this.bridge = owner; this.options.onBridgeAdded(owner);
     try {
-      if (!this.options.beforeSubscribe()) { refused(); return; }
+      if (!this.options.beforeSubscribe()) { refused(newest ? new Error('Live return declined by beforeSubscribe') : undefined); return; }
       if (!current()) { cancel(); return; }
       const bridge = new SeekLiveBridge(this.options.connection, {
-        track, start, validateStart: () => this.options.validateLocation?.(start),
+        track, start, newest, validateStart: () => this.options.validateLocation?.(start),
         maxObjects: this.options.maxObjects, maxBytes: this.options.maxBytes, isCurrent: current, signal: abort.signal,
-        admitHead: async () => current() && this.options.admitHead(),
+        admitHead: async () => {
+          const admitted = current() && await this.options.admitHead();
+          if (!admitted && newest && current()) throw new Error('Live return head admission declined');
+          return admitted;
+        },
         capture: this.options.capture, onDiscard: this.options.discard,
         ...(this.options.liveObservation ? { liveObservation: this.options.liveObservation(owner) } : {}),
         consumePrefix: async (object, input, admitted) => {
@@ -302,6 +336,7 @@ export class SeekRoleRetrieval {
         onPrefixAccepted: boundary => {
           if (!current()) return;
           owner.ending ||= boundary.endOfTrack;
+          if (newest) start = Object.freeze({ groupId: boundary.head.groupId, objectId: 0n });
           const identity = {}, receiver = this.options.beginPage(identity);
           if (!current()) return;
           this.page = { start, identity, receiver, transport: null, proof: undefined,

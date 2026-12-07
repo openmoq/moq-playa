@@ -142,3 +142,25 @@ describe.each([18, 22] as const)('role live prefix response provenance draft %i'
     } finally { await f.destroy(); }
   });
 });
+
+for (const draft of [18, 22] as const) for (const mode of ['cut', 'probe', 'head', 'retired'] as const) {
+  it(`${mode === 'retired' ? 'control: ' : ''}draft ${draft} settles current-group bridge admission (${mode})`, async () => {
+    const f = await fixture(draft, true);
+    let current = true;
+    const role = f.role('video', { canProbeLive: () => mode !== 'probe', admitHead: () => mode !== 'head', isCurrent: () => current });
+    try {
+      await flush(128);
+      // Address-space exhaustion is an internal cursor boundary, not a wire start.
+      if (mode === 'cut') (role.owner as unknown as { cut: unknown }).cut = { kind: 'after-group', groupId: 3n };
+      if (mode === 'retired') current = false;
+      role.owner.returnToLive(); await flush(256);
+      if (mode === 'head') {
+        await f.server.acceptSubscribe(f.subscriptions[0]!, 77n, { parameters: new Map([[MessageParam.LARGEST_OBJECT, [{ group: 3n, object: 2n }]]]) });
+        await flush(256);
+      }
+      if (mode === 'cut') expect(f.subscriptions).toHaveLength(1);
+      else if (mode === 'retired') { expect(f.subscriptions).toHaveLength(0); expect(role.failures).not.toHaveBeenCalled(); }
+      else { expect(role.failures).toHaveBeenCalledOnce(); expect(role.failures.mock.calls[0]![1]).toBe('live'); }
+    } finally { await f.destroy(); }
+  });
+}

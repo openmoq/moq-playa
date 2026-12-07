@@ -185,7 +185,7 @@ it.each(['silent', 'finished', 'receiving'] as const)('bounds silence in a %s LO
     await vi.advanceTimersByTimeAsync(99); expect(errors).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1); await flush(512);
     expect(errors).toHaveBeenCalledOnce();
-    expect(errors.mock.calls[0]![0].error).toMatchObject({ severity: 'fatal', source: 'player' });
-    expect(cancel).toHaveBeenCalledWith(f.fetchIds[1]); expect(f.player.state).toBe('error');
+    expect(errors.mock.calls[0]![0].error).toMatchObject({ severity: 'degraded', source: 'player' });
+    expect(cancel).toHaveBeenCalledWith(f.fetchIds[1]); expect(f.player.state).toBe('playing');
   } finally { await f.destroy(); }
 });

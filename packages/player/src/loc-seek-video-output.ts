@@ -191,6 +191,18 @@ export class LocSeekVideoOutput implements VideoOutputAdmission {
     } catch (error) { this.fail(error); }
   }
 
+  private admitRestartTarget = false;
+  private establishRestartReference = false;
+
+  restartClock(resetSync = true): void {
+    if (!this.live()) return;
+    this.admitRestartTarget = true;
+    this.establishRestartReference = resetSync;
+    this.pending.clear(); this.outstanding.clear(); this.targetProof = undefined;
+    this.options.renderer.flush();
+    if (this.live() && resetSync) this.options.sync.reset();
+  }
+
   activate(): void {
     if (!this.started) this.start();
     if (!this.live()) return;
@@ -201,6 +213,7 @@ export class LocSeekVideoOutput implements VideoOutputAdmission {
 
   decide(proof: VideoProducedTiming): 'enqueue' | 'hold' | 'discard' {
     if (!this.live()) return 'discard';
+    if (this.options.sync.hasReference) this.establishRestartReference = false;
     const raw = this.contexts.get(proof.context), point = proof.sourceTimestamp;
     const domain = this.placement?.sourceAnchor.domain ?? 'media';
     if (raw === undefined || point.domain !== domain || typeof point.ticks !== 'bigint'
@@ -223,17 +236,17 @@ export class LocSeekVideoOutput implements VideoOutputAdmission {
       }
       return 'hold';
     }
-    if ((!this.positioned || this.mode === 'preview') && relative > 0n) return 'hold';
+    if ((!this.positioned && !this.admitRestartTarget || this.mode === 'preview') && relative > 0n) return 'hold';
     if (this.positioned && this.mode === 'preview') return 'discard';
     if (this.cut && this.positionMs(point)! >= this.cut.ms) return 'hold';
     if (this.pending.has(proof)) return 'enqueue';
     if (this.pending.size >= this.options.maxQueuedFrames) return 'hold';
     // Reference establishment reads the injected clock and may reenter output.
     // Own this exact slot before calling it, just as for renderer admission.
-    if (!this.options.sync.hasReference && this.options.reference === 'external') return 'hold';
+    if (!this.options.sync.hasReference && this.options.reference === 'external' && !this.establishRestartReference) return 'hold';
     this.pending.add(proof);
     if (!this.options.sync.hasReference) {
-      try { this.options.sync.setVideoReference(raw); }
+      try { this.establishRestartReference = false; this.options.sync.setVideoReference(this.syncRaw(raw)); }
       catch (error) { this.fail(error); return 'discard'; }
       if (!this.live()) return 'discard';
       if (!this.options.sync.hasReference) { this.fail(new Error('Video reference was not established')); return 'discard'; }
@@ -279,6 +292,7 @@ export class LocSeekVideoOutput implements VideoOutputAdmission {
     }
     if (this.last && compare(proof.sourceTimestamp, this.last) < 0n) { this.fail(new Error('Video output regressed in presentation order')); return; }
     this.last = proof.sourceTimestamp;
+    this.admitRestartTarget = false;
     if (!this.positioned) {
       const raw = this.contexts.get(proof.context)!;
       try {

@@ -334,7 +334,7 @@ describe.each([14, 16, 18, 22] as const)('public historical page boundary draft 
       f.complete(0); await flush(128); f.land(); await flush(512);
       expect(f.fetches).toHaveLength(2);
       await f.server.rejectFetch(f.fetches[1]!.id, 3n, 'history no longer cached'); await flush(512);
-      expect(f.errors).toHaveLength(1); expect(f.errors[0]).toMatch(/Historical video retrieval stopped/);
+      expect(f.errors).toHaveLength(1); expect(f.errors[0]).toMatch(/Historical .*retrieval stopped/);
       expect(f.player.state).toBe('paused'); expect(f.resources[0]!.current).toBe(true);
       f.advance(5.5); expect(f.player.playbackPositionMs).toBe(5125); // Paused reads stay cached.
       f.player.play(); await flush(512);
@@ -407,7 +407,7 @@ describe.each([18, 22] as const)('seek role error authority draft %s', draft => 
       await f.server.rejectFetch(f.fetches[1]!.id, 3n, 'range no longer cached'); await flush(512);
       expect(reads).toBeGreaterThan(0); expect(f.player.state).toBe('paused');
       if (cancelRole) expect(f.errors).toEqual([]);
-      else { expect(f.errors).toHaveLength(1); expect(f.errors[0]).toMatch(/Historical video retrieval stopped/); }
+      else { expect(f.errors).toHaveLength(1); expect(f.errors[0]).toMatch(/Historical .*retrieval stopped/); }
     } finally { await f.destroy(); }
   });
 });

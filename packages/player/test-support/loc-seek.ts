@@ -11,6 +11,7 @@ import { videoInit, audioInit } from '../../locmaf/test-support/cmaf.js';
 const enc = new TextEncoder(), dec = new TextDecoder();
 
 export async function locSeekFixture(draft: 14 | 16 | 18 | 22, audio = false, coverAudio = true, options: {
+  reconnect?: () => MoqtConnection;
   playerConfig?: Partial<MoqtPlayerConfig>;
   catalogDocument?: unknown;
   configuredDraft?: 14 | 16 | 18 | 22 | null; autoNegotiation?: boolean;
@@ -65,6 +66,7 @@ export async function locSeekFixture(draft: 14 | 16 | 18 | 22, audio = false, co
   server.onError = error => { errors.push(error.message); };
   const serverConnected = server.connect(b, draft < 18 ? { maxRequestId: varint(100n) } : {});
   void serverConnected.catch(error => errors.push(String(error)));
+  let connections = 0;
   const player = new MoqtPlayer({
     url: 'https://seek.example/moq', namespace: ['live', 'show'],
     ...(options.configuredDraft === null ? {} : { draftVersion: options.configuredDraft ?? draft }),
@@ -73,7 +75,7 @@ export async function locSeekFixture(draft: 14 | 16 | 18 | 22, audio = false, co
     ...(options.alternative ? { selection: { videoTrack: { name: 'video' } } } : {}),
     catalogBootstrap: 'subscribe', disableAudio: !audio, disableVideo: options.audioOnly === true, logLevel: 'none',
     ...(options.connectionTimeoutMs === undefined ? {} : { connectionTimeoutMs: options.connectionTimeoutMs }),
-    createConnection: () => client, createTransport: async () => a,
+    createConnection: () => connections++ && options.reconnect ? options.reconnect() : client, createTransport: async () => a,
     ...(options.objectTransform ? { objectTransform: options.objectTransform } : {}),
     ...(options.commandTransform ? { commandTransform: options.commandTransform } : {}),
     createVideoDecoder: () => decoder, createRenderer: () => renderer,

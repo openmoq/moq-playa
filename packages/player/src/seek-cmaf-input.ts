@@ -53,6 +53,7 @@ export class SeekCmafInput {
   private staged: SeekCmafChunk[] = [];
   private pending: (SeekCmafChunk & { readonly inputCount: number }) | null = null;
   private retired: 'invalid media' | 'decoder reset' | null = null;
+  private restarting = false;
   private independent = false;
   /** Copied media plus retained sample-interval accounting. */
   private stagedBytes = 0;
@@ -191,6 +192,10 @@ export class SeekCmafInput {
         || groupId === this.options.location.groupId && firstObjectId > this.options.location.objectId)) {
       throw new Error('Seek FETCH did not contain its indexed Object');
     }
+    if (this.restarting && this.options.role === 'video' && !isSyncSampleFlags(first.effective.flags[0] ?? -1)) {
+      throw new Error('Live return does not begin independently');
+    }
+    this.restarting = false;
     this.independent ||= this.options.role === 'audio' || isSyncSampleFlags(first.effective.flags[0] ?? -1);
     const chunk: SeekCmafChunk = { bytes, groupId, objectId: firstObjectId,
       ...(observation ? { observation } : {}),
@@ -224,6 +229,15 @@ export class SeekCmafInput {
       this.retire(this.retired ?? 'invalid media');
       throw new Error('Seek FETCH ended without complete indexed media and independent preroll');
     }
+  }
+
+  /** Drop incomplete history while retaining its validated presentation mapping. */
+  restart(): void {
+    if (!this.ready) throw new Error('Cannot restart an unprepared media consumer');
+    const anchor = this.sourceTimeUs;
+    this.retire('decoder reset');
+    this.sourceTimeUs = anchor; this.independent = true; this.retired = null;
+    this.restarting = true;
   }
 
   /** Retire only preparation-owned inputs; returned chunks already belong to the caller. */

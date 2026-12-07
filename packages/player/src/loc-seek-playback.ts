@@ -140,6 +140,7 @@ interface Options {
   readonly onCommand: (command: DecoderCommand) => void;
   readonly onConfiguration: (role: Role, configuration: InstalledDecoderConfiguration) => void;
   readonly onEvent: (role: Role, event: PlaybackEvent) => void;
+  readonly onStallRecovered?: (durationMs: number) => void;
   readonly onDiscard: (input: object, reason: MediaDiscardReason) => void;
   readonly onPageDrained: (role: Role, identity: object) => void;
   readonly onPageError: (role: Role, identity: object, error: Error) => void;
@@ -178,6 +179,7 @@ export class LocSeekPlayback {
   private readonly roles = new Map<Role, RoleState>();
   private readonly audioEpoch = {};
   private audioBoundary: bigint | null = null;
+  private restartingAudio = false;
   private audioOffset = 0n;
   private stopped = false;
   private adopted = false;
@@ -621,6 +623,35 @@ export class LocSeekPlayback {
       finish();
     } finally { this.changingPlayback = priorTransition; }
   }
+  restartInput(preserveClock = false): void {
+    this.assertCurrent();
+    this.videoCandidate?.cancel();
+    preserveClock ||= [...this.roles.values()].some(state => state.live && !state.inputEnding);
+    this.activeVideo?.restartInput(preserveClock);
+    const roles = [...this.roles.values()].filter(state => !state.live && !state.inputEnding
+      && !(state.track.role === 'video' && this.activeVideo));
+    if (!roles.length || !this.current() || this.frozen) return;
+    const dispatcher = this.graph?.pipelines.commandDispatcher;
+    if (!this.activeVideo) {
+      if (roles.some(state => state.track.role === 'video')) this.output?.restartClock(!preserveClock);
+      else if (!preserveClock) { this.graph?.pipelines.syncController.reset(); this.restartingAudio = true; }
+    }
+    if (roles.length === this.roles.size) {
+      const duration = dispatcher?.flush();
+      if (duration !== undefined) this.options.onStallRecovered?.(duration);
+    } else for (const state of roles) dispatcher?.dispatch({ type: 'reset', mediaType: state.track.role, reason: 'seek' });
+    for (const state of roles) {
+      if (!this.current() || this.frozen) return;
+      const page = state.page; state.page = null;
+      page?.queue.cancel();
+      if (!this.current() || this.frozen) return;
+      const pipeline = this.pipeline(state.track.role);
+      pipeline?.reset();
+      state.releaseEnd = pipeline?.holdTrackEnd() ?? null;
+    }
+    this.wake();
+  }
+
   endInput(role: Role): void {
     if (role === 'video' && this.activeVideo) { this.activeVideo.endInput(role); return; }
     const state = this.roles.get(role);
@@ -790,6 +821,7 @@ export class LocSeekPlayback {
     if (!state.resume) this.audioBoundary = shiftedSourceUs(state.anchor!, numerator!, denominator!);
     const schedule = (raw: bigint, offset: number) => {
       if (!this.current() || this.frozen) return null;
+      if (this.restartingAudio) { this.restartingAudio = false; this.graph!.pipelines.syncController.setAudioReference(raw + this.audioOffset); }
       // Inactive retention is not scheduling evidence. The same context is
       // queried again by the actual output only after reference establishment.
       if (!this.adopted || !this.graph!.pipelines.syncController.hasReference) return this.options.clock.now();
@@ -948,7 +980,7 @@ export class LocSeekPlayback {
   private activateAudio(): void {
     if (!this.adopted || !this.playing || !this.current() || this.frozen
         || this.output && !this.output.firstPresented && this.options.resume?.reference !== 'audio') return;
-    if (!this.output && !this.graph!.pipelines.syncController.hasReference && this.audioBoundary !== null) this.graph!.pipelines.syncController.setAudioReference(this.audioBoundary);
+    if (!this.restartingAudio && !this.output && !this.graph!.pipelines.syncController.hasReference && this.audioBoundary !== null) this.graph!.pipelines.syncController.setAudioReference(this.audioBoundary);
     if (this.current()) this.graph?.audioPreparation?.activate();
   }
   private reportPosition(time: number, location: Options['location']): void {
