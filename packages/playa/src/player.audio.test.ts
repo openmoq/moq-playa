@@ -15,7 +15,7 @@
  * @module
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { FrameOutput, MoqtPlayerConfig } from '@openmoq/player';
 import { CanvasRenderer, DeferredAudioOutput } from '@openmoq/browser';
 
@@ -441,4 +441,205 @@ describe('Player fresh frame output ownership', () => {
     expect(() => output.onAdopt?.({ playing: true })).toThrow(/retired/);
     expect(start).not.toHaveBeenCalled(); await destroying; retire(output);
   });
+});
+
+// Modeled browser outputs with explicitly released resume promises.
+describe('mute intent with stubbed outputs', () => {
+  afterEach(() => { resumeBehavior = async () => {}; });
+
+  function pendingResume() {
+    let resolve!: () => void;
+    const promise = new Promise<void>(yes => { resolve = yes; });
+    resumeBehavior = () => promise;
+    return resolve;
+  }
+
+  function setup(elementAudio: boolean) {
+    const video = mockElement() as HTMLVideoElement;
+    const player = new Player(mockElement() as HTMLElement, {
+      url: 'x', namespace: 'y', audioActivation: 'gesture', muted: true, video,
+    });
+    // Select the modeled audio path without a transport or catalog exchange.
+    const state = player as unknown as {
+      _activeMediaType: 'video' | 'canvas';
+      strategy: 'mse' | 'webcodecs';
+      audioCtx: MockAudioContext | null;
+    };
+    state._activeMediaType = elementAudio ? 'video' : 'canvas';
+    state.strategy = elementAudio ? 'mse' : 'webcodecs';
+    const output = capturedAudioOutputFactory!() as DeferredAudioOutput;
+    const events: boolean[] = [];
+    player.on('volumechange', event => events.push(event.muted));
+    const gain = () => state.audioCtx!.createGain.mock.results[0]!.value.gain.value;
+    return { player, video, state, output, events, gain };
+  }
+
+  describe.each([true, false])('element audio: %s', elementAudio => {
+    it('keeps a later mute after pending unmute completes', async () => {
+      const resume = pendingResume(), f = setup(elementAudio);
+      const pending = f.player.unmute();
+      f.player.mute();
+      resume(); await pending;
+      expect(f.player.muted).toBe(true);
+      expect(f.video.muted).toBe(true);
+      expect(f.events).toEqual([false, true]);
+      if (!elementAudio) expect(f.gain()).toBe(0);
+      await f.player.destroy();
+    });
+
+    it('toggles the latest intent twice and reports the final mute', async () => {
+      const resume = pendingResume(), f = setup(elementAudio);
+      const first = f.player.toggleMute(), second = f.player.toggleMute();
+      resume(); await Promise.all([first, second]);
+      expect(f.player.muted).toBe(true);
+      expect(f.video.muted).toBe(true);
+      expect(f.events).toEqual([false, true]);
+      if (!elementAudio) expect(f.gain()).toBe(0);
+      await f.player.destroy();
+    });
+
+    it('exposes and emits unmute intent before preparation settles', async () => {
+      const resume = pendingResume(), f = setup(elementAudio);
+      const pending = f.player.unmute();
+      expect(f.player.muted).toBe(false);
+      expect(f.video.muted).toBe(false);
+      expect(f.events).toEqual([false]);
+      resume(); await pending;
+      expect(f.events).toEqual([false]);
+      await f.player.destroy();
+    });
+
+    it('keeps the last intent and emits nothing after retirement', async () => {
+      const resume = pendingResume(), f = setup(elementAudio);
+      const pending = f.player.unmute();
+      const destroying = f.player.destroy();
+      const muted = f.player.muted, events = [...f.events];
+      f.player.mute();
+      const toggled = f.player.toggleMute(), unmuted = f.player.unmute();
+      resume(); await Promise.all([pending, destroying, toggled, unmuted]);
+      expect(f.player.muted).toBe(muted);
+      expect(f.events).toEqual(events);
+      expect(f.output.isActive).toBe(false);
+    });
+  });
+
+  it.each(['unmute', 'prepareAudio'] as const)('retries a pending resume within %s without duplicating activation', async method => {
+    const resume = pendingResume(), f = setup(false);
+    const activate = vi.spyOn(f.output, 'activate');
+    const first = f.player.unmute();
+    expect(f.state.audioCtx!.resume).toHaveBeenCalledTimes(1);
+    const second = f.player[method]();
+    expect(f.state.audioCtx!.resume).toHaveBeenCalledTimes(2);
+    expect(activate).not.toHaveBeenCalled();
+    f.player.mute();
+    // A successful resume settles all pending resume promises on the context.
+    resume(); await Promise.all([first, second]);
+    expect(activate).toHaveBeenCalledTimes(1);
+    expect(f.gain()).toBe(0);
+    expect(f.player.muted).toBe(true);
+    expect(f.events.at(-1)).toBe(true);
+    await f.player.destroy();
+  });
+
+  it('activates audio and resolves an overtaken unmute while keeping output muted', async () => {
+    const resume = pendingResume(), f = setup(false);
+    const pending = f.player.unmute();
+    f.player.mute();
+    resume(); await expect(pending).resolves.toBeUndefined();
+    expect(f.output.isActive).toBe(true);
+    expect(f.gain()).toBe(0);
+    expect(f.player.muted).toBe(true);
+    await f.player.destroy();
+  });
+
+  it('retains immediate intent after rejection and prepares again on retry', async () => {
+    resumeBehavior = async () => { throw new Error('denied'); };
+    const f = setup(false);
+    await expect(f.player.unmute()).rejects.toThrow('denied');
+    expect(f.player.muted).toBe(false);
+    expect(f.events).toEqual([false]);
+    expect(f.output.isActive).toBe(false);
+    resumeBehavior = async () => {};
+    await f.player.unmute();
+    expect(f.state.audioCtx!.resume).toHaveBeenCalledTimes(2);
+    expect(f.output.isActive).toBe(true);
+    expect(f.gain()).toBe(1);
+    expect(f.events).toEqual([false, false]);
+    await f.player.destroy();
+  });
+
+  function controlledResume() {
+    let resolve!: () => void, reject!: (error: Error) => void;
+    const promise = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
+    return { promise, resolve, reject };
+  }
+
+  it('retains the shared rejection when a joined resume succeeds later', async () => {
+    const original = controlledResume(), retry = controlledResume(), f = setup(false);
+    resumeBehavior = vi.fn().mockReturnValueOnce(original.promise).mockReturnValueOnce(retry.promise);
+    const error = new Error('preparation denied');
+    const first = f.player.prepareAudio(), second = f.player.prepareAudio();
+    const firstResult = expect(first).rejects.toBe(error);
+    const secondResult = expect(second).rejects.toBe(error);
+    original.reject(error);
+    await firstResult;
+    retry.resolve();
+    await secondResult;
+    expect(f.output.isActive).toBe(false);
+    await f.player.destroy();
+  });
+
+  it('keeps the original preparation pending after a retry rejects and retries again', async () => {
+    const original = controlledResume(), retry = controlledResume(), third = controlledResume();
+    const f = setup(false), error = new Error('retry denied');
+    resumeBehavior = vi.fn().mockReturnValueOnce(original.promise)
+      .mockReturnValueOnce(retry.promise).mockReturnValueOnce(third.promise);
+    const first = f.player.prepareAudio(), second = f.player.prepareAudio();
+    const rejected = expect(second).rejects.toBe(error);
+    retry.reject(error); await rejected;
+    expect(f.output.isActive).toBe(false);
+    const last = f.player.prepareAudio();
+    expect(f.state.audioCtx!.resume).toHaveBeenCalledTimes(3);
+    original.resolve(); third.resolve();
+    await Promise.all([first, last]);
+    expect(f.output.isActive).toBe(true);
+    await f.player.destroy();
+  });
+
+  it('shares a constructor failure with a same-tick caller', async () => {
+    const f = setup(false), error = new Error('context unavailable');
+    const constructor = globalThis.AudioContext;
+    vi.stubGlobal('AudioContext', class { constructor() { throw error; } });
+    try {
+      const first = f.player.prepareAudio(), second = f.player.prepareAudio();
+      await Promise.all([expect(first).rejects.toBe(error), expect(second).rejects.toBe(error)]);
+      expect(f.output.isActive).toBe(false);
+    } finally {
+      vi.stubGlobal('AudioContext', constructor);
+      await f.player.destroy();
+    }
+  });
+
+  it('prepares audio despite a throwing immediate volume observer', async () => {
+    const resume = pendingResume(), f = setup(false), error = new Error('observer failed');
+    f.player.on('volumechange', () => { throw error; });
+    const pending = f.player.unmute();
+    const rejected = expect(pending).rejects.toBe(error);
+    expect(f.player.muted).toBe(false);
+    expect(f.events).toEqual([false]);
+    resume(); await rejected;
+    expect(f.output.isActive).toBe(true);
+    expect(f.state.audioCtx!.resume).toHaveBeenCalledTimes(1);
+    await f.player.destroy();
+  });
+
+  it.each(['unmute', 'prepareAudio'] as const)('keeps completed readiness cached on later %s', async method => {
+    const f = setup(false);
+    await f.player.prepareAudio();
+    await f.player[method]();
+    expect(f.state.audioCtx!.resume).toHaveBeenCalledTimes(1);
+    expect(f.output.isActive).toBe(true);
+    await f.player.destroy();
+  });
+
 });

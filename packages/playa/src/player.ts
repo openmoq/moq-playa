@@ -138,6 +138,7 @@ export class Player {
   private renderer: CanvasRenderer | null = null;
   private audioCtx: AudioContext | null = null;
   private _prepareAudioPromise: Promise<void> | null = null;
+  private audioPreparationPending = false;
 
   // State
   private _state: PlayerState = 'idle';
@@ -536,28 +537,38 @@ export class Player {
 
   /** Mute audio. */
   mute(): void {
+    if (this.presentationRetired) return;
     this._muted = true;
     this.applyVolumeState();
+    if (this.presentationRetired) return;
     this.emitter.emit('volumechange', { volume: this.volume, muted: this.muted });
   }
 
   /**
    * Unmute audio. If audio has not been prepared yet (audioActivation: 'gesture'),
-   * this creates the AudioContext and activates the deferred audio output.
+   * this creates the AudioContext. `muted` reflects the latest call at once.
+   * Audio activates when the context resumes; the promise resolves when audio
+   * is ready, even if a later call mutes it. Preparation failures still reject.
    * **Call from a user gesture** to satisfy browser autoplay policy.
    */
   async unmute(): Promise<void> {
-    await this.prepareAudio();
     if (this.presentationRetired) return;
     this._muted = false;
     this.applyVolumeState();
-    this.emitter.emit('volumechange', { volume: this.volume, muted: this.muted });
+    if (this.presentationRetired) return;
+    try {
+      this.emitter.emit('volumechange', { volume: this.volume, muted: this.muted });
+    } finally {
+      // Observer failures must not discard the gesture's audio activation.
+      await this.prepareAudio();
+    }
   }
 
   /**
-   * Toggle mute on/off. On first unmute with audioActivation: 'gesture',
-   * creates the AudioContext (async). Returns a Promise — safe to ignore
-   * if you don't need to await audio readiness.
+   * Toggle mute on/off; `muted` reflects the latest call at once.
+   * On unmute, audio activates when the context resumes and the promise
+   * resolves when audio is ready, even if a later call mutes it.
+   * The mute branch resolves immediately. Preparation failures still reject.
    */
   async toggleMute(): Promise<void> {
     if (this._muted) {
@@ -577,18 +588,26 @@ export class Player {
    *
    * **Call from a user gesture** to satisfy browser autoplay policy.
    *
-   * Safe to call multiple times — returns the same promise if already in progress.
+   * Calls in progress share activation but retry resume within the new call.
    * Retries on failure (does not latch on rejected resume).
    */
   async prepareAudio(): Promise<void> {
     if (this.presentationRetired) return;
     if (this._activeMediaType === 'video' && !this.webAudioRequired) return;
 
-    if (this._prepareAudioPromise) return this._prepareAudioPromise;
+    if (this._prepareAudioPromise) {
+      const preparation = this._prepareAudioPromise;
+      // A fresh gesture must reach resume even while an earlier call is pending.
+      if (this.audioPreparationPending && this.audioCtx) await this.audioCtx.resume();
+      return preparation;
+    }
 
+    this.audioPreparationPending = true;
     this._prepareAudioPromise = (async () => {
       this.ensureAudioContext();
       await this.audioCtx!.resume();
+      if (this.presentationRetired) return;
+      this.applyVolumeState();
       if (this.presentationRetired) return;
 
       // Activate deferred audio output — real WebAudioOutput starts receiving data.
@@ -612,6 +631,8 @@ export class Player {
       // Reset so next call retries instead of returning a rejected promise
       this._prepareAudioPromise = null;
       throw err;
+    } finally {
+      this.audioPreparationPending = false;
     }
   }
 
