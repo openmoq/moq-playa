@@ -7,7 +7,7 @@
 // can destroy subscription state as soon as it has RECEIVED STOP_SENDING.
 // Single-byte objects prove routing/liveness accounting only, not rendered playback.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createControlCodec, varint, RequestError, type ControlMessage } from '@openmoq/transport';
+import { createControlCodec, varint, RequestError, PublishDoneCode18, type ControlMessage } from '@openmoq/transport';
 import { MoqtConnection } from '@openmoq/webtransport';
 import { PlayerErrorCode, type PlayerError } from './errors.js';
 import { MoqtPlayer } from './player.js';
@@ -26,7 +26,7 @@ type Ev = { t: number; kind: string; detail?: string };
 type Req = { id: bigint; ns: string[]; name: string; t: number };
 type Ctrl = ReadableStreamDefaultController<Uint8Array>;
 
-type Draft = 14 | 16 | 18 | 22;
+type Draft = 14 | 16 | 18 | 22 | 23;
 async function playing(draft: Draft, options: { holdNextRequestWrite?: boolean; audio?: boolean; config?: Record<string, unknown> } = {}) {
   const { a, b } = createLoopback();
   const client = new MoqtConnection(draft), server = new MoqtConnection(draft, { role: 'server' });
@@ -107,6 +107,8 @@ async function playing(draft: Draft, options: { holdNextRequestWrite?: boolean; 
   const identity = (r: Req) => r.name === 'video' && r.ns.join('/') === 'live';
   const f = {
     player, server, client, a, requests, events, errors, arrivals, recovery, lastObjectAt, now, log,
+    async finishMedia() { await server.closeSubgroup(stream); await flush(128); },
+    async finishAudio() { if (!audioStream) throw new Error('no audio'); await server.closeSubgroup(audioStream); await flush(128); },
     async run(ms: number) { for (let i = 0; i < ms; i += 5) { await vi.advanceTimersByTimeAsync(5); await flush(16); } },
     releaseHeldWrite() { if (!heldOut) throw new Error('nothing held'); heldOut.faults.hold = false; heldOut.releaseHeld(); log('transport:release-replacement-write'); },
     /** Defer delivery of request stream #idx's RESET (client writer.abort) to the server until releaseReset(). */
@@ -719,8 +721,8 @@ it('honors a positive media Retry Interval even on a new announcement', async ()
 });
 
 // Initial catalog wait uses the same accepted session watch.
-async function waiting(draft: 18 | 22, mode: 'accepted' | 'refused' | 'off' | 'pending' = 'accepted', holdWatch = false) {
-  const pair = await connectedPair(draft);
+async function waiting(draft: 18 | 22 | 23, mode: 'accepted' | 'refused' | 'off' | 'pending' = 'accepted', holdWatch = false, bootstrap: 'subscribe' | 'auto' = 'subscribe', terminalTtlMs = 10_000) {
+  const pair = await connectedPair(draft, { clientOptions: { terminatedAliasTtlMs: terminalTtlMs } });
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
   if (holdWatch) {
@@ -729,6 +731,7 @@ async function waiting(draft: 18 | 22, mode: 'accepted' | 'refused' | 'off' | 'p
       const id = await subscribe(...args); await held; return id;
     });
   }
+  if (bootstrap === 'auto') pair.server.onFetch = id => { void pair.server.rejectFetch(id, 0x11n, 'empty cache'); };
   const requests: Array<{ id: bigint; name: string }> = [], watches: bigint[] = [], errors: string[] = [];
   pair.server.onSubscribe = (id, _ns, name) => { requests.push({ id, name: new TextDecoder().decode(name) }); };
   pair.server.onSubscribeNamespace = id => {
@@ -737,7 +740,7 @@ async function waiting(draft: 18 | 22, mode: 'accepted' | 'refused' | 'off' | 'p
     else if (mode !== 'pending') void pair.server.acceptSubscribeNamespace(id);
   };
   const player = new MoqtPlayer({ connection: pair.client as unknown as MoqtConnection, url: 'https://relay.invalid/moq', namespace: 'live',
-    catalogBootstrap: 'subscribe', publisherWaitMs: mode === 'off' ? 0 : 20_000, disableAudio: true, autoQuality: false });
+    catalogBootstrap: bootstrap, publisherWaitMs: mode === 'off' ? 0 : 20_000, disableAudio: true, autoQuality: false });
   player.on('error', e => { if (e.error.severity === 'fatal') errors.push(e.error.message); });
   await player.load(); await flush(128);
   const catalogs = () => requests.filter(r => r.name === 'catalog');
@@ -1074,4 +1077,346 @@ it.each([18, 22] as const)('bounds a blocked replacement stream on draft %s', as
     expect(fatal!.t).toBeGreaterThanOrEqual(389);
     expect(fatal!.t).toBeLessThanOrEqual(639);
   } finally { blocked.mockRestore(); release(); await flush(128); await f.close(); }
+});
+
+
+describe.each([18, 22, 23] as const)('publisher replacement PUBLISH_DONE, draft %i', draft => {
+  it.each([PublishDoneCode18.GOING_AWAY, PublishDoneCode18.TOO_FAR_BEHIND])('resubscribes on recoverable status %s and resumes delivery', async status => {
+    const f = await playing(draft);
+    const ended = vi.fn(); f.player.on('track_unsubscribed', ended);
+    try {
+      await f.finishMedia();
+      await f.server.publishDone(f.requests[0]!.id, varint(status), 'Publisher replaced');
+      await flush(256);
+      expect(f.requests).toHaveLength(2);
+      const stream = await f.deliverOn(f.requests[1]!.id, 1n);
+      await f.keepDelivering(stream, 400);
+      expect(f.arrivals.length).toBeGreaterThan(1);
+      expect(f.requests).toHaveLength(2);
+      expect(ended).not.toHaveBeenCalled();
+      expect(f.errors).toEqual([]);
+      expect(f.player.state).toBe('playing');
+    } finally { await f.close(); }
+  });
+
+  it('bounds refused GOING_AWAY replacements and ends with track_unsubscribed', async () => {
+    const f = await playing(draft);
+    const ended = vi.fn(); f.player.on('track_unsubscribed', ended);
+    const refused = new Set<bigint>();
+    try {
+      await f.finishMedia();
+      await f.server.publishDone(f.requests[0]!.id, varint(PublishDoneCode18.GOING_AWAY), 'Publisher replaced');
+      await flush(256);
+      expect(f.requests).toHaveLength(2);
+      for (let elapsed = 0; elapsed < 2000 && !ended.mock.calls.length; elapsed += 5) {
+        for (const r of f.requests.slice(1)) if (!refused.has(r.id)) {
+          refused.add(r.id); await f.refuse(r.id, 1n);
+        }
+        await f.run(5);
+      }
+      expect(refused.size).toBeGreaterThan(1);
+      expect(f.recovery.at(-1)!.attempt).toBe(LIVENESS.livenessMaxRestarts);
+      expect(ended).toHaveBeenCalledTimes(1);
+      expect(ended).toHaveBeenCalledWith(expect.objectContaining({ trackName: 'video', reason: 'Publisher replaced' }));
+      const count = f.requests.length; await f.run(1000);
+      expect(f.requests).toHaveLength(count);
+      expect(f.errors.filter(e => e.severity === 'fatal')).toEqual([]);
+    } finally { await f.close(); }
+  });
+
+  it.each([PublishDoneCode18.TRACK_ENDED, PublishDoneCode18.UNAUTHORIZED])('does not retry terminal status %s', async status => {
+    const f = await playing(draft);
+    const ended = vi.fn(); f.player.on('track_unsubscribed', ended);
+    try {
+      await f.finishMedia();
+      await f.server.publishDone(f.requests[0]!.id, varint(status), 'terminal');
+      await flush(256); await f.run(1000);
+      expect(f.requests).toHaveLength(1);
+      expect(ended).toHaveBeenCalledTimes(1);
+    } finally { await f.close(); }
+  });
+
+  it('leaves GOING_AWAY after session GOAWAY to migration', async () => {
+    const f = await playing(draft);
+    try {
+      await f.server.sendGoaway({ newSessionUri: '', requestId: 100n, timeout: 0n }); await flush(256);
+      await f.finishMedia();
+      await f.server.publishDone(f.requests[0]!.id, varint(PublishDoneCode18.GOING_AWAY), 'draining');
+      await flush(256); await f.run(1000);
+      expect(f.requests).toHaveLength(1);
+      expect(f.candidateConnects()).toBe(2);
+    } finally { await f.close(); }
+  });
+});
+
+
+describe.each([[18, 'subscribe'], [22, 'subscribe'], [18, 'auto'], [22, 'auto'], [23, 'subscribe'], [23, 'auto']] as const)('catalog publisher replacement PUBLISH_DONE, draft %i %s', (draft, mode) => {
+  const payload = (name: string) => new TextEncoder().encode(JSON.stringify({ version: 1, tracks: [
+    { name, role: 'video', packaging: 'loc', isLive: true, codec: 'avc1.640028', width: 10, height: 10, renderGroup: 1 },
+  ] }));
+  async function ready() {
+    const f = await waiting(draft, 'accepted', false, mode, 20);
+    await f.server.acceptSubscribe(f.catalogs()[0]!.id, 50n); await flush(128);
+    const stream = await f.server.openSubgroup(50n, 0n, 0n);
+    await f.server.sendObject(stream, 0n, payload('video')); await f.server.closeSubgroup(stream); await flush(256);
+    expect(f.player.availableVideoTracks[0]?.name).toBe('video');
+    return f;
+  }
+  it.each([PublishDoneCode18.TRACK_ENDED, PublishDoneCode18.UNAUTHORIZED])('preserves catalog terminal status %s', async status => {
+    const f = await ready();
+    try {
+      await f.server.publishDone(f.catalogs()[0]!.id, varint(status), 'terminal');
+      await flush(256); await f.advance(20);
+      expect(f.catalogs()).toHaveLength(1);
+      expect(f.player.state === 'error').toBe(status === PublishDoneCode18.UNAUTHORIZED);
+    } finally { await f.close(); }
+  });
+  it('does not recover catalog delivery on a session that received GOAWAY', async () => {
+    const f = await ready();
+    try {
+      await f.server.sendGoaway({ newSessionUri: '', requestId: 100n, timeout: 0n }); await flush(256);
+      await f.server.publishDone(f.catalogs()[0]!.id, varint(PublishDoneCode18.GOING_AWAY), 'draining');
+      await flush(256); await f.advance(20);
+      expect(f.catalogs()).toHaveLength(1);
+      expect(f.player.availableVideoTracks[0]?.name).toBe('video');
+    } finally { await f.close(); }
+  });
+  it.each([PublishDoneCode18.GOING_AWAY, PublishDoneCode18.TOO_FAR_BEHIND])('recovers catalog updates on recoverable status %s', async status => {
+    const f = await ready();
+    const updated = vi.fn(); f.player.on('catalog_updated', updated);
+    try {
+      await f.server.publishDone(f.catalogs()[0]!.id, varint(status), 'Publisher replaced');
+      await flush(256); await f.advance(20);
+      expect(f.catalogs()).toHaveLength(2);
+      await f.server.acceptSubscribe(f.catalogs()[1]!.id, 60n); await flush(128);
+      const stream = await f.server.openSubgroup(60n, 1n, 0n);
+      await f.server.sendObject(stream, 0n, payload('replacement')); await f.server.closeSubgroup(stream); await flush(256);
+      expect(updated).toHaveBeenCalledWith(expect.objectContaining({ catalog: expect.objectContaining({ tracks: expect.arrayContaining([expect.objectContaining({ name: 'replacement' })]) }) }));
+      expect(f.errors).toEqual([]);
+    } finally { await f.close(); }
+  });
+  it('bounds catalog recovery when the publisher is absent and retains the catalog', async () => {
+    const f = await ready();
+    const degraded = vi.fn(); f.player.on('error', e => { if (e.error.severity === 'degraded') degraded(e.error); });
+    try {
+      await f.server.publishDone(f.catalogs()[0]!.id, varint(PublishDoneCode18.GOING_AWAY), 'Publisher replaced');
+      await flush(256); await f.advance(20);
+      expect(f.catalogs()).toHaveLength(2);
+      await f.refuse(); await f.advance(30_000);
+      expect(f.catalogs()).toHaveLength(2);
+      expect(degraded).toHaveBeenCalledWith(expect.objectContaining({ code: PlayerErrorCode.CATALOG_DELTA_ERROR }));
+      expect(f.player.availableVideoTracks[0]?.name).toBe('video');
+    } finally { await f.close(); }
+  });
+});
+
+describe.each([18, 22, 23] as const)('peer-ended recovery ownership, draft %i', draft => {
+  it('reports a peer-ended track while paused', async () => {
+    const f = await playing(draft);
+    const ended = vi.fn(); f.player.on('track_unsubscribed', ended);
+    try {
+      f.player.pause();
+      await f.finishMedia();
+      await f.server.publishDone(f.requests[0]!.id, varint(PublishDoneCode18.GOING_AWAY), 'Publisher replaced');
+      await flush(256); await f.run(100);
+      expect(f.requests).toHaveLength(1);
+      expect(ended).toHaveBeenCalledTimes(1);
+      expect(ended).toHaveBeenCalledWith(expect.objectContaining({ reason: 'Publisher replaced' }));
+      expect(f.errors.some(e => e.code === PlayerErrorCode.MEDIA_STARVED)).toBe(false);
+      expect(f.player.state).toBe('paused');
+      f.player.play(); await f.run(100);
+      expect(f.requests).toHaveLength(1); // No deferred recovery on resume.
+    } finally { await f.close(); }
+  });
+  it('reports one terminal event when replacement emission fails', async () => {
+    const f = await playing(draft);
+    const ended = vi.fn(); f.player.on('track_unsubscribed', ended);
+    const fail = vi.spyOn(f.client, 'subscribe').mockRejectedValue(new Error('local send failed'));
+    try {
+      await f.finishMedia();
+      await f.server.publishDone(f.requests[0]!.id, varint(PublishDoneCode18.GOING_AWAY), 'Publisher replaced');
+      await flush(256); await f.run(100);
+      expect(ended).toHaveBeenCalledTimes(1);
+      expect(ended).toHaveBeenCalledWith(expect.objectContaining({ reason: 'Publisher replaced' }));
+      expect(f.errors.some(e => e.code === PlayerErrorCode.MEDIA_STARVED)).toBe(false);
+    } finally { fail.mockRestore(); await f.close(); }
+  });
+});
+
+
+describe.each([18, 22, 23] as const)('peer-ended recovery budgets, draft %i', draft => {
+  it('honors Retry Interval zero on the replacement', async () => {
+    const f = await playing(draft), ended = vi.fn(); f.player.on('track_unsubscribed', ended);
+    try {
+      await f.finishMedia();
+      await f.server.publishDone(f.requests[0]!.id, varint(PublishDoneCode18.GOING_AWAY), 'Publisher replaced'); await flush(256);
+      expect(f.requests).toHaveLength(2);
+      await f.refuse(f.requests[1]!.id, 0n); await f.run(1000);
+      expect(f.requests).toHaveLength(2); expect(ended).toHaveBeenCalledTimes(1);
+      expect(f.errors.some(e => e.code === PlayerErrorCode.MEDIA_STARVED)).toBe(false);
+    } finally { await f.close(); }
+  });
+  it('allows delayed acceptance within the configured connection timeout with liveness disabled', async () => {
+    const f = await playing(draft, { config: { livenessTimeoutMs: 0, connectionTimeoutMs: 20_000 } });
+    const ended = vi.fn(); f.player.on('track_unsubscribed', ended);
+    try {
+      await f.finishMedia();
+      await f.server.publishDone(f.requests[0]!.id, varint(PublishDoneCode18.GOING_AWAY), 'Publisher replaced'); await flush(256);
+      await f.run(11_000); expect(f.requests).toHaveLength(2);
+      await f.deliverOn(f.requests[1]!.id, 1n); await f.run(10_000);
+      expect(f.requests).toHaveLength(2); expect(ended).not.toHaveBeenCalled();
+      expect(f.arrivals).toHaveLength(2);
+    } finally { await f.close(); }
+  });
+  it('bounds retryable refusals by the configured connection timeout with liveness disabled', async () => {
+    const f = await playing(draft, { config: { livenessTimeoutMs: 0, connectionTimeoutMs: 100, livenessMaxRestarts: 1 } });
+    const ended = vi.fn(), refused = new Set<bigint>(); f.player.on('track_unsubscribed', ended);
+    try {
+      await f.finishMedia();
+      await f.server.publishDone(f.requests[0]!.id, varint(PublishDoneCode18.GOING_AWAY), 'Publisher replaced'); await flush(256);
+      for (let elapsed = 0; elapsed < 500; elapsed += 5) {
+        for (const r of f.requests.slice(1)) if (!refused.has(r.id)) { refused.add(r.id); await f.refuse(r.id, 1n); }
+        await f.run(5);
+      }
+      expect(ended).toHaveBeenCalledTimes(1); expect(refused.size).toBeGreaterThan(1);
+      expect(f.errors.some(e => e.code === PlayerErrorCode.MEDIA_STARVED)).toBe(false);
+    } finally { await f.close(); }
+  });
+  it.each([[50, 120, 0], [0, 120, 0], [0, 120, 1000], [50, 20, 0]] as const)('resets only after sustained health (timeout %i, health %i, publisher wait %i)', async (timeout, health, publisherWaitMs) => {
+    const f = await playing(draft, { config: { livenessTimeoutMs: timeout, publisherWaitMs, connectionTimeoutMs: 50, livenessHealthyResetMs: 100, livenessMaxRestarts: 2 } });
+    const ended = vi.fn(); f.player.on('track_unsubscribed', ended);
+    try {
+      await f.finishMedia();
+      let id = f.requests[0]!.id;
+      for (let i = 1; i <= 3; i++) {
+        await f.server.publishDone(id, varint(PublishDoneCode18.GOING_AWAY), 'Publisher replaced'); await flush(256);
+        await f.run(10);
+        if (i === 3 && health < 100) break;
+        expect(f.requests).toHaveLength(i + 1);
+        id = f.requests.at(-1)!.id;
+        const stream = await f.deliverOn(id, BigInt(i));
+        await f.keepDelivering(stream, health); await f.server.closeSubgroup(stream); await flush(128);
+      }
+      expect(f.recovery.map(r => r.attempt)).toEqual(health >= 100 ? [1, 1, 1] : [1, 2]);
+      expect(ended).toHaveBeenCalledTimes(health >= 100 ? 0 : 1);
+    } finally { await f.close(); }
+  });
+  it('does not run media recovery for modeled init-track ownership', async () => {
+    const f = await playing(draft), ended = vi.fn(); f.player.on('track_unsubscribed', ended);
+    // Model the player's init subscription classification without a codec-switch fixture.
+    const init = (f.player as unknown as { initTrackRequestIds: Map<string, bigint> }).initTrackRequestIds;
+    init.set('video', f.requests[0]!.id);
+    try {
+      await f.finishMedia();
+      await f.server.publishDone(f.requests[0]!.id, varint(PublishDoneCode18.GOING_AWAY), 'init ended'); await flush(256);
+      expect(f.requests).toHaveLength(1); expect(f.recovery).toEqual([]);
+      expect(ended).toHaveBeenCalledTimes(1);
+    } finally { init.clear(); await f.close(); }
+  });
+});
+
+
+describe.each([18, 22, 23] as const)('peer-ended recovery ineligibility, draft %i', draft => {
+  it('reports the ended track while a video switch owns replacement', async () => {
+    const f = await playing(draft), ended = vi.fn(); f.player.on('track_unsubscribed', ended);
+    try {
+      void f.player.selectVideoTrack('video2').catch(() => {}); await flush(256);
+      expect(f.requests.at(-1)!.name).toBe('video2');
+      await f.finishMedia();
+      await f.server.publishDone(f.requests[0]!.id, varint(PublishDoneCode18.GOING_AWAY), 'Publisher replaced'); await flush(256);
+      expect(ended).toHaveBeenCalledTimes(1); expect(f.recovery).toEqual([]);
+      expect(f.requests.filter(r => r.name === 'video')).toHaveLength(1);
+    } finally { await f.close(); }
+  });
+  it('reports the ended track when an existing restart is inactive and refused', async () => {
+    const f = await playing(draft), ended = vi.fn(); f.player.on('track_unsubscribed', ended);
+    try {
+      await f.finishMedia();
+      await f.server.publishDone(f.requests[0]!.id, varint(PublishDoneCode18.GOING_AWAY), 'Publisher replaced'); await flush(256);
+      const id = f.requests[1]!.id, stream = await f.deliverOn(id, 1n); await f.run(10);
+      // Preserve a real restart's connection/output owner; model only its blocking state.
+      const restarts = (f.player as unknown as { livenessRestarts: Map<string, {
+        refusal: { errorCode: bigint; retryInterval: bigint; atMs: number } | null;
+      }> }).livenessRestarts;
+      const restart = [...restarts.values()][0]!;
+      restart.refusal = { errorCode: BigInt(RequestError.DOES_NOT_EXIST), retryInterval: 0n, atMs: performance.now() };
+      await f.server.closeSubgroup(stream);
+      await f.server.publishDone(id, varint(PublishDoneCode18.GOING_AWAY), 'Publisher replaced'); await flush(256);
+      expect(ended).toHaveBeenCalledTimes(1); expect(f.requests).toHaveLength(2);
+      expect(f.recovery).toHaveLength(1);
+    } finally { await f.close(); }
+  });
+});
+
+
+describe.each([18, 22, 23] as const)('ongoing peer-ended recovery, draft %i', draft => {
+  it('recovers audio while a video switch is pending', async () => {
+    const f = await playing(draft, { audio: true }), ended = vi.fn(), audioArrivals = vi.fn();
+    f.player.on('track_unsubscribed', e => { if (e.trackName === 'audio') ended(e); });
+    f.player.on('media_object', e => { if (e.mediaType === 'audio') audioArrivals(e); });
+    try {
+      void f.player.selectVideoTrack('video2').catch(() => {}); await flush(256);
+      expect(f.requests.at(-1)!.name).toBe('video2');
+      const original = f.requests.find(r => r.name === 'audio')!;
+      await f.finishAudio();
+      await f.server.publishDone(original.id, varint(PublishDoneCode18.GOING_AWAY), 'Publisher replaced'); await flush(256);
+      const audioRequests = f.requests.filter(r => r.name === 'audio');
+      expect(audioRequests).toHaveLength(2);
+      await f.server.acceptSubscribe(audioRequests[1]!.id, 90n); await flush(128);
+      const stream = await f.server.openSubgroup(90n, 1n, 0n);
+      await f.server.sendObject(stream, 0n, Uint8Array.of(9)); await flush(128); await f.run(20);
+      expect(audioArrivals).toHaveBeenCalledWith(expect.objectContaining({ trackName: 'audio', groupId: 1n }));
+      expect(ended).not.toHaveBeenCalled();
+      expect(f.requests.filter(r => r.name === 'audio')).toHaveLength(2);
+      expect(f.errors.filter(e => e.severity === 'fatal')).toEqual([]);
+    } finally { await f.close(); }
+  });
+
+  it.each(['recovery', 'exhaustion'] as const)('leaves %s to the running ladder when its accepted replacement ends', async outcome => {
+    const f = await playing(draft, { config: { livenessMaxRestarts: 2 } }), ended = vi.fn();
+    f.player.on('track_unsubscribed', ended);
+    try {
+      await f.finishMedia();
+      await f.server.publishDone(f.requests[0]!.id, varint(PublishDoneCode18.GOING_AWAY), 'Publisher replaced'); await flush(256);
+      expect(f.requests).toHaveLength(2);
+      // No fake-clock advance: the real ladder is suspended in its acceptance poll.
+      await f.server.acceptSubscribe(f.requests[1]!.id, 61n); await flush(128);
+      await f.server.publishDone(f.requests[1]!.id, varint(PublishDoneCode18.GOING_AWAY), 'Replacement ended'); await flush(256);
+      expect.soft(ended).not.toHaveBeenCalled();
+      expect(f.recovery.map(r => r.attempt)).toEqual([1]);
+      await f.run(60);
+      expect(f.requests).toHaveLength(3);
+      if (outcome === 'recovery') {
+        const stream = await f.deliverOn(f.requests[2]!.id, 2n);
+        await f.keepDelivering(stream, 120);
+        expect(f.arrivals.length).toBeGreaterThan(1);
+        expect(ended).not.toHaveBeenCalled();
+      } else {
+        await f.refuse(f.requests[2]!.id, 0n); await f.run(120);
+        expect(ended).toHaveBeenCalledTimes(1);
+        expect(ended).toHaveBeenCalledWith(expect.objectContaining({ reason: 'Publisher replaced' }));
+      }
+      expect(f.recovery.map(r => r.attempt)).toEqual([1, 2]);
+      expect(f.requests).toHaveLength(3);
+      expect(f.errors.some(e => e.code === PlayerErrorCode.MEDIA_STARVED)).toBe(false);
+    } finally { await f.close(); }
+  });
+
+  it('does not suppress a terminal event for a cancelled but still suspended ladder', async () => {
+    const f = await playing(draft), ended = vi.fn(); f.player.on('track_unsubscribed', ended);
+    try {
+      await f.finishMedia();
+      await f.server.publishDone(f.requests[0]!.id, varint(PublishDoneCode18.GOING_AWAY), 'Publisher replaced'); await flush(256);
+      await f.server.acceptSubscribe(f.requests[1]!.id, 61n); await flush(128);
+      // Model cancellation without removing the retained record; the ladder is genuinely suspended.
+      const restarts = (f.player as unknown as { livenessRestarts: Map<string, { active: boolean; cancelled: boolean }> }).livenessRestarts;
+      const restart = [...restarts.values()][0]!;
+      expect(restart.active).toBe(true); restart.cancelled = true;
+      await f.server.publishDone(f.requests[1]!.id, varint(PublishDoneCode18.GOING_AWAY), 'Replacement ended'); await flush(256);
+      await f.run(20);
+      expect(ended).toHaveBeenCalledTimes(1);
+      expect(ended).toHaveBeenCalledWith(expect.objectContaining({ reason: 'Replacement ended' }));
+      expect(f.requests).toHaveLength(2);
+    } finally { await f.close(); }
+  });
 });

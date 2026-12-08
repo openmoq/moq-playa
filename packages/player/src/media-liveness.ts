@@ -133,7 +133,7 @@ export class MediaLivenessMonitor {
     // A fresh session or a liveness-sized delivery gap starts a new
     // healthy streak — no credit carries across gaps.
     if (entry.lastArrivalMs === undefined
-        || nowMs - entry.lastArrivalMs > this.livenessTimeoutMs) {
+        || (this.livenessTimeoutMs > 0 && nowMs - entry.lastArrivalMs > this.livenessTimeoutMs)) {
       entry.streakStartMs = nowMs;
     }
     entry.lastArrivalMs = nowMs;
@@ -178,6 +178,13 @@ export class MediaLivenessMonitor {
   /** Arrival stamp owned by one request, never borrowed from a same-name track. */
   lastArrivalForRequest(requestId: bigint): number | undefined {
     return this.entries.get(requestId)?.lastArrivalMs;
+  }
+
+  /** Uninterrupted delivered-media streak, captured before a terminal retires the request. */
+  healthyForRequest(requestId: bigint): number {
+    const entry = this.entries.get(requestId);
+    return entry?.lastArrivalMs !== undefined && entry.streakStartMs !== undefined
+      ? entry.lastArrivalMs - entry.streakStartMs : 0;
   }
 
   /** Newest arrival stamp for a track name (restart-ladder probe). */

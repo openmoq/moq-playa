@@ -98,6 +98,8 @@ import { extractLargestLocation } from './player-message.js';
 import { WarmStartHead } from './warm-start-head.js';
 
 interface LivenessRestart {
+  goingAwayReason?: string;
+  recoveredAtMs?: number;
   waitingForMedia?: boolean;
   wake?: () => void;
   announced?: boolean;
@@ -10720,15 +10722,17 @@ export class MoqtPlayer {
    * 0x12). Total: unknown/future codes degrade to 'retriable' + diagnostic —
    * never silently fatal.
    */
-  private normalizePublishDoneStatus(code: bigint, draftVersion?: DraftVersion): PublishDoneReason {
+  private normalizePublishDoneStatus(code: bigint, conn: MoqtConnection | null = this.connection): PublishDoneReason {
     // NEGOTIATED draft: the status tables differ per draft, and the session's
     // actual draft can diverge from configuration under auto-negotiation. An
-    // explicit version is passed when the DELIVERING session is not the live
+    // explicit connection is passed when the DELIVERING session is not the live
     // one, as during a cross-draft handover.
-    const draft = draftVersion ?? this.connection?.draftVersion ?? this.config.draftVersion ?? DEFAULT_DRAFT_VERSION;
+    const draft = conn?.draftVersion ?? this.config.draftVersion ?? DEFAULT_DRAFT_VERSION;
     if (code === 0x2n) return 'ended';                            // TRACK_ENDED
     if (code === 0x3n && !isDraft22(draft)) return 'ended';            // SUBSCRIPTION_ENDED (gone in draft 22)
-    if (code === 0x4n) return 'going-away';                       // GOING_AWAY
+    const codes = isRequestStreamDraft(draft) ? PublishDoneCode18 : PublishDoneCode;
+    // A relay can replace the upstream publisher without draining our session.
+    if (code === BigInt(codes.GOING_AWAY)) return conn?.session.state === SessionState.ESTABLISHED ? 'retriable' : 'going-away';
     if (code === 0x1n) return 'fatal-track';                      // UNAUTHORIZED
     if (draft === 14 && code === 0x7n) return 'fatal-track';      // d14 MALFORMED_TRACK
     // d23 EXPIRED_AUTH_TOKEN (§12.4): retrying with the same token cannot help.
@@ -13286,7 +13290,8 @@ export class MoqtPlayer {
       onCatalogPublishDone: (statusCode) => {
         // Classified by the DELIVERING draft, which a cross-draft replacement
         // does not share with the live session.
-        const reason = this.normalizePublishDoneStatus(statusCode, conn.draftVersion);
+        const codes = isRequestStreamDraft(conn.draftVersion) ? PublishDoneCode18 : PublishDoneCode;
+        const reason = statusCode === BigInt(codes.GOING_AWAY) ? 'going-away' : this.normalizePublishDoneStatus(statusCode, conn);
         if (reason === 'going-away') {
           // A replacement that is itself going away cannot be adopted; the
           // old session is still playing, so this is the candidate's failure.
@@ -13393,6 +13398,7 @@ export class MoqtPlayer {
       ? this.activeSubscriptions.get(BigInt(msg.requestId)) : undefined;
     const completedTrack = completedSub === undefined ? undefined : this.catalogTrackFor(
       completedSub.trackName, completedSub.namespace ?? namespaceFields(this.config.namespace), completedSub.mediaType);
+    const completedHealthyForMs = msg.type === 'PUBLISH_DONE' ? this.livenessMonitor?.healthyForRequest(BigInt(msg.requestId)) : undefined;
     doControlMessage(msg, {
       adapter: this.connection,
       sourceConnection: conn,
@@ -13420,9 +13426,30 @@ export class MoqtPlayer {
         // uses 0x5 (§15.10.3), draft-14/16 use 0x6 (§13.4.3). On draft-18, 0x6 is
         // EXPIRED, so comparing against the wrong table would both miss real
         // TOO_FAR_BEHIND and mis-fire recovery on EXPIRED.
-        const tooFarBehind = isRequestStreamDraft(this.connection?.draftVersion)
+        const tooFarBehind = isRequestStreamDraft(conn.draftVersion)
           ? PublishDoneCode18.TOO_FAR_BEHIND
           : PublishDoneCode.TOO_FAR_BEHIND;
+        const goingAway = isRequestStreamDraft(conn.draftVersion) ? PublishDoneCode18.GOING_AWAY : PublishDoneCode.GOING_AWAY;
+        if (statusCode === BigInt(goingAway) && conn.session.state === SessionState.ESTABLISHED && completedSub?.trackAlias != null
+            && (completedSub.mediaType === 'video' || completedSub.mediaType === 'audio')
+            && ![...this.initTrackRequestIds.values()].includes(_requestId)
+            && this.state === PlayerState.PLAYING && this.mediaRecoveryOwnsConnection(conn)) {
+          const namespace = completedSub.namespace ?? namespaceFields(this.config.namespace);
+          const restart = this.livenessRestarts.get(JSON.stringify([namespace, trackName, completedSub.mediaType]));
+          if (restart?.active && !restart.cancelled && restart.connection === conn && restart.ownsOutput()) {
+            if (restart.requestId === _requestId) restart.wake?.();
+            return;
+          }
+          if (!(completedSub.mediaType === 'video' && this.pendingVideoSwitch)
+              && (!restart || restart.connection !== conn || !restart.ownsOutput() || (!restart.active && !restart.refusal))) {
+            // When monitoring is disabled, use elapsed time since the last accepted recovery.
+            const healthyForMs = completedHealthyForMs ?? (restart?.recoveredAtMs === undefined ? 0 : performance.now() - restart.recoveredAtMs);
+            void this.handleTrackStarvation({ requestId: _requestId, trackName, trackAlias: completedSub.trackAlias,
+              mediaType: completedSub.mediaType }, 0, healthyForMs, undefined, undefined,
+            { namespace, reason: errorReason });
+            return;
+          }
+        }
         if (statusCode === BigInt(tooFarBehind)) {
           this.log.warn('PUBLISH_DONE(TOO_FAR_BEHIND) "%s": resubscribing from live edge', trackName);
           this.replaceSubscription(trackName, 'too_far_behind', completedTrack);
@@ -13612,7 +13639,7 @@ export class MoqtPlayer {
       onRecoveryCatalogPublishDone: (reqId, statusCode) => {
         const r = slots?.catalogRecovery;
         if (!r || r.reqId !== reqId) return false;
-        const reason = this.normalizePublishDoneStatus(statusCode);
+        const reason = this.normalizePublishDoneStatus(statusCode, conn);
         if (reason === 'going-away') {
           // The CANDIDATE's session is going away: it must not remain
           // adoptable. Session-level GOAWAY drives migration; the active
@@ -13624,7 +13651,7 @@ export class MoqtPlayer {
         return true;
       },
       onCatalogPublishDone: (statusCode) => {
-        const reason = this.normalizePublishDoneStatus(statusCode);
+        const reason = this.normalizePublishDoneStatus(statusCode, conn);
         if (reason === 'going-away') {
           // GOAWAY semantics: quarantine THIS connection's catalog delivery
           // immediately (not generation-gated — the old generation stays
@@ -15622,14 +15649,15 @@ export class MoqtPlayer {
     healthyForMs: number,
     announced?: readonly string[],
     replacement?: readonly string[],
+    ended?: { namespace: readonly string[]; reason: string },
   ): Promise<void> {
     const connection = this.connection;
     if (!this.mediaRecoveryOwnsConnection(connection)) return;
     const issued = this.activeSubscriptions.get(track.requestId);
     const watched = [...this.livenessRestarts.values()].find(restart => restart.waitingForMedia && !restart.cancelled
       && restart.connection === connection && restart.requestId === track.requestId && restart.ownsOutput());
-    if ((!issued && !announced && !replacement && !watched) || (issued && this.terminalMediaSubscriptions.has(issued))) return;
-    const namespace = [...(replacement ?? announced ?? issued?.namespace ?? watched?.namespace ?? namespaceFields(this.config.namespace))];
+    if ((!issued && !announced && !replacement && !watched && !ended) || (issued && this.terminalMediaSubscriptions.has(issued))) return;
+    const namespace = [...(ended?.namespace ?? replacement ?? announced ?? issued?.namespace ?? watched?.namespace ?? namespaceFields(this.config.namespace))];
     const key = JSON.stringify([namespace, track.trackName, track.mediaType]);
     let restart = this.livenessRestarts.get(key);
     // A changed publisher presence only exempts a DOES_NOT_EXIST refusal.
@@ -15649,6 +15677,7 @@ export class MoqtPlayer {
       };
       this.livenessRestarts.set(key, restart);
     }
+    if (ended) restart.goingAwayReason = ended.reason;
     if (replacement) { this.livenessMonitor?.expectArrival(track, performance.now()); return; }
     if (this.state !== PlayerState.PLAYING || restart.active
         || (!announced && restart.announced && this.livenessRetryRefused(restart))) return;
@@ -15705,7 +15734,7 @@ export class MoqtPlayer {
         if (!this.livenessLadderMayContinue(restart)) return;
         this.flushForLivenessRestart(track);
         if (!this.livenessLadderMayContinue(restart)) return;
-        const refreshed = !announced && attempt === 1 && refusedRetries === 0 && await this.tryRefreshSubscription(track, restart);
+        const refreshed = restart.goingAwayReason === undefined && !announced && attempt === 1 && refusedRetries === 0 && await this.tryRefreshSubscription(track, restart);
         if (!this.livenessLadderMayContinue(restart)) return;
         if (refreshed) {
           this.log.info('Liveness: refreshed %s "%s" via REQUEST_UPDATE (attempt %d)',
@@ -15716,11 +15745,16 @@ export class MoqtPlayer {
         }
 
         // Retirement and retry pacing do not consume the new request's probe.
-        const timeoutMs = this.config.livenessTimeoutMs! || (announced ? this.config.publisherWaitMs! : 0);
+        // Peer-ended recovery waits for acceptance even when starvation monitoring is disabled.
+        // Match the request-establishment bound used by fullResubscribeForLiveness.
+        const acceptanceTimeoutMs = this.config.connectionTimeoutMs! > 0 ? this.config.connectionTimeoutMs! : 10_000;
+        const timeoutMs = this.config.livenessTimeoutMs! || (announced ? this.config.publisherWaitMs! : restart.goingAwayReason !== undefined ? acceptanceTimeoutMs : 0);
         if (!retrying) attemptDeadline = performance.now() + timeoutMs;
         retrying = false;
         if (await this.waitForTrackArrival(arrivalSinceMs, timeoutMs, restart)) {
           restart.waitingForMedia = false;
+          restart.recoveredAtMs = performance.now();
+          delete restart.goingAwayReason;
           this.log.info('Liveness: %s "%s" recovered on attempt %d',
             track.mediaType, track.trackName, attempt);
           return;
@@ -15749,6 +15783,13 @@ export class MoqtPlayer {
       }
 
       if (this.livenessLadderMayContinue(restart)) {
+        if (restart.goingAwayReason !== undefined) {
+          restart.cancelled = true;
+          this.retireMediaSubscription(restart.requestId, connection);
+          if (connection.session.getSubscription(restart.requestId)) void connection.unsubscribe(varint(restart.requestId)).catch(() => {});
+          this.emitter.emit('track_unsubscribed', { type: 'track_unsubscribed', trackName: track.trackName, reason: restart.goingAwayReason });
+          return;
+        }
         const lastRefusal = restart.refusal as LivenessRestart['refusal'];
         const detail = restart.failure ?? (this.livenessRetryRefused(restart)
           ? 'publisher refused automatic retry'
@@ -16258,6 +16299,8 @@ export class MoqtPlayer {
     // the final poll and the deadline must count as recovery.
     for (;;) {
       if (!this.livenessLadderMayContinue(restart) || (!awaitingAnnouncement && restart.refusal) || restart.failure) return false;
+      // Peer-ended recovery is complete once the replacement is accepted; ordinary liveness watches its media.
+      if (restart.goingAwayReason !== undefined && this.activeSubscriptions.get(restart.requestId)?.trackAlias != null) return true;
       const last = this.livenessMonitor?.lastArrivalForRequest(restart.requestId);
       if (last !== undefined && last >= sinceMs) return true;
       const remaining = deadline - performance.now();
@@ -16384,7 +16427,7 @@ export class MoqtPlayer {
     if (outcome.value !== 'done') { restart.failure = 'local subscription retirement did not complete'; return; }
     let sendTimer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await Promise.race([this.replaceSubscription(track.trackName, 'liveness', catalogTrack, restart),
+      await Promise.race([this.replaceSubscription(track.trackName, restart.goingAwayReason !== undefined ? 'going_away' : 'liveness', catalogTrack, restart),
         new Promise<void>(resolve => {
           const sendDeadline = performance.now() + retirementTimeoutMs;
           const check = (): void => {
@@ -16411,7 +16454,7 @@ export class MoqtPlayer {
    */
   private replaceSubscription(
     trackName: string,
-    cause: 'too_far_behind' | 'liveness',
+    cause: 'too_far_behind' | 'going_away' | 'liveness',
     issuedTrack?: CatalogTrack,
     restart?: LivenessRestart,
   ): Promise<void> | void {
@@ -16511,7 +16554,7 @@ export class MoqtPlayer {
         `Resubscribe after ${cause} failed: ${failure.message}`,
         { cause: failure, context: { trackName, mediaType, cause } },
       ));
-      this.emitter.emit('track_unsubscribed', {
+      if (restart?.goingAwayReason === undefined) this.emitter.emit('track_unsubscribed', {
         type: 'track_unsubscribed',
         trackName,
         reason: `${cause} resubscribe failed: ${failure.message}`,

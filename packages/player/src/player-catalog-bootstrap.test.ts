@@ -2795,6 +2795,8 @@ describe('catalog bootstrap wiring — parked-data ownership and candidate teard
         await flush(); await flush();
         const candSubReqId = BigInt(adapter.joiningFetch.mock.calls[1]![0].joiningRequestId);
         const candFetchReqId = BigInt(await adapter.joiningFetch.mock.results[1]!.value);
+        // Session-level GOAWAY has put the delivering session into DRAINING.
+        adapter.session.state = 'draining';
         // The candidate's own subscription reports GOING_AWAY.
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(candSubReqId), trackAlias: varint(9n),
@@ -4347,6 +4349,41 @@ describe('catalog and media failure codes with a modeled connection', () => {
             }
             expect(errors).toEqual([expect.objectContaining({ severity: 'fatal', source: 'player', code: 0x1205,
                 message: 'catalog pre-alias parking overflow during legacy retrieval — a truncated catalog cannot be accepted' })]);
+        } finally { await player.destroy(); }
+    });
+});
+
+
+describe('migration candidate catalog termination', () => {
+    it('rejects an established legacy candidate on GOING_AWAY and retains the live catalog', async () => {
+        const adapter = createMockAdapter(18), candidate = createMockAdapter(18);
+        const { player, events, errors } = await loadPlayer(adapter, { catalogBootstrap: 'subscribe' });
+        try {
+            await flush(); ackCatalog(adapter);
+            adapter._triggerObject(100n, {
+                kind: 'data', trackAlias: varint(1n), groupId: varint(0n), subgroupId: varint(0n),
+                objectId: varint(0n), publisherPriority: 128, extensions: undefined, payload: enc(CATALOG),
+            } as unknown as MoqtObject);
+            await flush();
+            expect(events).toEqual(['catalog_received']);
+            const tracks = player.availableVideoTracks;
+            const result: { error?: unknown } = {};
+            const migration = player.migrate(candidate as unknown as MoqtConnection).catch(error => { result.error = error; });
+            await vi.waitFor(() => expect(candidate.connect).toHaveBeenCalled()); candidate._connectResolve?.();
+            await vi.waitFor(() => expect(candidate.subscribe).toHaveBeenCalled());
+            ackCatalog(candidate);
+            expect(candidate.session.state).toBe('established');
+            candidate._triggerMessage({ type: 'PUBLISH_DONE', requestId: varint(1n), statusCode: varint(4n),
+                streamCount: varint(0n), errorReason: 'Publisher replaced' } as unknown as ControlMessage);
+            await flush(); await flush();
+            expect(result.error).toBeInstanceOf(Error);
+            candidate.subscribe.mock.calls[0]![2].onDrained(1n);
+            await flush(); await migration;
+            expect(candidate.close).toHaveBeenCalled();
+            expect(player.state).not.toBe('error');
+            expect(player.availableVideoTracks).toEqual(tracks);
+            expect(events).toEqual(['catalog_received']);
+            expect(errors.some(e => (e as { severity: string }).severity === 'fatal')).toBe(false);
         } finally { await player.destroy(); }
     });
 });
