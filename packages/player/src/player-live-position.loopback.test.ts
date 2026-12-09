@@ -147,9 +147,9 @@ describe.each([18, 22] as const)('live media position draft %i', draft => {
       if (mode === 'late') {
         expect(f.player.playbackPositionMs).toBeNull();
         const stats = vi.spyOn(f.player, 'stats', 'get').mockReturnValue({ ...f.player.stats, playbackDurationMs: 4321 });
-        expect(facades.at(-1)!.currentTime).toBe(4321); stats.mockRestore();
+        expect(facades.at(-1)!.currentTime).toBe(0); stats.mockRestore();
         await f.updateTimeline([[0, [3, 0], 0]]);
-        // The newly available media origin can be behind elapsed playback time.
+        // A declared index holds startup until the first mapped media position.
         expect(facades.at(-1)!.currentTime).toBe(100);
         return;
       }

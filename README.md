@@ -250,16 +250,20 @@ are not identifiers. A change to `framerate` also triggers `levelschange`.
 Register event listeners before `load()` to observe startup events. The lifecycle,
 state and event lines above illustrate separate API calls, not a playback script.
 
-With an applicable timeline, `currentTime` uses the media timeline on both output
-paths, before and after a seek. `seek(ms)` takes that same media presentation axis;
-`seek(player.currentTime - 10_000)` requests ten seconds back when covered by the
-index. Without timeline entries, `currentTime` is playback time, not media time:
-element time on the element path, elapsed playing time on the frame path. Apps
-that need elapsed playing time should keep their own clock. The
-clock changes once entries exist and output can be mapped: a known placement on
-the element path, an indexed source anchor and a presented frame on the frame
-path. This change of origin can move the reported number backwards. Thereafter,
-unmapped frames hold the last media position, and pauses hold the value.
+With an applicable timeline, `currentTime` reports media time on both paths;
+`seek(ms)` uses that same axis. LOC holds its start or last value until mapping
+is available, even indefinitely for an empty or broken index. A mapped value can
+jump, including backwards, because clock origins differ.
+
+Without an applicable timeline, LOC video reports playback time: 1× elapsed
+eligible playing time after the first drawn frame, held during pause and detected
+stalls. Hidden reads return this estimate, not proof that frames drew. Audio-only
+LOC starts at `play()` for compatibility and does not detect audio startup
+buffering. CMAF uses element time. Output changes carry the accumulated value;
+seek-owned positions always win. Apps needing total elapsed playing time should
+keep their own clock. Custom renderers must call `onFirstFrame` on their first
+successful presentation; otherwise the video clock holds its start value.
+Indexed mapping additionally requires timestamp and presentation evidence.
 
 On the built-in MSE and frame paths, `seek()` resolves after admission of bounded
 historical retrieval, not after output lands. `currentTime` holds the admitted

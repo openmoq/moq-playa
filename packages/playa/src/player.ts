@@ -37,7 +37,7 @@ import {
   MoqtPlayer, QualityController, TypedEmitter, checkSupport, usesMsePath,
   composeSelection, selectionIntentFromConfig, PlayerErrorCode, buildCatalogSelection,
 } from '@openmoq/player';
-import type { AudioSelectionOptions, AudioTimelineReference, FrameOutput, FrameOutputContext, MediaSelectionOptions, MediaTimelineReference, LocmafDecoding, MediaSelectionSnapshot, MoqtPlayerConfig, SupportReport, TrackIdentity, VideoPresentation } from '@openmoq/player';
+import type { AudioSelectionOptions, AudioTimelineReference, FrameOutput, FrameOutputContext, MediaSelectionOptions, MediaTimelineReference, LocmafDecoding, MediaSelectionSnapshot, MoqtPlayerConfig, SupportReport, TrackIdentity, VideoPresentation, VideoRendererLike } from '@openmoq/player';
 import { MoqtConnection } from '@openmoq/webtransport';
 import {
   AudioAlignedClock,
@@ -166,6 +166,14 @@ export class Player {
   private reportedAudioTracks = '';
   private liveTracks = new Map<string, CatalogTrack>();
   private _currentTime = 0;
+  private clockAt: number | null = null;
+  private clockOutput: VideoRendererLike | null = null;
+  private readonly presentedOutputs = new WeakSet<VideoRendererLike>();
+  private clockVideo = true;
+  private clockStalled = false;
+  private clockTimeline = false;
+  private elementOffset: number | null = 0;
+  private clockTransition = 0;
   private statsTimer: ReturnType<typeof setInterval> | null = null;
 
   // ─── Constructor ─────────────────────────────────────────────────
@@ -262,14 +270,17 @@ export class Player {
   get activeMediaType(): 'canvas' | 'video' | null { return this._activeMediaType; }
 
   /**
-   * Position in milliseconds, sampled on access. With an applicable timeline,
-   * both output paths report media timeline time before and after a seek.
-   * Without timeline entries, this is playback time, not media time: element
-   * time or elapsed playing time. The clock changes at the first mappable
-   * output after entries arrive; different origins can make that change jump
-   * backwards. Unmapped output holds the last media position. Pauses hold it.
-   * Apps needing elapsed playing time should keep their own clock.
-   * An admitted seek holds its target until output establishes the position.
+   * Position in milliseconds, sampled on access. Seek-owned or mapped media
+   * time wins. LOC with an applicable video timeline holds until mapping is
+   * available; an empty or broken index may hold indefinitely. Origins differ,
+   * so the first mapped value can jump, including backwards.
+   * Otherwise LOC video estimates 1× eligible playing time after its first
+   * drawn frame, holding during pause and detected stalls. Hidden reads still
+   * return an elapsed estimate, not proof of drawing. Audio-only LOC starts at
+   * play(), without detecting audio startup buffering. CMAF uses element time.
+   * Output changes carry the accumulated value. Custom renderers must report
+   * their first successful draw through onFirstFrame; no timeout substitutes.
+   * Apps needing total elapsed playing time should keep their own clock.
    */
   get currentTime(): number {
     if (this.presentationRetired) return this._currentTime;
@@ -278,9 +289,11 @@ export class Player {
     const owned = this.engine.playbackPositionMs;
     if (this.presentationRetired) return this._currentTime;
     if (typeof owned === 'number') {
+      this.clockAt = null;
       if (Number.isFinite(owned) && owned >= 0) this._currentTime = owned;
       return this._currentTime;
     }
+    this.syncClock();
     if (this._state !== 'playing') return this._currentTime;
 
     // Legacy playback uses the active native sink only while playing.
@@ -290,10 +303,17 @@ export class Player {
       : (this._activeMediaType ?? (this.strategy === 'webcodecs' ? 'canvas' : 'video')) === 'video';
     let sampled: number;
     if (videoIsActive && this.videoElement) {
-      try { sampled = this.videoElement.currentTime * 1000; }
+      try {
+        sampled = this.videoElement.currentTime * 1000;
+        if (Number.isFinite(sampled) && sampled >= 0) {
+          this.elementOffset ??= this._currentTime - sampled;
+          sampled += this.elementOffset;
+        }
+      }
       catch { return this._currentTime; }
     } else {
-      sampled = this.engine.stats.playbackDurationMs;
+      this.sampleClock();
+      sampled = this._currentTime;
     }
     if (!this.presentationRetired && this._state === 'playing' && Number.isFinite(sampled) && sampled >= 0) {
       this._currentTime = sampled;
@@ -409,7 +429,7 @@ export class Player {
     if (this.engine.state === 'error' || this.engine.state === 'ended') throw new Error('Cannot play after playback terminated');
     // Idempotent while playing: autoplay and an explicit play() after load()
     // must not race into a playing → playing transition.
-    if (this._state === 'playing') return;
+    if (this._state === 'playing') { this.clockStalled = false; this.syncClock(); return; }
     if (this.options.audioActivation !== 'gesture') {
       this.ensureAudioContext();
     }
@@ -418,12 +438,14 @@ export class Player {
     this.timeCtrl?.start();
     this.startStatsTimer();
     this.setState('playing');
+    this.clockStalled = false; this.syncClock();
     this.emitter.emit('play', {});
   }
 
   /** Pause playback (REQUEST_UPDATE forward:0). */
   pause(): void {
     this._currentTime = this.currentTime;
+    this.clockAt = null; this.clockStalled = false;
     this.engine.pause();
     this.renderer?.stop();
     this.timeCtrl?.stop();
@@ -693,6 +715,7 @@ export class Player {
   /** Destroy the player and release all resources. */
   destroy(): Promise<void> {
     if (this.destroyWork) return this.destroyWork;
+    this.sampleClock(); this.clockAt = null; this.clockStalled = false;
     this.presentationRetired = true;
     let resolve!: () => void, reject!: (error: unknown) => void;
     const work = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
@@ -897,6 +920,30 @@ export class Player {
       Object.assign(base, opts.moqtPlayerConfig);
     }
 
+    const createRenderer = base.createRenderer, createFrameOutput = base.createFrameOutput, player = this;
+    if (createRenderer) Object.assign(base, { createRenderer: function(this: MoqtPlayerConfig) {
+      const output = Reflect.apply(createRenderer, this, []); player.setClockOutput(output); return output;
+    } });
+    if (createFrameOutput) Object.assign(base, { createFrameOutput: (context: Readonly<FrameOutputContext>): FrameOutput => {
+      const output = createFrameOutput(context);
+      if (output === null || typeof output !== 'object' || 'then' in output) return output;
+      const prototype = Object.getPrototypeOf(output);
+      const fields: PropertyDescriptorMap = Object.getOwnPropertyDescriptors(output);
+      if (prototype !== null && prototype !== Object.prototype) return output;
+      for (const key of ['onAdopt', 'onRetire'] as const) {
+        const field = fields[key];
+        if (field && (!('value' in field) || field.value !== undefined && typeof field.value !== 'function')) return output;
+      }
+      const adopt = fields.onAdopt?.value as FrameOutput['onAdopt'], retire = fields.onRetire?.value as FrameOutput['onRetire'];
+      fields.onAdopt = { ...fields.onAdopt, value: (state: Parameters<NonNullable<FrameOutput['onAdopt']>>[0]) => {
+        const result = adopt?.call(output, state);
+        if (context.video) this.setClockOutput(output.renderer ?? null);
+        this.syncClock();
+        return result;
+      } };
+      fields.onRetire = { ...fields.onRetire, value: () => retire?.call(output) };
+      return Object.create(prototype, fields) as FrameOutput;
+    } });
     return base;
   }
 
@@ -912,19 +959,41 @@ export class Player {
   }
 
   private setRenderSelection(video: CatalogTrack | undefined, audio: CatalogTrack | undefined, pendingAudio = false): void {
-    const sink = video ?? audio;
+    if (this.presentationRetired) return;
+    const transition = ++this.clockTransition, sink = video ?? audio;
     if (sink === undefined) {
       this._activeMediaType = null;
       if (!pendingAudio) this.webAudioRequired = false;
+      this.syncClock();
       return;
     }
     const mse = usesMsePath(sink.packaging, this.locmafDecoding);
-    this._activeMediaType = mse ? 'video' : 'canvas';
+    const next = mse ? 'video' : 'canvas';
+    if (this._activeMediaType !== next) {
+      const previous = this._activeMediaType;
+      let element: number | null = null;
+      if (previous !== null && (previous === 'video' || next === 'video')) {
+        try {
+          const value = this.videoElement?.currentTime;
+          if (value !== undefined && Number.isFinite(value * 1000) && value >= 0) element = value * 1000;
+        } catch { /* Hold without native evidence. */ }
+        if (this.presentationRetired || transition !== this.clockTransition) return;
+      }
+      if (previous === 'video' && this._state === 'playing' && element !== null) {
+        const position = element + (this.elementOffset ?? this._currentTime - element);
+        if (Number.isFinite(position) && position >= 0) this._currentTime = position;
+      } else this.sampleClock();
+      this.clockAt = null; this.clockStalled = false;
+      this.elementOffset = previous === null ? 0 : element === null ? null : this._currentTime - element;
+    }
+    this.clockVideo = video !== undefined && !this.selectionConfig.disableVideo;
+    this._activeMediaType = next;
     if (audio !== undefined) this.webAudioRequired = !usesMsePath(audio.packaging, this.locmafDecoding);
     else if (!pendingAudio) this.webAudioRequired = false;
     this.applyVolumeState();
     if (this.ownsCanvas && this.canvas) this.canvas.hidden = mse;
     if (this.ownsVideo && this.videoElement) this.videoElement.hidden = !mse;
+    this.syncClock();
   }
 
   private applySelection(selection: MediaSelectionSnapshot, catalog: CatalogState | null, updateOutput: boolean): void {
@@ -1143,25 +1212,32 @@ export class Player {
       if (this.adoptedSelection?.video || this.adoptedSelection?.audio) {
         this.applySelection(this.adoptedSelection, e.catalog, false);
       }
+      this.syncClock();
     });
 
     this.engine.on('selection_changed', e => {
       if (this.presentationRetired) return;
       if (e.catalog !== null) this.latestCatalog = e.catalog;
       this.applySelection(e.selection, e.catalog ?? this.latestCatalog, true);
+      this.syncClock();
     });
 
     this.engine.on('first_frame', () => {
+      if (this.presentationRetired) return;
+      if (this.clockOutput) this.presentedOutputs.add(this.clockOutput);
+      this.syncClock();
       this.emitter.emit('playing', {});
     });
 
     this.engine.on('stall', (e) => {
       if (this.presentationRetired) return;
+      if (e.cause !== 'media-gap') this.setClockStalled(true);
       this.emitter.emit('stall', { durationMs: e.durationMs });
     });
 
     this.engine.on('stall_recovered', (e) => {
       if (this.presentationRetired) return;
+      this.setClockStalled(false);
       this.emitter.emit('unstall', { durationMs: e.durationMs });
     });
 
@@ -1216,12 +1292,13 @@ export class Player {
 
     this.engine.on('seeking', (e) => {
       if (this.presentationRetired) return;
+      this.sampleClock(); this.clockAt = null;
       this.emitter.emit('seeking', { targetTime: e.targetTimeMs });
     });
 
     this.engine.on('seeked', (e) => {
       if (this.presentationRetired) return;
-      this._currentTime = e.actualTimeMs;
+      this.clockAt = null; this._currentTime = e.actualTimeMs;
       this.emitter.emit('seeked', { currentTime: e.actualTimeMs });
     });
 
@@ -1230,6 +1307,7 @@ export class Player {
       const changed = severity === 'fatal' && this._state !== 'error';
       // Commit the hold before application callbacks can read or throw.
       if (severity === 'fatal') {
+        this.sampleClock(); this.clockAt = null; this.clockStalled = false;
         this._state = 'error';
         if (changed && (this.engine.state === 'error' || this.engine.state === 'ended')) { this.renderer?.stop(); this.timeCtrl?.stop(); this.stopStatsTimer(); }
       }
@@ -1245,11 +1323,40 @@ export class Player {
     });
   }
 
+  private sampleClock(): void {
+    if (this.clockAt === null) return;
+    const now = performance.now();
+    this._currentTime += Math.max(0, now - this.clockAt); this.clockAt = now;
+  }
+
+  private syncClock(): void {
+    if (this.presentationRetired) return;
+    const timeline = this.engine.hasApplicableMediaTimeline;
+    if (timeline !== this.clockTimeline) { this.sampleClock(); this.clockAt = null; this.clockTimeline = timeline; }
+    const eligible = this._state === 'playing' && this._activeMediaType !== 'video' && !timeline
+      && !this.clockStalled && (!this.clockVideo || this.selectionConfig.disableVideo
+        || this.clockOutput !== null && this.presentedOutputs.has(this.clockOutput));
+    if (!eligible) { this.sampleClock(); this.clockAt = null; }
+    else this.clockAt ??= performance.now();
+  }
+
+  private setClockOutput(output: VideoRendererLike | null): void {
+    if (this.presentationRetired || output === this.clockOutput) return;
+    this.sampleClock(); this.clockAt = null; this.clockStalled = false; this.clockOutput = output;
+    try { if (output?.videoPresentation) this.presentedOutputs.add(output); } catch { /* Optional draw evidence. */ }
+  }
+
+  private setClockStalled(stalled: boolean): void {
+    if (this._state !== 'playing' || !this.clockVideo || this._activeMediaType === 'video' || !this.clockOutput || !this.presentedOutputs.has(this.clockOutput)) return;
+    this.syncClock(); this.sampleClock(); this.clockStalled = stalled; this.syncClock();
+  }
+
   // ─── Private: State ──────────────────────────────────────────────
 
   private setState(state: PlayerState): void {
     if (this._state === state) return;
     const prev = this._state;
+    if (state === 'ended' || state === 'error') { this.sampleClock(); this.clockAt = null; this.clockStalled = false; }
     this._state = state;
     // Avoid emitting during destroy after listeners are cleared
     if (prev !== 'idle' || state !== 'idle') {

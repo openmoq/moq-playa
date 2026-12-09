@@ -39,7 +39,7 @@ describe('public video presentation', () => {
     }
   });
 
-  it('reports the actual nonzero draw through both players while legacy elapsed time stays unchanged', async () => {
+  it('reports the actual nonzero draw independently of elapsed time since first presentation', async () => {
     let nowMs = 0;
     vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
     vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
@@ -62,7 +62,8 @@ describe('public video presentation', () => {
       expect(player.videoPresentation).toBeNull();
       expect(engine.videoPresentation).toBeNull();
       const renderer = internals.config.createRenderer!() as CanvasRenderer;
-      internals.commandDispatcher = new CommandDispatcher({ renderer });
+      internals.commandDispatcher = new CommandDispatcher({ renderer,
+        onFirstFrame: () => (engine as unknown as { handleFirstFrameRendered(): void }).handleFirstFrameRendered() });
       (player as unknown as { _state: 'playing' })._state = 'playing';
       internals._stats.recordPlayStart();
       nowMs = 100;
@@ -71,7 +72,7 @@ describe('public video presentation', () => {
       const tick = (player as unknown as { timeCtrl: { onTick(): void } }).timeCtrl;
       nowMs = 100;
       tick.onTick();
-      expect(player.currentTime).toBe(100);
+      expect(player.currentTime).toBe(0);
       expect(player.videoPresentation).toEqual({
         frameTimestampUs: 5_000_000n, timestampDomain: 'unknown', renderedAtUs: 100_000,
       });
@@ -80,7 +81,8 @@ describe('public video presentation', () => {
 
       nowMs = 1000;
       tick.onTick();
-      expect(player.currentTime).toBe(1000);
+      expect(player.currentTime).toBe(900);
+      expect(engine.stats.playbackDurationMs).toBe(1000);
       expect(player.videoPresentation?.frameTimestampUs).toBe(5_000_000n);
       expect(player.videoPresentation?.renderedAtUs).toBe(100_000);
     } finally {

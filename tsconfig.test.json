@@ -19,6 +19,8 @@
   "include": [
     "packages/playa/src/player.qualityfailed.test.ts",
     "packages/playa/src/player.qualityfailed.loopback.test.ts",
+    "packages/playa/src/player-startup-seek.loopback.test.ts",
+    "packages/playa/src/player-startup-clock.loopback.test.ts",
     "packages/player/src/player-live-position-retention.test.ts",
     "packages/player/src/player-audio-context.test.ts",
     "packages/player/src/player-audio-context-seek.test.ts",

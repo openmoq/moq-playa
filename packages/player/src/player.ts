@@ -2561,6 +2561,17 @@ export class MoqtPlayer {
   /** Accepted/adopted output identities, independent of startup selectors. */
   get selection(): MediaSelectionSnapshot { return this._selection; }
 
+  /** Whether the current session uses a declared timeline covering its selected/adopted
+   * video track. Does not require entries or a mapped position; covers video today. */
+  get hasApplicableMediaTimeline(): boolean {
+    const video = this._selection.video, source = this.timelineSource;
+    const declared = source && this._catalogState?.tracks.find(track => track.packaging === 'mediatimeline'
+      && track.name === source.trackName && sameNamespaceFields(trackNamespaceFields(track, this.config.namespace), source.namespace));
+    return !this._destroyed && !this.config.disableVideo && !!video && !!declared
+      && source?.connection === this.connection && this.trackDependsOn(declared, video.name, video.namespaceFields)
+      && this.timelineCoversTrack(video.name, video.namespaceFields);
+  }
+
   /** Canonical raw reference; audio is preferred while it is established. */
   get mediaTimelineReference(): MediaTimelineReference | null {
     if (this._selection.audio !== null) return this.audioTimelineReference;
@@ -13417,6 +13428,8 @@ export class MoqtPlayer {
       this.retireMediaSubscription(BigInt(msg.requestId), conn);
       return;
     }
+    if (msg.type === 'REQUEST_ERROR' && this.timelineRequestId === BigInt(msg.requestId)
+        && this.pendingMediaSubs.has(this.timelineRequestId)) this.timelineSource = null;
     const completedSub = msg.type === 'PUBLISH_DONE'
       ? this.activeSubscriptions.get(BigInt(msg.requestId)) : undefined;
     const completedTrack = completedSub === undefined ? undefined : this.catalogTrackFor(

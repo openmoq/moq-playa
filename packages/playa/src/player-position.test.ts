@@ -106,14 +106,14 @@ describe('facade playback position', () => {
     expect(f.native).not.toHaveBeenCalled();
   });
 
-  it('keeps legacy elapsed stats for an inactive native sink and freezes them on pause', () => {
+  it('holds an unpresented video clock independently of elapsed engine stats', () => {
     const f = fixture('webcodecs');
     expect(f.player.currentTime).toBe(0);
-    f.player.play(); expect(f.player.currentTime).toBe(100);
+    f.player.play(); expect(f.player.currentTime).toBe(0);
     f.stats.mockReturnValue({ ...f.baseStats, playbackDurationMs: 350 });
-    expect(f.player.currentTime).toBe(350);
+    expect(f.player.currentTime).toBe(0);
     f.player.pause(); f.stats.mockClear(); f.stats.mockReturnValue({ ...f.baseStats, playbackDurationMs: 900 });
-    expect(f.player.currentTime).toBe(350); expect(f.stats).not.toHaveBeenCalled(); expect(f.native).not.toHaveBeenCalled();
+    expect(f.player.currentTime).toBe(0); expect(f.stats).not.toHaveBeenCalled(); expect(f.native).not.toHaveBeenCalled();
   });
 
   it('keeps the initial committed position while idle without reading either legacy clock', () => {
@@ -133,7 +133,9 @@ describe('facade playback position', () => {
   it.each(['mse', 'webcodecs'] as const)('holds committed %s position after a fatal engine error while elapsed stats advance', strategy => {
     const f = fixture(strategy); f.player.play();
     const committed = strategy === 'mse' ? 2000 : 100;
+    if (strategy === 'webcodecs') f.position.mockReturnValue(committed);
     expect(f.player.currentTime).toBe(committed);
+    f.position.mockReturnValue(null);
     const error = vi.fn(); f.player.on('error', error);
     f.events.emit('error', { type: 'error', error: createPlayerError('fatal', 'decoder', PlayerErrorCode.MEDIA_GAP_UNRECOVERABLE, 'fatal media gap') });
     expect(f.player.state).toBe('error'); expect(error).toHaveBeenCalledOnce();
@@ -147,7 +149,9 @@ describe('facade playback position', () => {
   it.each(['mse', 'webcodecs'] as const)('holds committed %s position after the engine ended event stops RAF', strategy => {
     const f = fixture(strategy); f.player.play();
     const committed = strategy === 'mse' ? 2000 : 100;
+    if (strategy === 'webcodecs') f.position.mockReturnValue(committed);
     expect(f.player.currentTime).toBe(committed);
+    f.position.mockReturnValue(null);
     f.events.emit('state_changed', { type: 'state_changed', from: 'playing', to: 'ended' });
     expect(f.player.state).toBe('ended'); expect(cancelAnimationFrame).toHaveBeenCalled();
     f.stats.mockClear().mockReturnValue({ ...f.baseStats, playbackDurationMs: 9000 }); f.native.mockClear().mockReturnValue(99);
@@ -161,10 +165,10 @@ describe('facade playback position', () => {
     expect(f.native).not.toHaveBeenCalled(); expect(f.stats).not.toHaveBeenCalled();
   });
 
-  it('rejects negative elapsed samples while preserving healthy elapsed progression during playing', () => {
-    const f = fixture('webcodecs'); f.player.play(); expect(f.player.currentTime).toBe(100);
-    f.stats.mockReturnValue({ ...f.baseStats, playbackDurationMs: -1 }); expect(f.player.currentTime).toBe(100);
-    f.stats.mockReturnValue({ ...f.baseStats, playbackDurationMs: 350 }); expect(f.player.currentTime).toBe(350);
+  it('ignores invalid or advancing engine durations before presentation', () => {
+    const f = fixture('webcodecs'); f.player.play(); expect(f.player.currentTime).toBe(0);
+    f.stats.mockReturnValue({ ...f.baseStats, playbackDurationMs: -1 }); expect(f.player.currentTime).toBe(0);
+    f.stats.mockReturnValue({ ...f.baseStats, playbackDurationMs: 350 }); expect(f.player.currentTime).toBe(0);
   });
 
   it('emits timeupdate from the same authoritative getter', () => {
@@ -289,4 +293,16 @@ it('holds legacy time on the engine error-state event even when its error notifi
   f.native.mockReturnValue(99);
   f.events.emit('state_changed', { type: 'state_changed', from: 'playing', to: 'error' });
   expect(f.player.state).toBe('error'); expect(f.player.currentTime).toBe(2000);
+});
+
+
+it('control: pure element selections preserve native time across rendition changes', () => {
+  const f = fixture(); f.player.play();
+  const catalog: import('@openmoq/msf').CatalogState = { version: 1, tracks: [{ name: 'video', packaging: 'cmaf', role: 'video', codec: 'avc1.640028', isLive: true }] };
+  // Model accepted selections without allocating a native media pipeline.
+  const selection = { ...f.engine.selection, video: { name: 'video', namespaceFields: ['test'] } };
+  f.events.emit('selection_changed', { type: 'selection_changed', selection, catalog });
+  f.native.mockReturnValue(5); expect(f.player.currentTime).toBe(5000);
+  f.native.mockReturnValue(6); f.events.emit('selection_changed', { type: 'selection_changed', selection, catalog });
+  expect(f.player.currentTime).toBe(6000);
 });

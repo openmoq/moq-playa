@@ -421,12 +421,21 @@ describe('Player fresh frame output ownership', () => {
     expect(capturedFrameOutputFactory).toBeUndefined(); await player.destroy();
   });
   it('preserves an explicit custom preparation factory alongside startup overrides', async () => {
-    const createFrameOutput = vi.fn(() => ({}));
+    const onAdopt = vi.fn(), onRetire = vi.fn();
+    const output = { onAdopt, onRetire };
+    const createFrameOutput = vi.fn(() => output);
     const player = new Player(mockElement() as HTMLElement, {
       url: 'x', namespace: 'y', audioActivation: 'gesture',
       moqtPlayerConfig: { createRenderer: () => new CanvasRenderer(mockElement() as HTMLCanvasElement), createFrameOutput },
     });
-    expect(capturedFrameOutputFactory).toBe(createFrameOutput); await player.destroy();
+    const context = { video: true, audio: false, clock: { now: () => 0 } };
+    const prepared = capturedFrameOutputFactory!(context);
+    expect(createFrameOutput).toHaveBeenCalledExactlyOnceWith(context);
+    prepared.onAdopt?.({ playing: false }); prepared.onRetire?.();
+    expect(onAdopt).toHaveBeenCalledExactlyOnceWith({ playing: false });
+    expect(onAdopt.mock.contexts).toEqual([output]);
+    expect(onRetire).toHaveBeenCalledOnce(); expect(onRetire.mock.contexts).toEqual([output]);
+    await player.destroy();
   });
   it('does not restart a renderer when volume application destroys the embedding during adoption', async () => {
     const video = mockElement(); let armed = false, destroying: Promise<void> | undefined;

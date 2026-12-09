@@ -223,7 +223,7 @@ export interface VideoRendererLike extends VideoPlayoutCounters {
   /** Release resources. MUST close() all held frames. */
   destroy(): void;
 
-  /** Callback: first frame was rendered. */
+  /** Call on the first successful presentation; required for video startup reporting. */
   onFirstFrame: (() => void) | null;
 
   /** Callback: frame was rendered (for sync feedback). */
