@@ -210,7 +210,7 @@ export async function locSeekFixture(draft: 14 | 16 | 18 | 22, audio = false, co
         await server.sendObject(timelineStream, ++timelineObjectId, enc.encode(JSON.stringify(entries)));
         return async () => { timelinePipe.releaseHeld(); await flush(256); };
       },
-      timelineFormat: () => (player as unknown as { timelineSource: { wireFormat?: string } | null }).timelineSource?.wireFormat,
+      timelineFormat: () => (player as unknown as { primaryTimeline(): { source: { wireFormat?: string } | null } | null }).primaryTimeline()?.source?.wireFormat,
       // Loopback endpoints settle their own transport.closed promise independently.
       disconnect: async () => { a.close({ closeCode: 0, reason: 'peer disconnected' }); await flush(128); },
     };

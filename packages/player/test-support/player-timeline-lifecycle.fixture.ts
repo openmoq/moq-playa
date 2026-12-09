@@ -133,7 +133,7 @@ export async function fixture(draft: 14 | 16 | 18 | 22, audio = false, coverAudi
         ] }))); await flush(512); delayed.mockRestore();
       },
       sendTimeline: async () => { await server.sendObject(await liveStream(), 1n, enc.encode(JSON.stringify([[5000, [5, 0], 0]]))); await flush(128); },
-      timelineFormat: () => (player as unknown as { timelineSource: { wireFormat?: string } | null }).timelineSource?.wireFormat,
+      timelineFormat: () => (player as unknown as { primaryTimeline(): { source: { wireFormat?: string } | null } | null }).primaryTimeline()?.source?.wireFormat,
       // Loopback endpoints settle their own transport.closed promise independently.
       disconnect: async () => { a.close({ closeCode: 0, reason: 'peer disconnected' }); await flush(128); },
     };

@@ -141,14 +141,14 @@ it.each(['retired', 'replaced', 'repeated'] as const)('A5: draft 14 join is owne
   const f = await fixture(14, false, true, { skipInitialTimeline: true, holdTimelineOk: true });
   // Inject only the lifecycle/hook race; the resulting FETCH is observed on the wire.
   const owner = f.player as unknown as {
-    timelineSource: { join(): void } | null;
+    primaryTimeline(): { source: { join(): void } | null };
     retireMediaSubscription(id: bigint, connection: unknown): void;
   };
-  const source = owner.timelineSource!, timeline = f.requests.find(request => request.name === 'timeline')!;
+  const source = owner.primaryTimeline().source!, timeline = f.requests.find(request => request.name === 'timeline')!;
   try {
     expect(f.joins).toHaveLength(0);
     if (scenario === 'retired') owner.retireMediaSubscription(timeline.id, f.client);
-    if (scenario === 'replaced') owner.timelineSource = { join() {} };
+    if (scenario === 'replaced') owner.primaryTimeline().source = { join() {} };
     await f.server.acceptSubscribe(timeline.id, 300n, { parameters: new Map([[0x09n, [new Uint8Array([0, 0])]]]) }); await flush(128);
     source.join(); source.join(); await flush(128);
     expect(f.joins).toHaveLength(scenario === 'repeated' ? 1 : 0);

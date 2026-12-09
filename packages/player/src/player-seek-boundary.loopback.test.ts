@@ -100,7 +100,7 @@ async function fixture(draft: 18 | 22, audio = false, coverAudio = true, options
       if (audioReset) expect(audioReset).not.toHaveBeenCalled();
     };
     return { player, update, seeking, errors, destroy, unchanged, requests, fetches,
-      timelineFormat: () => (player as unknown as { timelineSource: { wireFormat?: string } | null }).timelineSource?.wireFormat,
+      timelineFormat: () => (player as unknown as { primaryTimeline(): { source: { wireFormat?: string } | null } | null }).primaryTimeline()?.source?.wireFormat,
       // Loopback endpoints settle their own transport.closed promise independently.
       disconnect: async () => { a.close({ closeCode: 0, reason: 'peer disconnected' }); await flush(128); },
     };

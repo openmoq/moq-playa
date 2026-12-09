@@ -4,7 +4,10 @@ import { MoqtPlayer } from './player.js';
 import { flush } from '../../webtransport/src/testkit/loopback.js';
 
 afterEach(() => vi.restoreAllMocks());
-function read(object: object, key: string): unknown { return Reflect.get(object, key); }
+function read(object: object, key: string): unknown {
+  if (key === 'timelineRequestId') return (object as { primaryTimeline(): { requestId: bigint | null } | null }).primaryTimeline()?.requestId;
+  return Reflect.get(object, key);
+}
 function set(object: object, key: string, value: unknown): void { Reflect.set(object, key, value); }
 function mseAttempt(connection: unknown, cancel: () => void, playbackCancel = vi.fn()) {
   return { connection, retired: false, bridges: new Set(), retrievals: new Map([['video', { cancel, requests: { handleStreamClose: () => false, handleStreamOpen: () => false, handleControl: () => false } }]]),
@@ -60,7 +63,7 @@ describe('timeline and close ownership', () => {
     });
     const old = await fixture(18); spy.mockRestore();
     const successor = await fixture(18);
-    const fields = ['connection', 'timelineSource', 'timelineState', 'timelineRequestId', 'activeSubscriptions'] as const;
+    const fields = ['connection', 'timelines', 'roleTimeline', 'activeSubscriptions'] as const;
     const saved = fields.map(field => read(old.player, field));
     try {
       const id = read(old.player, 'timelineRequestId');

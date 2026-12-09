@@ -12787,7 +12787,7 @@ describe('MSE gap-jump escalation and wiring', () => {
     const cancel = vi.fn();
     (mockMs as any).cancelStallEpisode = cancel;
     player.play();
-    (player as any).timelineState = { entries: [] };   // seek will reject
+    (player as any).roleTimeline.video = { state: { entries: [] } };   // seek will reject
 
     mockMs.onStall(250);
     await expect(player.seek(1_000)).rejects.toThrow(/timeline/);
