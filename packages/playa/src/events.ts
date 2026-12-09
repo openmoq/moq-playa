@@ -46,6 +46,8 @@ export interface PlayerEventMap {
   'audiotrackschange': AudiotrackschangeEvent;
   /** Quality level switched (ABR or manual). */
   'qualitychange': QualitychangeEvent;
+  /** Final quality abandonment after ready; existing error notifications are unchanged. */
+  'qualitychangefailed': QualitychangefailedEvent;
   /** Audio output selection was adopted. */
   'audiochange': AudiochangeEvent;
   /** Audio selection rejected. An unrecoverable restore also reports a fatal playback error. */
@@ -122,6 +124,13 @@ export interface AudiotrackschangeEvent {
 export interface QualitychangeEvent {
   readonly level: Level;
   readonly auto: boolean;
+}
+
+export interface QualitychangefailedEvent {
+  readonly level: Level | null;
+  /** True for automatic switches, including recovery; false for manual selection. */
+  readonly auto: boolean;
+  readonly message: string;
 }
 
 export interface AudiochangeEvent {

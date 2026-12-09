@@ -28,6 +28,7 @@ export type {
   LevelschangeEvent,
   AudiotrackschangeEvent,
   QualitychangeEvent,
+  QualitychangefailedEvent,
   AudiochangeEvent,
   AudiochangefailedEvent,
   StallEvent,

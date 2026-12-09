@@ -837,6 +837,8 @@ interface LocSeekAttempt {
 
 
 interface LocSeekQuality {
+  readonly fromNamespace: readonly string[];
+  readonly toNamespace: readonly string[];
   readonly pending: boolean;
   preparation: { readonly previous: LocSeekAttempt; readonly track: CatalogTrack; readonly validate: () => void } | null;
   readonly fromTrackName: string;
@@ -849,11 +851,11 @@ type LocSeekOperation = { readonly admission: object; readonly reason: 'resume';
   | { readonly admission: object; readonly reason: 'quality'; readonly quality: LocSeekQuality };
 
 
-function createLocSeekQuality(fromTrackName: string, toTrackName: string, reason: string) {
+function createLocSeekQuality(fromTrackName: string, toTrackName: string, reason: string, fromNamespace: readonly string[], toNamespace: readonly string[]) {
   let pending = true, resolve: (() => void) | undefined, reject: ((error: Error) => void) | undefined;
   const done = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
   void done.catch(() => {});
-  const quality: LocSeekQuality = { preparation: null, fromTrackName, toTrackName, reason,
+  const quality: LocSeekQuality = { preparation: null, fromTrackName, toTrackName, reason, fromNamespace, toNamespace,
     get pending() { return pending; },
     settle(error) {
       if (!pending) return false;
@@ -1612,6 +1614,8 @@ export class MoqtPlayer {
     historical?: { readonly attempt: MseSeekAttempt; readonly cancel: () => void; readonly checkCoast: () => void };
     frame?: { readonly attempt: LocSeekAttempt; readonly cancel: () => void; readonly cancelPending: () => void };
     deadlineMs?: number | undefined;
+    fromNamespace: readonly string[];
+    toNamespace: readonly string[];
     oldTrackName: string;
     oldBitrate: number | undefined;
     oldSourceKey?: string;
@@ -4006,6 +4010,7 @@ export class MoqtPlayer {
     const done = new Promise<void>(resolve => { settle = resolve; });
     const sw: NonNullable<MoqtPlayer['pendingVideoSwitch']> = {
       connection: switchConn, generation, mediaSource: this.mediaSource,
+      fromNamespace: trackNamespaceFields(currentTrack, this.config.namespace), toNamespace: targetNamespace,
       oldRequestId: currentVideoRequestId, oldTrackName: currentVideoTrackName ?? currentTrack.name, oldBitrate: currentTrack.bitrate,
       newTrackName: trackName, newRequestId: null, newTrackPackaging: mediaTrackPackaging(targetTrack.packaging),
       targetTrack, catalog: this._catalogState, initData: undefined, cmafContext: undefined,
@@ -4022,6 +4027,7 @@ export class MoqtPlayer {
     this.armVideoSwitchTimeout(sw, this.config.connectionTimeoutMs || SWITCH_STAGING_TIMEOUT_MS, true);
     this.emitQualityEvent('quality_switching', {
       type: 'quality_switching', fromTrackName: sw.oldTrackName, toTrackName: trackName, reason,
+      fromNamespace: sw.fromNamespace, toNamespace: sw.toNamespace,
     });
     try {
       if (!this.switchIsCurrent(sw)) return;
@@ -4190,6 +4196,7 @@ export class MoqtPlayer {
     this.log.warn('%s', error.message);
     this.emitQualityEvent('quality_switch_failed', {
       type: 'quality_switch_failed', fromTrackName: source.name, toTrackName: target.name, reason, error,
+      fromNamespace: trackNamespaceFields(source, this.config.namespace), toNamespace: trackNamespaceFields(target, this.config.namespace),
     });
     throw error;
   }
@@ -4699,6 +4706,7 @@ export class MoqtPlayer {
     this.refreshMediaSelection({ video: adopted?.identity ?? this.acceptedSelection('video') });
     this.emitQualityEvent('quality_switched', {
       type: 'quality_switched',
+      fromNamespace: sw.fromNamespace, toNamespace: sw.toNamespace,
       fromTrackName: sw.oldTrackName,
       toTrackName: sw.newTrackName,
       reason: sw.reason,
@@ -4742,6 +4750,7 @@ export class MoqtPlayer {
     this.discardCmafStaging('track superseded');
     if (!quiet && !this._destroyed && !this.isTerminalState()) this.emitQualityEvent('quality_switch_failed', {
       type: 'quality_switch_failed', fromTrackName: sw.oldTrackName, toTrackName: sw.newTrackName,
+      fromNamespace: sw.fromNamespace, toNamespace: sw.toNamespace,
       reason: sw.reason, error: cause,
     });
     return true;
@@ -4765,6 +4774,7 @@ export class MoqtPlayer {
   private reportVideoSwitchFailure(sw: NonNullable<MoqtPlayer['pendingVideoSwitch']>, cause: Error, quality = true): void {
     if (quality) this.emitQualityEvent('quality_switch_failed', {
       type: 'quality_switch_failed', fromTrackName: sw.oldTrackName, toTrackName: sw.newTrackName, reason: sw.reason, error: cause,
+      fromNamespace: sw.fromNamespace, toNamespace: sw.toNamespace,
     });
     this.emitError(createPlayerError(
       'degraded', 'decoder', PlayerErrorCode.VIDEO_DECODE_ERROR,
@@ -16813,6 +16823,7 @@ export class MoqtPlayer {
     let settle!: () => void;
     const done = new Promise<void>(resolve => { settle = resolve; });
     const sw: NonNullable<MoqtPlayer['pendingVideoSwitch']> = {
+      fromNamespace: trackNamespaceFields(old, this.config.namespace), toNamespace: targetNs,
       connection, generation, mediaSource: this.mediaSource, oldRequestId: null, oldTrackName: old.name, oldBitrate: old.bitrate,
       newTrackName: target.name, newRequestId: null, newTrackPackaging: mediaTrackPackaging(target.packaging),
       targetTrack: target, catalog: this._catalogState!, initData: undefined, cmafContext: undefined,
@@ -16896,7 +16907,7 @@ export class MoqtPlayer {
           || attempt.playback.videoRoleOwner() !== candidate.owner || this.pendingVideoSwitch !== sw) return;
       releaseSlot();
       if (baseCurrent()) this.emitQualityEvent('quality_switched', { type: 'quality_switched',
-        fromTrackName: old.name, toTrackName: target.name, reason });
+        fromTrackName: old.name, toTrackName: target.name, reason, fromNamespace: sw.fromNamespace, toNamespace: sw.toNamespace });
     };
     const targetTrack: SeekRetrievalTrack = { role: 'video', name: target.name, namespace: targetNs };
     const onFirstRequest = () => {
@@ -16965,7 +16976,7 @@ export class MoqtPlayer {
     this.pendingVideoSwitch = sw;
     this.armVideoSwitchTimeout(sw, this.config.connectionTimeoutMs || SWITCH_STAGING_TIMEOUT_MS, true);
     try {
-      this.emitQualityEvent('quality_switching', { type: 'quality_switching', fromTrackName: old.name, toTrackName: target.name, reason });
+      this.emitQualityEvent('quality_switching', { type: 'quality_switching', fromTrackName: old.name, toTrackName: target.name, reason, fromNamespace: sw.fromNamespace, toNamespace: sw.toNamespace });
       if (!current()) return;
       let init = target.packaging === 'locmaf' ? this.locSeekFrameInit(target) : this.decodeResolvedInlineInitData(target);
       if (target.packaging === 'locmaf' && !init && target.initTrack) {
@@ -17115,7 +17126,8 @@ export class MoqtPlayer {
     };
     validate();
     if (this.initKey(old) === this.initKey(target)) return;
-    const { quality, done } = createLocSeekQuality(old.name, snapshot.name, reason);
+    const { quality, done } = createLocSeekQuality(old.name, snapshot.name, reason,
+      trackNamespaceFields(old, this.config.namespace), trackNamespaceFields(snapshot, this.config.namespace));
     quality.preparation = { previous, track: snapshot, validate };
     try { this.startLocSeek(timeMs, location, context, { admission: {}, reason: 'quality', quality }); }
     catch (error) {
@@ -17833,7 +17845,7 @@ export class MoqtPlayer {
       if (!committed && this.locSeekAdmission !== epoch) return;
       if (quality && !committed) {
         this.emitQualityEvent('quality_switch_failed', { type: 'quality_switch_failed', fromTrackName: quality.fromTrackName,
-          toTrackName: quality.toTrackName, reason: quality.reason, error: cause });
+          toTrackName: quality.toTrackName, fromNamespace: quality.fromNamespace, toNamespace: quality.toNamespace, reason: quality.reason, error: cause });
         return;
       }
       if (!this.failedSeekReturns.has(attempt)) this._stats.recordSeek('failed', epoch);
@@ -17930,7 +17942,7 @@ export class MoqtPlayer {
         if (quality && quality.settle()) {
           quality.preparation = null;
           this.emitQualityEvent('quality_switched', { type: 'quality_switched',
-            fromTrackName: quality.fromTrackName, toTrackName: quality.toTrackName, reason: quality.reason });
+            fromTrackName: quality.fromTrackName, toTrackName: quality.toTrackName, fromNamespace: quality.fromNamespace, toNamespace: quality.toNamespace, reason: quality.reason });
         }
         if (!continuation) this._stats.recordSeek('landed', epoch);
         if (!continuation) this.emitter.emit('seeked', { type: 'seeked', actualTimeMs,
@@ -18004,7 +18016,7 @@ export class MoqtPlayer {
       if (!continuation) this._stats.recordSeek('started', epoch);
       if (!continuation) this.emitter.emit('seeking', { type: 'seeking', targetTimeMs: timeMs });
       if (quality) this.emitQualityEvent('quality_switching', { type: 'quality_switching', fromTrackName: quality.fromTrackName,
-        toTrackName: quality.toTrackName, reason: quality.reason });
+        toTrackName: quality.toTrackName, fromNamespace: quality.fromNamespace, toNamespace: quality.toNamespace, reason: quality.reason });
       if (live()) { playback.start(); for (const owner of retrievals.values()) if (live()) owner.pump(); }
     } catch (error) { this.retireLocSeek(attempt); this.seekPosition.retire(epoch); throw error; }
   }

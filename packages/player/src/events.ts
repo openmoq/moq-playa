@@ -453,6 +453,10 @@ export interface QualitySwitchingEvent {
   readonly fromTrackName: string;
   readonly toTrackName: string;
   readonly reason: string;
+  /** Resolved source namespace; omitted by older event producers. */
+  readonly fromNamespace?: readonly string[];
+  /** Resolved requested target namespace, including on rollback; omitted by older producers. */
+  readonly toNamespace?: readonly string[];
 }
 
 /**
@@ -469,6 +473,10 @@ export interface QualitySwitchedEvent {
   readonly fromTrackName: string;
   readonly toTrackName: string;
   readonly reason: string;
+  /** Resolved source namespace; omitted by older event producers. */
+  readonly fromNamespace?: readonly string[];
+  /** Resolved requested target namespace, including on rollback; omitted by older producers. */
+  readonly toNamespace?: readonly string[];
 }
 
 /**
@@ -484,6 +492,10 @@ export interface QualitySwitchFailedEvent {
   readonly toTrackName: string;
   readonly reason: string;
   readonly error: Error;
+  /** Resolved source namespace; omitted by older event producers. */
+  readonly fromNamespace?: readonly string[];
+  /** Resolved requested target namespace, including on rollback; omitted by older producers. */
+  readonly toNamespace?: readonly string[];
 }
 
 /**

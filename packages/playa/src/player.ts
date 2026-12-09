@@ -152,6 +152,7 @@ export class Player {
   private acceptedView: string | null = null;
   private audioReferences = new Map<string, TrackIdentity>();
   private audioIndexes: readonly (string | null)[] = [];
+  private qualityCalls = new Set<{ id: string; done: Promise<boolean> }>();
   private _autoQuality: boolean;
   private _volume: number;
   private _muted: boolean;
@@ -472,8 +473,15 @@ export class Player {
     this._autoQuality = false;
     this.engine.setAutoQuality(false);
     const level = this._levels[levelIndex]!;
-    await this.engine.selectVideoTrack(level.namespace === undefined ? level.trackName
-      : { name: level.trackName, namespace: [...level.namespace] }, 'manual');
+    let settle!: (accepted: boolean) => void;
+    const call = { id: level.id!, done: new Promise<boolean>(resolve => { settle = resolve; }) };
+    this.qualityCalls.add(call);
+    try {
+      await this.engine.selectVideoTrack(level.namespace === undefined ? level.trackName
+        : { name: level.trackName, namespace: [...level.namespace] }, 'manual');
+      settle(true);
+    } catch (error) { settle(false); throw error; }
+    finally { this.qualityCalls.delete(call); }
   }
 
   /** Set audio track by index. */
@@ -1176,6 +1184,24 @@ export class Player {
         this._currentLevel = level.index;
         this.emitter.emit('qualitychange', { level, auto: this._autoQuality });
       }
+    });
+
+    this.engine.on('quality_switch_failed', e => {
+      if (this.presentationRetired || (!this.catalogReady && this.readyLiveness === undefined)) return;
+      // These retire intent, not an unsuccessful attempt to keep that intent.
+      if (['Switch superseded by a newer selection', 'Automatic quality request withdrawn before emission',
+        'Playing catalog declaration replaced', 'Session replaced during the video switch',
+        'Playing frame rendition cancelled by pause'].includes(e.error.message)) return;
+      if (e.toNamespace === undefined) return; // Older producers cannot identify a failed target exactly.
+      const id = identityKey(e.toNamespace, e.toTrackName);
+      const calls = e.reason === 'manual' ? [...this.qualityCalls].filter(call => call.id === id) : [];
+      // Wait for the caller's outcome and synchronous rollback/ready listeners before publishing.
+      void Promise.all(calls.map(call => call.done)).then(accepted => {
+        if (accepted.includes(false) || this.presentationRetired || !this.catalogReady
+            || this.engine.state === 'error' || this.engine.state === 'ended') return;
+        const level = this._levels.find(level => level.id === id) ?? null;
+        this.emitter.emit('qualitychangefailed', { level, auto: e.reason !== 'manual', message: e.error.message });
+      }).catch(() => { /* Application observers cannot interrupt engine rollback. */ });
     });
 
     this.engine.on('duration_changed', (e) => {

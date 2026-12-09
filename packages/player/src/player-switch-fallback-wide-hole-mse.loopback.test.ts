@@ -9,6 +9,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MoqtPlayer } from './player.js';
+import { Player, type QualitychangefailedEvent } from '../../playa/src/index.js';
 import type { MoqtPlayerConfig } from './config.js';
 import { MseMediaSource } from '../../browser/src/mse-adapter.js';
 import { CmafAssembler } from '../../browser/src/cmaf-assembler.js';
@@ -167,7 +168,7 @@ interface Modeled { track: string; group: bigint; object: bigint; bmdt: number; 
 
 async function fixture(draft: Draft, options: { targetCodec?: string; upperRung?: boolean; warmDownshift?: boolean; groupMs?: number; transform?: MoqtPlayerConfig['objectTransform']; controlledClock?: boolean; subscriptionFilter?: MoqtPlayerConfig['subscriptionFilter']; finiteTarget?: boolean; noSwitchRecovery?: boolean;
   /** Runs inside the media source's reserveSwitchRecovery, after the real reservation was made. */
-  duringReserve?: () => void } = {}) {
+  duringReserve?: () => void; observe?: (engine: MoqtPlayer) => Promise<void> } = {}) {
   // Boundary arms need the player's own clock to cross the head's finite-prefix deadline; performance.now is not faked by vitest's
   // fake timers, so those arms inject the existing `clock` config and advance it together with the timers.
   let nowUs = 0; const clock = { now: () => nowUs };
@@ -277,6 +278,7 @@ async function fixture(draft: Draft, options: { targetCodec?: string; upperRung?
   const unsubscribed: Array<{ id: bigint; atSubmission: number; prepared: string[] }> = [];
   const unsubscribe = client.unsubscribe.bind(client);
   vi.spyOn(client, 'unsubscribe').mockImplementation(async id => { unsubscribed.push({ id, atSubmission: submissions.length, prepared: prepared.slice() }); return unsubscribe(id); });
+  await options.observe?.(player);
   await player.load(); await settle();
   expect(requests.map(r => r.name).sort()).toEqual(['audio', 'video']);
   const oldRequest = await pub.accept('video');
@@ -758,6 +760,37 @@ describe.each([18, 22] as const)('audio append hold behind an open older group, 
 
 
 describe.each([18, 22] as const)('accepted automatic live target across timeout, draft %s', draft => {
+  it('keeps facade failures quiet across a warm yield and reports the final deadline', async () => {
+    vi.stubGlobal('document', { hidden: false, addEventListener() {}, removeEventListener() {} });
+    const facade = new Player(null, { url: 'https://unused.invalid', namespace: 'review/picture', audioActivation: 'gesture' });
+    const failures: QualitychangefailedEvent[] = [];
+    facade.on('qualitychangefailed', e => failures.push(e));
+    const f = await fixture(draft, { controlledClock: true, warmDownshift: true, observe: async engine => {
+      // Connect the facade to the real engine before load; modeled output remains owned by the fixture.
+      const internal = facade as unknown as { engine: MoqtPlayer; wireEngineEvents(): void };
+      await internal.engine.destroy(); internal.engine = engine; internal.wireEngineEvents();
+    } });
+    vi.spyOn(performance, 'now').mockImplementation(() => f.now() / 1000);
+    try {
+      await playOldPartial(f);
+      f.pub.setMode('refuse');
+      await f.pub.publishGroup('nextVideo', 3n); await f.pub.publishGroup('nextVideo', 4n);
+      f.player.setAutoQuality(true); vi.spyOn(f.adapter, 'getBufferAheadUs').mockReturnValue(0);
+      await f.player.selectVideoTrack('nextVideo', 'bandwidth', 'downshift'); await settle();
+      const target = await f.pub.accept('nextVideo');
+      if (draft === 22) await f.pub.answerFill('nextVideo');
+      await f.advance(3001);
+      expect(f.unsubscribed.filter(entry => entry.id === target.id)).toHaveLength(0);
+      expect(f.requests.filter(request => request.name === 'nextVideo')).toHaveLength(1);
+      expect(f.events.filter(event => event.startsWith('quality_switch_failed'))).toEqual([]);
+      expect(failures).toEqual([]);
+      // Final abandonment of the retained attempt must still reach the facade.
+      await f.advance(3001); await f.advance(3001); await f.advance(1001);
+      expect(failures).toEqual([{ level: facade.levels.find(level => level.trackName === 'nextVideo'),
+        auto: true, message: expect.stringContaining('deadline') }]);
+    } finally { await facade.destroy(); await f.destroy(); }
+  });
+
   it('keeps the accepted subscription without reporting an intermediate failure', async () => {
     const f = await fixture(draft, { controlledClock: true, warmDownshift: true });
     try {

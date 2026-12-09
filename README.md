@@ -228,6 +228,8 @@ player.on('seeking',        ({ targetTime }) => console.log(targetTime));
 player.on('seeked',         ({ currentTime }) => console.log(currentTime));
 player.on('qualitychange',  ({ level, auto }) => console.log(level, auto));
 player.on('audiochange',    ({ track }) => console.log(track));
+// Final quality failures supplement existing error events; rejected calls and superseded attempts emit nothing.
+player.on('qualitychangefailed', ({ level, auto, message }) => console.warn(level, auto, message));
 player.on('audiochangefailed', ({ trackId, message }) => console.warn(trackId, message));
 player.on('programchange',  ({ program }) => console.log(program));
 player.on('viewchange',     ({ view }) => console.log(view));
