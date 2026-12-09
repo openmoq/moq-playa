@@ -14473,6 +14473,14 @@ export class MoqtPlayer {
         }
       };
 
+      // The player owns the post-action slot; onWedge remains an app diagnostic.
+      this.mediaSource.onPlayheadRecovery = (info) => {
+        this._stats.recordRecoveryAction();
+        this.emitter.emit('recovery_action', {
+          type: 'recovery_action', action: { type: 'playhead_recovery', ...info },
+        });
+      };
+
       // Buffered-hole gap-jump: the adapter skipped missing source media.
       // Surface it as stats + a typed public event (apps subscribe to the
       // player event; the adapter slot has exactly one owner — this one).

@@ -293,6 +293,9 @@ export interface PartialGroupAbandonedEvent {
  *   advanced the shared timeline and flushed queued output.
  * - `track_restart` — the media-liveness ladder restarted a starved track's
  *   delivery (REQUEST_UPDATE refresh or full resubscribe).
+ * - `playhead_recovery` — an MSE watchdog action ran: rung 1 nudges forward
+ *   or seeks to the same position after a wide-hole crossing; rung 2 pulses pause/play;
+ *   rung 3 seeks toward live. Fatal rung 4 is excluded.
  * - `track_resubscribe` — the publisher ended the subscription for a reason
  *   the player recovers from by replacing it. The logical track stays
  *   selected, so this is NOT a `track_unsubscribed`; `trigger` names the
@@ -300,6 +303,8 @@ export interface PartialGroupAbandonedEvent {
  */
 export type PlayerRecoveryAction =
   | RecoveryAction
+  | { readonly type: 'playhead_recovery'; readonly rung: 1 | 2 | 3;
+    readonly method: 'nudge' | 'seek' | 'pulse' }
   | { readonly type: 'jump_to_live';
     /** Cause, when known; omitted by legacy emitters. */
     readonly trigger?: 'stalls' | 'latency';

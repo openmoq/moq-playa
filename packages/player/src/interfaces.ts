@@ -746,6 +746,10 @@ export interface MediaSourceLike extends VideoPlayoutCounters {
     bufferedRanges: string;
   }) => void) | null;
 
+  /** Post-action watchdog signal, owned by MoqtPlayer; excludes diagnostic bail-outs and fatal rung 4.
+   * Rung 1 `seek` is same-position; `nudge` is forward. Rung 3 `seek` targets live. */
+  onPlayheadRecovery?: ((info: { rung: 1 | 2 | 3; method: 'nudge' | 'seek' | 'pulse' }) => void) | null;
+
   /**
    * OPTIONAL playback-intent contract.
    *

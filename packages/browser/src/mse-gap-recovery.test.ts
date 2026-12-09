@@ -784,6 +784,10 @@ it.each([
 it('a witnessed wide-hole crossing survives a frozen sample with thin forward video', async () => {
   const f = await ready(), rungs: number[] = [];
   f.adapter.onWedge = info => { rungs.push(info.rung); };
+  const actions: unknown[] = [], positions: number[] = [];
+  (f.adapter as any).onPlayheadRecovery = (info: unknown) => {
+    actions.push(info); positions.push(f.video.currentTime);
+  };
   const ranges = (videoEnd: number) => {
     source.videoBuffer.buffered = makeTimeRanges([[0, 1], [3.4, videoEnd]]);
     source.audioBuffer.buffered = makeTimeRanges([[0, videoEnd + 0.5]]);
@@ -799,6 +803,8 @@ it('a witnessed wide-hole crossing survives a frozen sample with thin forward vi
     ranges(9);
     await vi.advanceTimersByTimeAsync(8000);
     expect(rungs[0]).toBe(1);
+    expect(actions).toEqual([{ rung: 1, method: 'seek' }]);
+    expect(positions).toEqual([3.8]);
     expect(f.video.seekCount).toBeGreaterThan(0);
   } finally { f.adapter.destroy(); }
 });

@@ -12653,6 +12653,29 @@ describe('MSE gap-jump escalation and wiring', () => {
     await player.destroy();
   });
 
+  it('counts each performed playhead watchdog action once with its public fields', async () => {
+    const { player, mockMs } = await cmafPlayer();
+    const events: unknown[] = [];
+    player.on('recovery_action', e => events.push(e));
+    try {
+      expect(typeof mockMs.onPlayheadRecovery).toBe('function');
+      expect(mockMs.onWedge).toBeUndefined(); // concrete adapter diagnostic belongs to its caller
+      const actions = [
+        { rung: 1, method: 'nudge' }, { rung: 1, method: 'seek' },
+        { rung: 2, method: 'pulse' }, { rung: 3, method: 'seek' },
+      ];
+      for (const [index, action] of actions.entries()) {
+        mockMs.onPlayheadRecovery(action);
+        expect(player.stats.recoveryActionCount).toBe(index + 1);
+        expect(events[index]).toEqual({ type: 'recovery_action', action: { type: 'playhead_recovery', ...action } });
+      }
+      mockMs.onGapJump({ from: 1, to: 2, holeSec: 1, waitedMs: 2000, bufferedRanges: '' });
+      expect(player.stats.recoveryActionCount).toBe(actions.length);
+      expect(events).toHaveLength(actions.length);
+      expect(player.stats.gapJumpCount).toBe(1);
+    } finally { await player.destroy(); }
+  });
+
   describe('MSE stall downshift recovery accounting', () => {
     it.each(['resolved', 'rejected'] as const)('counts each issued downshift once when %s', async (outcome) => {
       const { player, mockMs } = await cmafPlayer();

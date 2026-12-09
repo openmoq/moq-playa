@@ -804,6 +804,10 @@ export class MseMediaSource implements MediaSourceLike {
    */
   onWedge: ((info: PlayheadWedgeInfo) => void) | null = null;
 
+  /** Post-action watchdog signal; owned by MoqtPlayer, unlike diagnostic onWedge.
+   * Rung 1's wide-hole `seek` stays at the same position; `nudge` moves forward. */
+  onPlayheadRecovery: ((info: { rung: 1 | 2 | 3; method: 'nudge' | 'seek' | 'pulse' }) => void) | null = null;
+
   /**
    * Fired after the adapter jumped the playhead across a bounded buffered
    * hole (see MseMediaSourceOptions.gapJumpMs). Wired by MoqtPlayer into
@@ -2472,6 +2476,7 @@ export class MseMediaSource implements MediaSourceLike {
     }
     if (this.wedgeRetryTimer !== null) { clearTimeout(this.wedgeRetryTimer); this.wedgeRetryTimer = null; }
     this.onWedge = null;
+    this.onPlayheadRecovery = null;
     this.onGapJump = null;
     this.video.removeEventListener('playing', this.handlePlaying);
     this.video.removeEventListener('waiting', this.handleWaiting);
@@ -4138,7 +4143,10 @@ export class MseMediaSource implements MediaSourceLike {
         const target = wideHole ? ct : Math.min(ct + 0.1, ct + aheadSec - 0.05);
         if (hole !== null && this.wedgeClockMoving) this.wedgeNudgedHole = hole;
         if (wideHole) this.lastGapJumpAtMs = nowMs;
-        if (wideHole || target > ct) { this.seekForWedge(target); }
+        if (wideHole || target > ct) {
+          this.seekForWedge(target);
+          this.reportPlayheadRecovery(1, wideHole ? 'seek' : 'nudge');
+        }
         break;
       }
       case 2: // pause/play pulse
@@ -4147,10 +4155,14 @@ export class MseMediaSource implements MediaSourceLike {
         // promise is pending across turns, so a pause/destroy landing in that
         // window must still leave the element paused.
         this.resumeElement();
+        this.reportPlayheadRecovery(2, 'pulse');
         break;
       case 3: { // live-edge seek within the containing range
         const target = Math.max(ct, ct + aheadSec - this.targetAheadSec);
-        if (target > ct) { this.seekForWedge(target); }
+        if (target > ct) {
+          this.seekForWedge(target);
+          this.reportPlayheadRecovery(3, 'seek');
+        }
         break;
       }
       case 4: {
@@ -4178,6 +4190,10 @@ export class MseMediaSource implements MediaSourceLike {
     this.wedgeCoveredPosition = null;
     this.wedgeCarriedHole = null;
     this.wedgeFramelessRun = null;
+  }
+
+  private reportPlayheadRecovery(rung: 1 | 2 | 3, method: 'nudge' | 'seek' | 'pulse'): void {
+    try { this.onPlayheadRecovery?.({ rung, method }); } catch { /* Observers must not stop the watchdog. */ }
   }
 
   private rememberCoveredVideoPosition(time: number): void {

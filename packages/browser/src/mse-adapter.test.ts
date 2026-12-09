@@ -1778,6 +1778,60 @@ describe('playhead-wedge watchdog', () => {
         return { adapter, video, wedges, errors, check };
     }
 
+    it('reports only performed watchdog recoveries after each action, leaving diagnostics intact', () => {
+        const { adapter, video, wedges, errors, check } = wedgeSetup();
+        const actions: unknown[] = [];
+        const positions: number[] = [], playCalls: number[] = [];
+        (adapter as any).onPlayheadRecovery = (info: unknown) => {
+            actions.push(info); positions.push(video.currentTime); playCalls.push(video.playCalls);
+        };
+        check(0); check(1_000); check(3_600);
+        expect(actions).toEqual([{ rung: 1, method: 'nudge' }]);
+        check(4_600); check(6_300);
+        expect(actions).toHaveLength(2);
+        check(7_300); check(9_000);
+        expect(actions).toEqual([
+            { rung: 1, method: 'nudge' }, { rung: 2, method: 'pulse' }, { rung: 3, method: 'seek' },
+        ]);
+        check(10_000); check(11_700);
+        expect(positions).toEqual([10.1, 10.1, 23]);
+        expect(playCalls).toEqual([0, 1, 1]);
+        expect(actions).toHaveLength(3); // fatal rung 4 is not a recovery action
+        expect(errors).toHaveLength(1);
+        expect(wedges.map(w => w.rung)).toEqual([1, 2, 3, 4]);
+        adapter.destroy();
+        expect((adapter as any).onPlayheadRecovery).toBeNull();
+    });
+
+    it.each([1, 2, 3])('does not report rung %s when diagnostics invalidate recovery', rung => {
+        const { adapter, video, wedges, check } = wedgeSetup();
+        const action = vi.fn();
+        (adapter as any).onPlayheadRecovery = action;
+        check(0); check(1_000);
+        (adapter as any).wedgeRung = rung - 1;
+        adapter.onWedge = info => { wedges.push(info); video.paused = true; };
+        check(3_600);
+        expect(wedges.map(w => w.rung)).toEqual([rung]);
+        expect(action).not.toHaveBeenCalled();
+        expect(video.currentTime).toBe(10);
+        adapter.destroy();
+    });
+
+    it.each([[1, 0.05], [1, 0.01], [3, 1]])('does not report non-acting rung %s with %ss ahead', (rung, ahead) => {
+        const { adapter, video, wedges, check } = wedgeSetup();
+        const action = vi.fn();
+        (adapter as any).onPlayheadRecovery = action;
+        check(0); check(1_000);
+        const internal = adapter as any;
+        internal.wedgeRung = rung - 1;
+        // Exercise the final target guard independently of detection's coverage floor.
+        internal.fireWedgeRung(3_600, 10, adapter.getVideoPlaybackQuality(), null, false, ahead, false, internal.bufferGen);
+        expect(wedges.map(w => w.rung)).toEqual([rung]);
+        expect(video.currentTime).toBe(10);
+        expect(action).not.toHaveBeenCalled();
+        adapter.destroy();
+    });
+
     it('nudges currentTime +0.1 after the playhead is frozen ~2.5s', () => {
         const { video, wedges, check } = wedgeSetup();
         check(0);      // baseline observation
