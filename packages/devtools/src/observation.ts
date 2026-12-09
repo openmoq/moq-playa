@@ -10,8 +10,12 @@ export function reportFact(values: Iterable<unknown>, clockId: string): Fact {
       : typeof value === 'bigint' ? value.toString() : value));
   return projectObservation({ clockId, timeMs: 0, fact: { kind: 'stats_report', entries } }).fact;
 }
+/** A recording writes each metric when it changes and every current metric at least this often. */
+const METRIC_KEYFRAME_MS = 5000;
+const MAX_RECORDED_METRICS = 1024;
+/** `metrics` supplies the producer's latest metric facts, written as the recording's first full set. */
 export function createRecorder(runId: string, clock: { id: string; now: () => number }, maxBytes: number,
-  writers: Set<(fact: Fact) => void>, baseline: () => readonly Fact[]): DiagnosticRecorder {
+  writers: Set<(fact: Fact) => void>, baseline: () => readonly Fact[], metrics: () => readonly Fact[] = () => []): DiagnosticRecorder {
     // A recording runs from Record to Stop, so only its byte budget may evict:
     // no age window, and no event count that could fill before the bytes do.
     const unbounded = Number.MAX_SAFE_INTEGER;
@@ -21,6 +25,10 @@ export function createRecorder(runId: string, clock: { id: string; now: () => nu
     const base = { error: noop, warn: noop, info: noop, debug: noop };
     const sparse = trace.logger(base), dense = trace.logger(base, { lane: 'dense' });
     const dropped = { dense: 0n, sparse: 0n };
+    // Each metric's last written message and the keyframe period it was written in.
+    // Metrics beyond the bound are written on every sample.
+    const recorded = new Map<string, { message: string; period: number }>();
+    let period = 0, periodStart = 0;
     const write = (fact: Fact) => {
       const lane = fact.kind === 'object' || fact.kind === 'stage' || fact.kind === 'control' ? 'dense' : 'sparse';
       const message = `[devtools_observation:v1] ${JSON.stringify(fact)}`;
@@ -30,11 +38,27 @@ export function createRecorder(runId: string, clock: { id: string; now: () => nu
         trace.declare('diagnostic_loss', { dense: String(dropped.dense), sparse: String(dropped.sparse) });
         return;
       }
+      if (fact.kind === 'metric') {
+        const now = clock.now();
+        if (now - periodStart >= METRIC_KEYFRAME_MS) { period++; periodStart = now; }
+        const key = JSON.stringify([fact.sessionId, fact.trackId, fact.name]), last = recorded.get(key);
+        if (last?.message === message && last.period === period) return;
+        if (last || recorded.size < MAX_RECORDED_METRICS) recorded.set(key, { message, period });
+      }
       (lane === 'dense' ? dense : sparse).info(message);
     };
     return {
-      start() { trace.start(); trace.declare('trace_capabilities', { source: 'Playa diagnostics', encoding: 'devtools_observation:v1 loglevel text; no media payload or credentials' }); trace.declare('diagnostic_baseline', { facts: baseline() }); writers.add(write); },
-      stop() { writers.delete(write); trace.stop(); },
+      start() {
+        trace.start();
+        trace.declare('trace_capabilities', { source: 'Playa diagnostics', encoding: 'devtools_observation:v1 loglevel text; no media payload or credentials',
+          metric_encoding: 'on-change', metric_keyframe_ms: METRIC_KEYFRAME_MS });
+        trace.declare('diagnostic_baseline', { facts: baseline() });
+        recorded.clear(); periodStart = clock.now();
+        writers.add(write);
+        for (const fact of metrics()) write(fact);
+      },
+      // The closing full set repeats each metric's last sampled value.
+      stop() { writers.delete(write); for (const { message } of recorded.values()) sparse.info(message); trace.stop(); },
       dump: () => trace.dump(),
       dispose() { writers.delete(write); trace.stop(); trace.clear(); },
     };

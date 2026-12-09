@@ -66,6 +66,8 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
   const writers = new Set<(fact: Fact) => void>();
   const stateCache = new Map<string, { text: string; bytes: number }>();
   let stateCacheBytes = 0;
+  // Latest sample of each metric below, for a recording's opening full set; the names are a fixed set.
+  const latestMetrics = new Map<string, Fact>();
   let capture: DiagnosticCapture, unregister = noop, connectionOff = noop, mediaOff = noop;
   let deliveries = new WeakMap<object, string>(), units = new WeakMap<object, string>();
   let unitSequence = 0n, unmappedStages = 0;
@@ -106,8 +108,10 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
   const metric = (name: string, value: number | null, unit: 'ms' | 'seconds' | 'bytes' | 'bps' | 'count', definition: string, windowMs: number | null = null,
     unavailable: 'unsupported' | 'not-observed' = 'unsupported') => {
     const available = value !== null && Number.isFinite(value);
-    emit({ kind: 'metric', name, sessionId: null, trackId: null, value: available ? value : null,
-      unavailable: available ? null : unavailable, unit, definition, windowMs, uncertaintyMs: null });
+    const fact: Fact = { kind: 'metric', name, sessionId: null, trackId: null, value: available ? value : null,
+      unavailable: available ? null : unavailable, unit, definition, windowMs, uncertaintyMs: null };
+    latestMetrics.set(name, fact);
+    emit(fact);
   };
   const stop = () => {
     active = false; epoch++;
@@ -121,7 +125,7 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
     mediaOff(); mediaOff = noop;
     connectionOff(); connectionOff = noop;
     for (const context of contexts.values()) context.remove();
-    contexts.clear(); announcedTracks.clear(); stateCache.clear(); stateCacheBytes = 0;
+    contexts.clear(); announcedTracks.clear(); stateCache.clear(); stateCacheBytes = 0; latestMetrics.clear();
   };
   const guarded = (run: () => void) => {
     try { run(); } catch { stop(); capture.dispose(); }
@@ -370,7 +374,7 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
       exposure: options.exposure, label: 'Playa', synthetic: false, modules: options.modules ?? [],
       capabilities: ['stats-report', 'session', 'requests', 'objects', 'group-bounds', 'object-policy-discards', ...(player.observeMediaStages ? player.mediaStageCapabilities ?? ['cmaf-append-stages'] : []), 'metrics', ...(options.recording === false ? [] : ['recording'])] },
       clock, ...(options.limits ? { limits: options.limits } : {}), onActiveChange(enabled) { if (enabled) guarded(start); else stop(); } });
-    unregister = options.registry.register(capture, options.recording === false ? undefined : { createRecorder: ({maxBytes}) => createRecorder(capture.descriptor.runId, clock, maxBytes, writers, () => [...stateCache.values()].map(entry => JSON.parse(entry.text))) });
+    unregister = options.registry.register(capture, options.recording === false ? undefined : { createRecorder: ({maxBytes}) => createRecorder(capture.descriptor.runId, clock, maxBytes, writers, () => [...stateCache.values()].map(entry => JSON.parse(entry.text)), () => [...latestMetrics.values()]) });
   };
   makeCapture();
   const installation: PlayerDiagnosticsInstallation = {

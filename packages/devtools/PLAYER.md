@@ -129,6 +129,15 @@ then evicts that lane's oldest events. Retention and truncation are disclosed
 by the recorder. Query strings, userinfo, tokens, init bytes and media payloads
 are not copied into facts or recording data.
 
+A recording writes a metric fact when its value or availability changes, not
+on every sample. Every current metric is also written when the recording
+starts, every five seconds, and when it stops; the first and last sets repeat
+the latest sampled values. The `trace_capabilities` declaration states this as
+`metric_encoding: "on-change"` with `metric_keyframe_ms`. A reader holds each
+metric's last recorded value until its next record. A recording without
+`metric_encoding` holds every sample and reads the same way. The panel still
+receives every sample.
+
 The baseline contains session, request and track state, not earlier media
 receipts. An output observed during recording may refer to an input received
 before recording began, so its delivery may have no Object fact in the file.
