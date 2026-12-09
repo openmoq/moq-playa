@@ -1,8 +1,8 @@
-/** Initial warm-prefix admission over real draft-18 requests and data streams. */
+/** Initial warm-prefix admission over real requests and data streams. */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { MoqtObject, ObjectDatagram } from '@openmoq/transport';
 import type { MoqtConnection as PlayerConnection } from '@openmoq/webtransport';
-import { encodeObjectDatagram18, encodeSubgroupObject18, encodeFetchHeader, encodeFetchObject, encodeFetchEndOfRange, locationEncodingLength, writeLocation, ObjectStatus, varint } from '@openmoq/transport';
+import { createControlCodec, encodeObjectDatagram18, encodeSubgroupObject18, encodeFetchHeader, encodeFetchObject, encodeFetchEndOfRange, locationEncodingLength, writeLocation, ObjectStatus, varint } from '@openmoq/transport';
 import { connectedPair } from '../../webtransport/src/testkit/pair.js';
 import { createLoopback, flush } from '../../webtransport/src/testkit/loopback.js';
 import { MoqtConnection } from '../../webtransport/src/adapter.js';
@@ -20,12 +20,17 @@ afterEach(async () => {
 });
 const bytes = (id: number) => Uint8Array.of(0x00, id, 0xff, 0x80);
 
-async function fixture(options: { draft?: 16 | 18 | 22 | 23; warm?: boolean; audio?: boolean; audioOnly?: boolean; transform?: MoqtPlayerConfig['objectTransform'] } = {}) {
+async function fixture(options: { draft?: 14 | 16 | 18 | 22 | 23; warm?: boolean; audio?: boolean; audioOnly?: boolean; transform?: MoqtPlayerConfig['objectTransform'] } = {}) {
   const draft = options.draft ?? 18;
   const pair = await connectedPair(draft);
   const { client, server } = pair;
   const requests: Array<{ id: bigint; namespace: string[]; name: string }> = [];
   const fetches: bigint[] = [];
+  const wire: Array<{ type: string; bytes: string }> = [];
+  const codec = createControlCodec(draft);
+  server.onMessage = message => {
+    if (message.type === 'SUBSCRIBE' || message.type === 'FETCH') wire.push({ type: message.type, bytes: Buffer.from(codec.encode(message)).toString('hex') });
+  };
   server.onSubscribe = (id, ns, name) => { requests.push({ id, namespace: ns.map(f => new TextDecoder().decode(f)), name: new TextDecoder().decode(name) }); };
   server.onFetch = id => { fetches.push(id); };
   let nowUs = 0;
@@ -69,7 +74,7 @@ async function fixture(options: { draft?: 16 | 18 | 22 | 23; warm?: boolean; aud
     const encoded = location && new Uint8Array(locationEncodingLength(location));
     if (location && encoded) writeLocation(location, encoded, 0);
     await server.acceptSubscribe(requests[index]!.id, alias, {
-      parameters: new Map(largest ? [[0x09n, [draft === 16 ? encoded : largest]]] : []) as never,
+      parameters: new Map(largest ? [[0x09n, [draft < 18 ? encoded : largest]]] : []) as never,
     });
     await flush(256);
   };
@@ -106,13 +111,13 @@ async function fixture(options: { draft?: 16 | 18 | 22 | 23; warm?: boolean; aud
     const request = draft >= 22 ? requests[0]!.id : fetches[index]!;
     expect(request).toBeDefined();
     if (draft < 22) await server.acceptFetch(request, { endLocation });
-    if (draft === 16) {
-      // The serving convenience API is draft-18+; use the actual draft-16
-      // encoders on its real uni stream without changing received objects.
+    if (draft < 18) {
+      // The serving convenience API is draft-18+; send legacy wire bytes
+      // on its real uni stream without changing received objects.
       const writer = (await pair.b.createUnidirectionalStream()).getWriter();
       await writer.write(encodeFetchHeader({ requestId: varint(request) }));
       return { async send(object: bigint, payload = bytes(Number(object)), group = 9n) {
-        await writer.write(encodeFetchObject({ flags: varint(0x1c), groupId: varint(group), subgroupId: varint(0n),
+        await writer.write(draft === 14 ? Uint8Array.from([Number(group), 0, Number(object), 128, 0, payload.length, ...payload]) : encodeFetchObject({ flags: varint(0x1c), groupId: varint(group), subgroupId: varint(0n),
           objectId: varint(object), publisherPriority: 128, isDatagram: false, extensions: undefined, payload }));
         await flush(256);
       }, async nonExistent(object: bigint, group = 9n) {
@@ -128,12 +133,74 @@ async function fixture(options: { draft?: 16 | 18 | 22 | 23; warm?: boolean; aud
       await server.sendFetchEndOfRange(stream, true, group, object); await flush(256);
     }, async fin() { await server.closeFetchStream(stream); await flush(256); } };
   };
-  return { ...pair, player, requests, fetches, manager, captured, discarded, raw, media, errors, accept, live, openPrefix, status, decodeAudio, flushAudio, warn,
+  return { ...pair, player, requests, fetches, wire, manager, captured, discarded, raw, media, errors, accept, live, openPrefix, status, decodeAudio, flushAudio, warn,
     tick(ms = 20) { nowUs += ms * 1000; player.tick(); },
     async expire() { nowUs += 1_000_000; await vi.advanceTimersByTimeAsync(1000); await flush(256); } };
 }
 
 describe('owner-local initial warm admission', () => {
+  it.each([16, 18, 22, 23] as const)('draft-%i preserves request bytes and emission before acceptance', async draft => {
+    const h = await fixture({ draft });
+    expect(h.wire.filter(message => message.type === 'FETCH')).toHaveLength(draft < 22 ? 1 : 0);
+    expect(h.wire).toMatchSnapshot();
+    const before = [...h.wire];
+    await h.accept();
+    expect(h.wire).toEqual(before);
+  });
+
+  it('draft-14 waits for delayed acceptance, then delivers exactly one bounded prefix', async () => {
+    vi.useFakeTimers();
+    const h = await fixture({ draft: 14 });
+    expect(h.fetches).toEqual([]);
+    expect(h.wire.filter(message => message.type === 'FETCH')).toEqual([]);
+    await h.expire(); await h.expire();
+    expect(h.fetches).toEqual([]);
+    await h.accept();
+    expect(h.wire.filter(message => message.type === 'FETCH')).toHaveLength(1);
+    expect(h.fetches).toHaveLength(1);
+    await h.live(2n); expect(h.media).toEqual([]);
+    const prefix = await h.openPrefix();
+    await prefix.send(0n); await prefix.send(1n); await prefix.fin();
+    expect(h.media.map(e => e.payload)).toEqual([bytes(0), bytes(1), bytes(2)]);
+    const owners = (h.player as unknown as { warmMediaOwners: Map<object, { join?: () => Promise<void> }> }).warmMediaOwners;
+    const owner = [...owners.values()][0]!;
+    await owner.join?.(); await owner.join?.();
+    await flush(256); expect(h.fetches).toHaveLength(1);
+    expect(h.errors).toEqual([]);
+  });
+
+  it.each(['retired', 'replaced'] as const)('draft-14 does not join an owner %s before acceptance', async action => {
+    const h = await fixture({ draft: 14 });
+    // Inject the lifecycle race only; acceptance and FETCH observations use real endpoints.
+    const owner = h.player as unknown as {
+      retireMediaSubscription(id: bigint, connection: unknown): void;
+      activeSubscriptions: Map<bigint, object>;
+      warmMediaOwners: Map<object, { join?: () => Promise<void> }>;
+    };
+    const id = h.requests[0]!.id;
+    const join = [...owner.warmMediaOwners.values()][0]!.join;
+    if (action === 'retired') owner.retireMediaSubscription(id, h.client);
+    else owner.activeSubscriptions.set(id, { ...owner.activeSubscriptions.get(id)! });
+    await h.accept();
+    await join?.();
+    expect(h.wire.filter(message => message.type === 'FETCH')).toEqual([]);
+    expect(h.fetches).toEqual([]); expect(h.errors).toEqual([]);
+  });
+
+  it.each(['refused', 'timeout'] as const)('draft-14 resumes live-only when the prefix is %s', async action => {
+    vi.useFakeTimers();
+    const h = await fixture({ draft: 14 });
+    await h.expire(); await h.accept();
+    expect(h.fetches).toHaveLength(1);
+    await h.live(2n); expect(h.media).toEqual([]);
+    if (action === 'refused') {
+      await h.server.rejectFetch(h.fetches[0]!, 0x11n, 'history unavailable'); await flush(256);
+    } else await h.expire();
+    await h.live(0n, bytes(10), 10n);
+    expect(h.media.map(e => e.payload)).toEqual([bytes(10)]);
+    expect(h.errors).toEqual([]);
+  });
+
   it.each([18, 22] as const)('draft-%i missing FETCH ranges leave the group open for later objects', async draft => {
     const h = await fixture({ draft });
     await h.accept(0, 70n, { group: 9n, object: 3n });
@@ -181,7 +248,7 @@ describe('owner-local initial warm admission', () => {
     } finally { push.mockRestore(); }
   });
 
-  it.each([16, 18, 22, 23] as const)('draft-%i captures live receipt immediately, then transforms exact prefix bytes before the held live suffix', async draft => {
+  it.each([14, 16, 18, 22, 23] as const)('draft-%i captures live receipt immediately, then transforms exact prefix bytes before the held live suffix', async draft => {
     const transformed: MoqtObject[] = [];
     const h = await fixture({ draft, transform: obj => { transformed.push(obj); return obj; } });
     const pipeline = (h.player as unknown as { videoPipeline: { pushObject: (...args: unknown[]) => void } }).videoPipeline;
@@ -201,7 +268,7 @@ describe('owner-local initial warm admission', () => {
     expect(h.errors).toEqual([]);
   });
 
-  it.each([16, 18, 22, 23] as const)('draft-%i FIN ends retrieval without cancelling an admitted async prefix transform or starting the suffix early', async draft => {
+  it.each([14, 16, 18, 22, 23] as const)('draft-%i FIN ends retrieval without cancelling an admitted async prefix transform or starting the suffix early', async draft => {
     let resolve!: (obj: MoqtObject) => void;
     let first!: MoqtObject;
     const starts: bigint[] = [];
@@ -251,13 +318,15 @@ describe('owner-local initial warm admission', () => {
     expect(h.discarded).toHaveLength(1);
   });
 
-  it('installs Largest before replaying pre-OK live objects', async () => {
+  it.each([14, 18] as const)('draft-%i installs Largest before replaying pre-OK live objects', async draft => {
+    vi.useFakeTimers();
     const starts: bigint[] = [];
-    const h = await fixture({ transform: obj => { starts.push(BigInt(obj.objectId)); return obj; } });
+    const h = await fixture({ draft, transform: obj => { starts.push(BigInt(obj.objectId)); return obj; } });
     const response = h.a.bidiOut[0]!.in;
     response.faults.hold = true;
     await h.accept();
     await h.live(2n); expect(starts).toEqual([]);
+    if (draft === 14) await h.expire();
     response.releaseHeld(); await flush(256); expect(starts).toEqual([]);
     const prefix = await h.openPrefix(); await prefix.send(0n); await prefix.send(1n); await prefix.fin();
     expect(starts).toEqual([0n, 1n, 2n]);

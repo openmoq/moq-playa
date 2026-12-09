@@ -1,0 +1,45 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`owner-local initial warm admission > draft-16 preserves request bytes and emission before acceptance 1`] = `
+[
+  {
+    "bytes": "03001900020663616d657261046d61696e0673686172656401210102",
+    "type": "SUBSCRIBE",
+  },
+  {
+    "bytes": "1600050202000000",
+    "type": "FETCH",
+  },
+]
+`;
+
+exports[`owner-local initial warm admission > draft-18 preserves request bytes and emission before acceptance 1`] = `
+[
+  {
+    "bytes": "03001900020663616d657261046d61696e0673686172656401210102",
+    "type": "SUBSCRIBE",
+  },
+  {
+    "bytes": "1600050202000000",
+    "type": "FETCH",
+  },
+]
+`;
+
+exports[`owner-local initial warm admission > draft-22 preserves request bytes and emission before acceptance 1`] = `
+[
+  {
+    "bytes": "03001e00020663616d657261046d61696e06736861726564022105020401210101",
+    "type": "SUBSCRIBE",
+  },
+]
+`;
+
+exports[`owner-local initial warm admission > draft-23 preserves request bytes and emission before acceptance 1`] = `
+[
+  {
+    "bytes": "031d00020663616d657261046d61696e067368617265640221050201210101",
+    "type": "SUBSCRIBE",
+  },
+]
+`;

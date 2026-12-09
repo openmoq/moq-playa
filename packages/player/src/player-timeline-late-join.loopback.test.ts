@@ -188,8 +188,8 @@ it.each([14, 16, 18, 22] as const)('A11/A13: draft %s unchanged media, event and
       const media = f.requests.find(request => request.name === 'video')!;
       const joins = f.wire.mock.calls.map(([message]) => message).filter(message => message.type === 'FETCH'
         && message.fetch.fetchType === 2 && message.fetch.joiningRequestId === media.id);
-      // Pins the existing d14 warm-start race: delayed acceptance means no media join.
-      expect(joins).toHaveLength(warmStartCurrentGroup && (draft === 16 || draft === 18) ? 1 : 0);
+      // Accepted draft-14 media now joins once; newer draft request timing is unchanged.
+      expect(joins).toHaveLength(warmStartCurrentGroup && draft < 22 ? 1 : 0);
       expect(f.errors).toEqual([]);
     } finally { await f.destroy(); }
   }

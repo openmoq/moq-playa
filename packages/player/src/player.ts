@@ -125,6 +125,7 @@ interface WarmMediaRoute {
 }
 
 interface WarmMediaOwner {
+  join?: () => Promise<void>;
   readonly connection: MoqtConnection;
   readonly requestId: bigint;
   readonly subscription: { trackAlias: bigint | null; subscriberPriority?: number; mediaType: string; namespace?: readonly string[] };
@@ -1821,13 +1822,19 @@ export class MoqtPlayer {
     }
   }
 
-  private armWarmMediaOwner(connection: MoqtConnection, requestId: bigint, prefixStart?: { group: bigint; object: bigint }): WarmMediaOwner | null {
+  private armWarmMediaOwner(connection: MoqtConnection, requestId: bigint, prefixStart?: { group: bigint; object: bigint }, deferHead = false): WarmMediaOwner | null {
     const subscription = this.activeSubscriptions.get(requestId);
     if (!subscription) return null;
     const owner: WarmMediaOwner = { connection, requestId, subscription, registration: null, head: null, prefixFetch: null,
       ...(prefixStart ? { prefixStart: { ...prefixStart } } : {}) };
     if (subscription.trackAlias !== null) owner.registration = this.subscriptionManager?.captureRoute(subscription.trackAlias) ?? null;
     this.warmMediaOwners.set(subscription, owner);
+    if (!deferHead) this.startWarmMediaOwner(owner);
+    return owner;
+  }
+
+  private startWarmMediaOwner(owner: WarmMediaOwner): void {
+    const { prefixStart } = owner;
     const head = new WarmStartHead<WarmMediaRoute>({
       clock: this.clock,
       ...(prefixStart ? { prefixStart, maxObjects: 400,
@@ -1862,7 +1869,6 @@ export class MoqtPlayer {
     });
     owner.head = head;
     if (!this.warmMediaOwnerCurrent(owner)) head.retire();
-    return owner;
   }
 
   /** Retire only the bounded history request; its live subscription stays usable. */
@@ -13528,6 +13534,8 @@ export class MoqtPlayer {
         const owner = subscription && this.warmMediaOwners.get(subscription);
         if (owner?.connection === conn && subscription?.trackAlias !== null && subscription?.trackAlias !== undefined) {
           owner.registration = this.subscriptionManager?.captureRoute(subscription.trackAlias) ?? null;
+          // d14 starts its bounded prefix window at acceptance, not SUBSCRIBE emission.
+          if (!owner.head) this.startWarmMediaOwner(owner);
           owner.head?.acceptLargest(largest);
           if (owner.prefixStart && !isDraft22(conn.draftVersion) && largest
               && largest.group >= owner.prefixStart.group) this.requestWarmRange(owner, _trackName);
@@ -13790,6 +13798,7 @@ export class MoqtPlayer {
       onMediaAliasBound: (requestId, alias) => {
         const sub = this.activeSubscriptions.get(requestId);
         if (sub) this.deliverySubscriptions.set(alias, sub);
+        if (conn.draftVersion === 14 && sub) void this.warmMediaOwners.get(sub)?.join?.();
         // d14 §9.16.2 permits joining only after SUBSCRIBE_OK.
         if (conn.draftVersion === 14 && requestId === this.timelineRequestId && this.timelineSource?.connection === conn) this.timelineSource?.join?.();
         // The current session has bound this alias, so it is no longer a
@@ -15128,7 +15137,7 @@ export class MoqtPlayer {
           void this.handleTrackStarvation({ requestId: reqIdBigInt, trackAlias: mediaType === 'video' ? -1n : -2n,
             trackName: name, mediaType }, 0, 0, undefined, nsFields);
         }
-        if (warmStart) warmOwner = this.armWarmMediaOwner(connAtSubscribe, reqIdBigInt);
+        if (warmStart) warmOwner = this.armWarmMediaOwner(connAtSubscribe, reqIdBigInt, undefined, conn.draftVersion === 14);
         if (!live() || this.activeSubscriptions.get(reqIdBigInt) !== subscription) throw new Error('Media subscription retired before emission');
         if (warmFill) this.registerMediaFetch(reqIdBigInt, {
           trackName: name, mediaType, subscriptionRequestId: reqIdBigInt, trackAlias: null, warmStart: true,
@@ -15165,13 +15174,20 @@ export class MoqtPlayer {
         // The fill stream carries the SUBSCRIBE's Request ID: route it under
         // that ID like a warm-start joining FETCH (parked until the alias binds).
         this.log.info('[warm-start] fill requested on subscribe %s for %s "%s"', reqIdBigInt, mediaType, name);
-      } else if (warmStart) {
-        // §9.16.2 / §10.12.2: a Joining Fetch may reference a PENDING
-        // subscription, so this is issued immediately after SUBSCRIBE without
-        // awaiting SUBSCRIBE_OK. Registering the fetch under the LIVE track's
+      }
+      let joined = false;
+      const join = async (): Promise<void> => {
+        // d16 §9.16.2 / d18 §10.12.2 allow a pending subscription;
+        // d14 waits for acceptance and retains this exact subscription owner.
+        // Registering the fetch under the LIVE track's
         // alias routes its objects through the same pipeline as live delivery
         // (onDataStream → fetchStreamAliases → onObject remap). Failure here
         // is never fatal — playback continues live-only from the next group.
+        if (conn.draftVersion === 14) {
+          if (joined || !live() || !warmOwner || !this.warmMediaOwnerCurrent(warmOwner)
+              || warmOwner.subscription.trackAlias === null) return;
+          joined = true;
+        }
         try {
           const connAtCall = conn;
           // Pre-send ownership: register inside `onRequestId` (invoked by the
@@ -15226,6 +15242,12 @@ export class MoqtPlayer {
           this.log.warn('[warm-start] joining FETCH failed for "%s" — continuing live-only: %s',
             name, err instanceof Error ? err.message : String(err));
         }
+      };
+      if (warmStart && !warmFill) {
+        if (conn.draftVersion === 14) {
+          const owner = warmOwner as WarmMediaOwner | null; // Assigned by pre-send registration.
+          if (owner) { owner.join = join; void join(); }
+        } else await join();
       }
 
       if (!live()) return;
