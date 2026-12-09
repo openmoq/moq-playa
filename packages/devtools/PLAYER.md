@@ -290,6 +290,7 @@ change the SDK's legacy statistics or playback policy.
 | Session receive bitrate | Successive `payloadBytesReceived` deltas divided by report timestamp deltas, in bps; the definition gives the actual interval. No first sample, reset or gap above 2.5 s; observed idle is zero |
 | Video decode submissions and rendered frames | `video-playout.framesDecoded` (commands) and `framesRendered` (renderer callbacks), count |
 | Frames dropped | `video-playout.framesDropped`, count when available |
+| Native frame total | `video-playout.totalVideoFrames`, count on the media-element path only: the element's total frames, drops included. No ratio is reported |
 | AV skew | `playback.avSkewMs`, ms |
 | Video buffer depth | `playback.videoBufferDepth`, seconds; frame paths approximate Group/GOP depth |
 | Capture timestamp age and encode-to-presentation | Report fields under their own names and units; neither proves end-to-end latency |

@@ -1089,6 +1089,7 @@ export class MoqtPlayer {
   private framesDropped = 0;
   private hasMeasuredNativeVideoDrops = false;
   private frameDenominator = 0;
+  private totalVideoFrames: number | undefined;
   // Weak keys prevent restored owners being counted twice without retaining retired outputs.
   private sampleFrameCounts(part: (Pick<VideoRendererLike, 'lateFramesDiscarded'>
     & Partial<Pick<PlaybackPipeline, 'objectsDiscardedBeforeDecodeByReason' | 'staleObjectsDiscardedFromSkippedGroups' | 'keyframesSubmitted'>>
@@ -1105,8 +1106,11 @@ export class MoqtPlayer {
           ['treated as a replay', 'stale group', 'track superseded', 'decoder reset'].includes(reason) ? sum : sum + count, 0);
       const denominator = nativeDrops !== undefined || nativeTotal !== undefined ? nativeTotal ?? 0 : drops - lateDrops;
       const previous = this.sampledFrameCounts.get(part) ?? [0, 0];
+      const added = Math.max(0, denominator - previous[1]);
       this.framesDropped += Math.max(0, drops - previous[0]);
-      this.frameDenominator += Math.max(0, denominator - previous[1]);
+      this.frameDenominator += added;
+      // A measured native total is this part's whole denominator.
+      if (nativeTotal !== undefined) this.totalVideoFrames = (this.totalVideoFrames ?? 0) + added;
       this.sampledFrameCounts.set(part, [Math.max(drops, previous[0]), Math.max(denominator, previous[1])]);
     } catch { /* Optional counters cannot interrupt playback or stats reads. */ }
   }
@@ -5040,6 +5044,7 @@ export class MoqtPlayer {
         frame: this.usedFramePlayback, videoFrame: this.usedVideoFramePlayback,
         mediaElement: this.usedMediaElementPlayback, videoDrops: this.usedVideoFramePlayback || this.hasMeasuredNativeVideoDrops },
       ...(this.keyframesSubmitted !== undefined ? { keyframesSubmitted: this.keyframesSubmitted } : {}),
+      ...(this.totalVideoFrames !== undefined ? { totalVideoFrames: this.totalVideoFrames } : {}),
       ...(pipelineJitter.length ? { pipelineJitter } : {}),
       ...(Object.keys(this.videoPlayout).length ? { videoPlayout: { ...this.videoPlayout } } : {}),
       ...(Object.keys(this.audioPlayout).length ? { audioPlayout: { ...this.audioPlayout } } : {}),

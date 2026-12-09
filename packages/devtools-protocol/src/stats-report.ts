@@ -56,7 +56,7 @@ const shapes: Record<string, Record<string, Reader<Data>>> = {
   'audio-encoder': encoder,
   'publish-queue': { kind: label, ...fields(integer, 'objectsQueued objectsDroppedByReasonOverflow queueOverflowCount'), objectsDroppedByReason: counts() },
   'moq-codec': fields(label, 'codec mediaType packaging'),
-  'video-playout': { ...fields(integer, 'framesDecoded framesDropped framesRendered keyframesSubmitted freezeCount pauseCount'),
+  'video-playout': { ...fields(integer, 'framesDecoded framesDropped framesRendered totalVideoFrames keyframesSubmitted freezeCount pauseCount'),
     ...fields(nonnegative, 'totalFreezesDuration totalPausesDuration') },
   'audio-playout': { runDryCount: integer, ...fields(nonnegative, 'runDrySilenceMs scheduledDurationMs') },
   'audio-context': { underrunEvents: integer, ...fields(nonnegative, 'underrunDuration totalDuration averageLatency minimumLatency maximumLatency') },

@@ -47,6 +47,12 @@ it('accepts display counts and fractional seconds while omitting invalid values'
     pauseCount: -1, totalPausesDuration: Infinity }])).fact).toEqual({ kind: 'stats_report', entries: [base], omitted: 4 });
 });
 
+it('accepts the native video frame total beside dropped frames', () => {
+  const base = { id: 'video', type: 'video-playout', timestamp: 1, framesDropped: 3 };
+  expect(projectObservation(observation([{ ...base, totalVideoFrames: 100 }]))).toEqual(observation([{ ...base, totalVideoFrames: 100 }]));
+  expect(projectObservation(observation([{ ...base, totalVideoFrames: 99.5 }])).fact).toEqual({ kind: 'stats_report', entries: [base], omitted: 1 });
+});
+
 const sent = { objectsSent: 1, payloadBytesSent: 2, subgroupStreamsOpened: 3, subgroupStreamsClosed: 4,
   subgroupStreamResetsSentByCode: { 2: 5 }, subgroupStreamResetsSentOverflow: 6,
   objectsRefusedByReason: { paused: 7 }, objectsRefusedOverflow: 8, datagramsSent: 9, lastObjectSentMs: 1700000000000 };

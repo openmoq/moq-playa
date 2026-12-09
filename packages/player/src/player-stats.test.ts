@@ -168,6 +168,27 @@ it('uses cumulative native drops and totals across reloads and adapter replaceme
   expect(player.stats).toMatchObject({ framesDropped: 5, dropRatio: 0.025 });
 });
 
+it('keeps the reported native frame total across media source replacement without counting a restored source twice', async () => {
+  const { player, state } = makePlayer({ knownTracks: { video: { name: 'v', codec: 'avc1.64001e' } } });
+  const first = { ...source(), cumulativeDroppedVideoFrames: 3, cumulativeTotalVideoFrames: 100 };
+  const reports = createStatsSource(player), playout = async () => (await reports.getStats()).get('video-playout');
+  expect(player.diagnosticSnapshot()).not.toHaveProperty('totalVideoFrames');
+  state.mediaSource = first;
+  expect(await playout()).toMatchObject({ framesDropped: 3, totalVideoFrames: 100 });
+  first.cumulativeDroppedVideoFrames = 4; first.cumulativeTotalVideoFrames = 130;
+  state.mediaSource = { ...source(), cumulativeDroppedVideoFrames: 1, cumulativeTotalVideoFrames: 40 };
+  expect(await playout()).toMatchObject({ framesDropped: 5, totalVideoFrames: 170 });
+  state.mediaSource = first;
+  expect(await playout()).toMatchObject({ framesDropped: 5, totalVideoFrames: 170 });
+  // A source that offers no native total adds nothing, and retirement keeps the total.
+  state.mediaSource = source();
+  expect(await playout()).toMatchObject({ framesDropped: 5, totalVideoFrames: 170 });
+  state.mediaSource = null;
+  expect(await playout()).toMatchObject({ framesDropped: 5, totalVideoFrames: 170 });
+  expect(player.diagnosticSnapshot().totalVideoFrames).toBe(170);
+  expect(player.stats).not.toHaveProperty('totalVideoFrames');
+});
+
 it('counts decoded frames once when the renderer discards late output', () => {
   const { player, state } = makePlayer();
   const counts = player as unknown as { statsRenderer: { lateFramesDiscarded: number } };

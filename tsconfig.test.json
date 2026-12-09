@@ -164,6 +164,7 @@
     "packages/transport/src/session/fetch.test.ts",
     "packages/transport/src/control/property-semantics.test.ts",
     "packages/player/src/player-stats.test.ts",
+    "packages/player/src/stats-report-total-frames.loopback.test.ts",
     "packages/playback/src/sync-stats.test.ts",
     "packages/playback/src/sync.test.ts",
     "packages/playa/src/player.audio.test.ts",

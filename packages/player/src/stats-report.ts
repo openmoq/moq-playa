@@ -80,6 +80,11 @@ export interface VideoPlayoutStats extends PlayerStatsBase, VideoPlayoutCounters
    * Includes all frame pipelines, including seek pipelines; framesDropped samples only playing pipelines.
    * Absent until a video frame pipeline has existed. */
   readonly keyframesSubmitted?: number;
+  /** Player lifetime (survives migration) native total of video frames on the media-element path, in frames:
+   * VideoPlaybackQuality.totalVideoFrames, drops included, accumulated across element loads and replaced media sources.
+   * The denominator for the native drops in framesDropped; the report offers both counters and no ratio.
+   * Absent on the frame path and until a media source has measured it. */
+  readonly totalVideoFrames?: number;
   readonly type: 'video-playout';
 }
 /** @experimental Output-owned totals for the player lifetime (survives migration); durations are milliseconds of context time.
@@ -180,10 +185,10 @@ export function createStatsSource(player: PlayerDiagnosticSource): PlayerStatsSo
     const timestamp = performance.timeOrigin + performance.now();
     const report = new Map<string, PlayerStatsObject>();
     const put = (value: PlayerStatsObject): void => { report.set(value.id, value); };
-    if (snapshot.playbackPaths?.videoFrame || snapshot.playbackPaths?.videoDrops || snapshot.keyframesSubmitted !== undefined || Object.keys(snapshot.videoPlayout ?? {}).length) put({ id: 'video-playout', type: 'video-playout', timestamp,
+    if (snapshot.playbackPaths?.videoFrame || snapshot.playbackPaths?.videoDrops || snapshot.keyframesSubmitted !== undefined || snapshot.totalVideoFrames !== undefined || Object.keys(snapshot.videoPlayout ?? {}).length) put({ id: 'video-playout', type: 'video-playout', timestamp,
       ...(snapshot.playbackPaths?.videoDrops ? { framesDropped: stats.framesDropped } : {}),
       ...(snapshot.playbackPaths?.videoFrame ? { framesDecoded: stats.framesDecoded, framesRendered: stats.framesRendered } : {}),
-      ...present({ keyframesSubmitted: snapshot.keyframesSubmitted, ...snapshot.videoPlayout }) });
+      ...present({ keyframesSubmitted: snapshot.keyframesSubmitted, totalVideoFrames: snapshot.totalVideoFrames, ...snapshot.videoPlayout }) });
     if (snapshot.audioContextPlaybackStats) put({ id: 'audio-context', type: 'audio-context', timestamp, ...snapshot.audioContextPlaybackStats });
     if (snapshot.audioPlayout) put({ id: 'audio-playout', type: 'audio-playout', timestamp, ...snapshot.audioPlayout });
     put({ id: 'playback', type: 'playback', timestamp, state: snapshot.state,
