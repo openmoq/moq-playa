@@ -1,3 +1,4 @@
+import { refuseTimelineJoin } from './timeline-join.js';
 import { expect, vi } from 'vitest';
 import { MoqtConnection } from '@openmoq/webtransport';
 import { varint, type ControlMessage } from '@openmoq/transport';
@@ -37,6 +38,7 @@ export async function locSeekFixture(draft: 14 | 16 | 18 | 22, audio = false, co
   let now = 100_000;
   let clockHook: (() => void) | undefined;
   server.onFetch = (id, message) => {
+    if (refuseTimelineJoin(server, id, message, requests)) return;
     if (message.fetch.fetchType !== 1) {
       if (message.fetch.fetchType !== 3) throw new Error('Expected standalone or absolute Joining FETCH');
       joins.push({ id, message }); return;

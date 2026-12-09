@@ -1,0 +1,49 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`A11/A13: draft 14 unchanged media, event and init request bytes > 14/false/events 1`] = `"0300180002046c6976650473686f77066576656e74738000010200"`;
+
+exports[`A11/A13: draft 14 unchanged media, event and init request bytes > 14/false/init 1`] = `"0300180002046c6976650473686f7704696e697480000103000000"`;
+
+exports[`A11/A13: draft 14 unchanged media, event and init request bytes > 14/false/video 1`] = `"0300170002046c6976650473686f7705766964656f8000010100"`;
+
+exports[`A11/A13: draft 14 unchanged media, event and init request bytes > 14/true/events 1`] = `"0300180002046c6976650473686f77066576656e74738000010200"`;
+
+exports[`A11/A13: draft 14 unchanged media, event and init request bytes > 14/true/init 1`] = `"0300180002046c6976650473686f7704696e697480000103000000"`;
+
+exports[`A11/A13: draft 14 unchanged media, event and init request bytes > 14/true/video 1`] = `"0300170002046c6976650473686f7705766964656f8000010200"`;
+
+exports[`A11/A13: draft 16 unchanged media, event and init request bytes > 16/false/events 1`] = `"0300170002046c6976650473686f77066576656e747301210102"`;
+
+exports[`A11/A13: draft 16 unchanged media, event and init request bytes > 16/false/init 1`] = `"0300170002046c6976650473686f7704696e6974012103030000"`;
+
+exports[`A11/A13: draft 16 unchanged media, event and init request bytes > 16/false/video 1`] = `"0300160002046c6976650473686f7705766964656f01210101"`;
+
+exports[`A11/A13: draft 16 unchanged media, event and init request bytes > 16/true/events 1`] = `"0300170002046c6976650473686f77066576656e747301210102"`;
+
+exports[`A11/A13: draft 16 unchanged media, event and init request bytes > 16/true/init 1`] = `"0300170002046c6976650473686f7704696e6974012103030000"`;
+
+exports[`A11/A13: draft 16 unchanged media, event and init request bytes > 16/true/video 1`] = `"0300160002046c6976650473686f7705766964656f01210102"`;
+
+exports[`A11/A13: draft 18 unchanged media, event and init request bytes > 18/false/events 1`] = `"0300170002046c6976650473686f77066576656e747301210102"`;
+
+exports[`A11/A13: draft 18 unchanged media, event and init request bytes > 18/false/init 1`] = `"0300170002046c6976650473686f7704696e6974012103030000"`;
+
+exports[`A11/A13: draft 18 unchanged media, event and init request bytes > 18/false/video 1`] = `"0300160002046c6976650473686f7705766964656f01210101"`;
+
+exports[`A11/A13: draft 18 unchanged media, event and init request bytes > 18/true/events 1`] = `"0300170002046c6976650473686f77066576656e747301210102"`;
+
+exports[`A11/A13: draft 18 unchanged media, event and init request bytes > 18/true/init 1`] = `"0300170002046c6976650473686f7704696e6974012103030000"`;
+
+exports[`A11/A13: draft 18 unchanged media, event and init request bytes > 18/true/video 1`] = `"0300160002046c6976650473686f7705766964656f01210102"`;
+
+exports[`A11/A13: draft 22 unchanged media, event and init request bytes > 22/false/events 1`] = `"0300160002046c6976650473686f77066576656e7473012105"`;
+
+exports[`A11/A13: draft 22 unchanged media, event and init request bytes > 22/false/init 1`] = `"0300160002046c6976650473686f7704696e69740121020000"`;
+
+exports[`A11/A13: draft 22 unchanged media, event and init request bytes > 22/false/video 1`] = `"0300160002046c6976650473686f7705766964656f01210100"`;
+
+exports[`A11/A13: draft 22 unchanged media, event and init request bytes > 22/true/events 1`] = `"0300160002046c6976650473686f77066576656e7473012105"`;
+
+exports[`A11/A13: draft 22 unchanged media, event and init request bytes > 22/true/init 1`] = `"0300160002046c6976650473686f7704696e69740121020000"`;
+
+exports[`A11/A13: draft 22 unchanged media, event and init request bytes > 22/true/video 1`] = `"03001b0002046c6976650473686f7705766964656f022105020401210101"`;

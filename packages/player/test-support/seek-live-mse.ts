@@ -1,3 +1,4 @@
+import { refuseTimelineJoin } from './timeline-join.js';
 import { expect, vi, type MockInstance } from 'vitest';
 import { decodeFetchLocationFilter, decodeSubscriptionFilter, decodeFillParameters, MessageParam, type ControlMessage, type DataStreamHeader } from '@openmoq/transport';
 import { MoqtConnection } from '@openmoq/webtransport';
@@ -91,6 +92,7 @@ export async function fixture(draft: 18 | 22, live: boolean, indexed: readonly (
     return published.get(alias) ?? null;
   });
   server.onFetch = (id, message) => {
+    if (refuseTimelineJoin(server, id, message, subscriptions)) return;
     const request = message.fetch;
     if (request.fetchType !== 1) { joins.push({ id, message }); return; }
     const raw = message.parameters.get(0x21n)?.[0];

@@ -167,3 +167,20 @@ describe('timeline-manager', () => {
     });
   });
 });
+
+
+describe('timeline total order', () => {
+  it('orders late history by media time, group and object, retaining duplicate-free input', () => {
+    const rows: [number, [number, number], number][] = [
+      [1000, [3, 0], 0], [3000, [4, 0], 0], [3000, [4, 1], 0], [3000, [5, 0], 0], [5000, [6, 0], 0],
+    ];
+    const empty = createTimelineState(vodTimelineTrack({ trackDuration: undefined }));
+    const ordered = processTimelineObject(empty, encodeTimeline(rows));
+    const live = processTimelineObject(empty, encodeTimeline([rows[4]!, rows[3]!]));
+    const merged = processTimelineObject(live, encodeTimeline([rows[2]!, rows[1]!, rows[0]!, rows[3]!]));
+    expect(merged.entries).toEqual(ordered.entries);
+    expect(getTimelineDuration(merged)).toBe(5000);
+    expect(findSeekTarget(merged, 2000)).toEqual({ groupId: 3, objectId: 0 });
+    expect(processTimelineObject(ordered, encodeTimeline(rows)).entries).toEqual(ordered.entries);
+  });
+});

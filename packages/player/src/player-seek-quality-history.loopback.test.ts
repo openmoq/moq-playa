@@ -1,3 +1,4 @@
+import { refuseTimelineJoin } from '../test-support/timeline-join.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MessageParam } from '@openmoq/transport';
 import { MoqtConnection, catToken } from '@openmoq/webtransport';
@@ -113,6 +114,7 @@ async function fixture(draft: 18 | 22, options: {
   };
   server.onSubscribe = (id, fields, name) => { subscriptions.push({ id, namespace: fields.map(field => dec.decode(field)), name: dec.decode(name) }); };
   server.onFetch = (id, message) => {
+    if (refuseTimelineJoin(server, id, message, subscriptions)) return;
     if (message.fetch.fetchType !== 1) throw new Error('This bounded fixture requires standalone published history');
     const request = message.fetch;
     fetches.push({ id, name: dec.decode(request.trackName), namespace: request.trackNamespace.map(field => dec.decode(field)),

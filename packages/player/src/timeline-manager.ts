@@ -63,7 +63,9 @@ export function processTimelineObject(state: TimelineState, payload: Uint8Array)
 export function mergeTimelineEntries(state: TimelineState, newEntries: MediaTimelineEntry[]): TimelineState {
   return {
     ...state,
-    entries: mergeMediaTimeline(state.entries, newEntries),
+    // MSF-02 §7.1.1: history and live delivery can race; lookups require time order.
+    entries: mergeMediaTimeline(state.entries, newEntries).sort((a, b) =>
+      a.mediaPts - b.mediaPts || a.location[0] - b.location[0] || a.location[1] - b.location[1]),
   };
 }
 

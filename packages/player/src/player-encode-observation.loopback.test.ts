@@ -1,3 +1,4 @@
+import { refuseTimelineJoin } from '../test-support/timeline-join.js';
 /** Exact declared encode anchors at original receipt through the real SDK route. */
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 import { CmafAssembler } from '../../browser/src/cmaf-assembler.js';
@@ -18,7 +19,7 @@ async function fixture(options: {entries?: Entries; finite?:boolean; multiple?:b
  let wall=W+75, timelineObject=0n, clockHook:(()=>void)|undefined, appendHook:(()=>void)|undefined;
  let transform:NonNullable<MoqtPlayerConfig['objectTransform']>|undefined;
  let assembler:CmafAssembler|undefined;
- wire.server.onFetch=id=>{fetches.push(id);};
+ wire.server.onFetch=(id,message)=>{if(refuseTimelineJoin(wire.server,id,message,wire.requests))return;fetches.push(id);};
  const source:MediaSourceLike={attached:true,initialize:()=>true,appendChunk(_kind,bytes){appends.push(bytes.length);const cb=appendHook;appendHook=undefined;cb?.();},
  getTimestampOffset:()=>options.offset??0,changeType:async()=>{},reset(){},endOfStream(){},destroy(){},mediaElement:null,onFirstFrame:null,onError:null,onStall:null};
  const catalog=new TextEncoder().encode(JSON.stringify({version:options.version??1,initDataList:[{id:'header',type:'inline',data:Buffer.from(videoInit()).toString('base64')}],tracks:[

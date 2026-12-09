@@ -1,4 +1,6 @@
 import { expect, vi } from 'vitest';
+import { varint, type ControlMessage } from '@openmoq/transport';
+import type { MoqtPlayerConfig } from '../src/config.js';
 import { MoqtConnection } from '@openmoq/webtransport';
 import { createLoopback, flush } from '../../webtransport/src/testkit/loopback.js';
 import { MoqtPlayer } from '../src/player.js';
@@ -6,16 +8,28 @@ import type { VideoDecoderLike, VideoRendererLike, AudioDecoderLike, AudioOutput
 
 const enc = new TextEncoder(), dec = new TextDecoder();
 
-export async function fixture(draft: 18 | 22, audio = false, coverAudio = true, options: {
-  namespace?: string; audioNamespace?: string; shadowTimeline?: boolean; timelineBeforeOk?: boolean; catalogVersion?: 1 | '1'; skipInitialTimeline?: boolean; trackDuration?: number;
+export async function fixture(draft: 14 | 16 | 18 | 22, audio = false, coverAudio = true, options: {
+  emptyTimeline?: boolean;
+  controls?: boolean; isLive?: boolean;
+  holdTimelineOk?: boolean; playerConfig?: Partial<MoqtPlayerConfig>;
+  namespace?: string; audioNamespace?: string; shadowTimeline?: boolean; timelineBeforeOk?: boolean; catalogVersion?: 1 | '1' | 'draft-02'; skipInitialTimeline?: boolean; trackDuration?: number;
 } = {}) {
   const { a, b } = createLoopback();
   const client = new MoqtConnection(draft), server = new MoqtConnection(draft, { role: 'server' });
+  const wire = vi.spyOn(server.session, 'handleControlMessage');
+  const mediaJoins: unknown[] = [];
+  const joins: Array<{ id: bigint; message: Extract<ControlMessage, { type: 'FETCH' }> }> = [];
   const requests: Array<{ id: bigint; name: string; namespace: string[] }> = [];
   const streams: bigint[] = [];
   const errors: string[] = [];
   const fetches: Array<{ name: string; group: bigint; object: bigint }> = [];
-  server.onFetch = (_id, message) => {
+  server.onFetch = (id, message) => {
+    if (message.fetch.fetchType === 2) {
+      const target = requests.find(request => message.fetch.fetchType === 2 && request.id === message.fetch.joiningRequestId)?.name;
+      if (target === 'video') { mediaJoins.push(message); return; }
+      expect(target).toBe('timeline');
+      joins.push({ id, message }); return;
+    }
     if (message.fetch.fetchType !== 1) throw new Error('Expected standalone history');
     fetches.push({ name: dec.decode(message.fetch.trackName), group: message.fetch.startLocation.group, object: message.fetch.startLocation.object });
   };
@@ -26,12 +40,14 @@ export async function fixture(draft: 18 | 22, audio = false, coverAudio = true, 
   server.onSubscribe = (id, ns, name) => {
     requests.push({ id, name: dec.decode(name), namespace: ns.map(field => dec.decode(field)) });
   };
+  server.setLargestLocationProvider(() => ({ group: 0n, object: 0n }));
   server.onError = error => { errors.push(error.message); };
-  const serverConnected = server.connect(b, {});
+  const serverConnected = server.connect(b, draft < 18 ? { maxRequestId: varint(100n) } : {});
   void serverConnected.catch(error => errors.push(String(error)));
   const player = new MoqtPlayer({
     url: 'https://seek.example/moq', namespace: ['live', 'show'], draftVersion: draft,
     catalogBootstrap: 'subscribe', disableAudio: !audio, logLevel: 'none',
+    ...options.playerConfig,
     createConnection: () => client, createTransport: async () => a,
     createVideoDecoder: videoDecoder, createRenderer: renderer, createAudioDecoder: audioDecoder, createAudioOutput: audioOutput,
     createFrameOutput: ({ video, audio }) => ({ ...(video ? { videoDecoder: videoDecoder(), renderer: renderer() } : {}),
@@ -51,21 +67,24 @@ export async function fixture(draft: 18 | 22, audio = false, coverAudio = true, 
     await server.acceptSubscribe(catalog.id, 100n); await flush(64);
     const stream = await server.openSubgroup(100n, 0n, 0n, { publisherPriority: 128 }); streams.push(stream);
     await server.sendObject(stream, 0n, enc.encode(JSON.stringify({ version: options.catalogVersion ?? 1, tracks: [
-      { name: 'video', namespace: options.namespace, packaging: 'loc', role: 'video', isLive: false, renderGroup: 1,
-        codec: 'av01.0.08M.10', width: 640, height: 360, bitrate: 500000 },
+      { name: 'video', namespace: options.namespace, packaging: 'loc', role: 'video', isLive: options.isLive ?? false, ...(options.controls ? { initTrack: 'init' } : {}), renderGroup: 1,
+        codec: 'av01.0.08M.10', width: 640, height: 360, bitrate: 500000, framerate: 30 },
       ...(audio ? [{ name: 'audio', namespace: options.audioNamespace ?? options.namespace,
         packaging: 'loc', role: 'audio', isLive: false, renderGroup: 1,
         codec: 'opus', samplerate: 48000, channelConfig: '2', bitrate: 32000 }] : []),
       ...(options.shadowTimeline ? [{ name: 'timeline', namespace: 'live/show',
         packaging: 'mediatimeline', isLive: false, mimeType: 'application/json', depends: ['video', 'audio'] }] : []),
-      { name: 'timeline', namespace: options.namespace, packaging: 'mediatimeline', trackDuration: options.trackDuration, isLive: false, mimeType: 'application/json',
+      ...(options.controls ? [{ name: 'events', packaging: 'eventtimeline', isLive: true, mimeType: 'application/json', depends: ['video'], eventType: 'org.ietf.moq.cmsf.sap' }] : []),
+      { name: 'timeline', namespace: options.namespace, ...(options.catalogVersion === 'draft-02' ? { role: 'mediatimeline' } : {}), packaging: 'mediatimeline', trackDuration: options.trackDuration, isLive: false, mimeType: 'application/json',
         depends: audio && coverAudio ? ['video', 'audio'] : ['video'] },
     ] })));
     await flush(256);
+    expect(errors).toEqual([]);
     let releaseTimelineAcceptance: (() => void) | undefined;
     for (const [name, alias] of [['video', 200n], ['audio', 201n], ['timeline', 300n]] as const) {
       if (name === 'audio' && !audio) continue;
       const request = requests.find(request => request.name === name)!; expect(request).toBeDefined();
+      if (name === 'timeline' && options.holdTimelineOk) continue;
       if (name === 'timeline' && options.timelineBeforeOk) {
         // Accept at the publisher, but hold its real response bytes so media
         // reaches the subscriber before SUBSCRIBE_OK supplies the alias.
@@ -73,10 +92,15 @@ export async function fixture(draft: 18 | 22, audio = false, coverAudio = true, 
         response.faults.hold = true;
         releaseTimelineAcceptance = () => response.releaseHeld();
       }
-      await server.acceptSubscribe(request.id, alias); await flush(128);
+      await server.acceptSubscribe(request.id, alias, !options.skipInitialTimeline || name === 'timeline' && options.emptyTimeline ? undefined
+        : { parameters: new Map([[0x09n, [draft < 18 ? new Uint8Array([0, 0]) : { group: 0n, object: 0n }]]]) }); await flush(128);
     }
-    const timelineStream = await server.openSubgroup(300n, 0n, 0n, { publisherPriority: 128 }); streams.push(timelineStream);
-    if (!options.skipInitialTimeline) await server.sendObject(timelineStream, 0n, enc.encode(JSON.stringify([[1000, [3, 0], 0], [3000, [4, 0], 0]])));
+    let timelineStream: bigint | undefined;
+    const liveStream = async () => {
+      if (timelineStream === undefined) { timelineStream = await server.openSubgroup(300n, 0n, 0n, { publisherPriority: 128 }); streams.push(timelineStream); }
+      return timelineStream;
+    };
+    if (!options.skipInitialTimeline) await server.sendObject(await liveStream(), 0n, enc.encode(JSON.stringify([[1000, [3, 0], 0], [3000, [4, 0], 0]])));
     await flush(128);
     if (options.timelineBeforeOk) {
       expect(player.seekable).toBe(false);
@@ -97,8 +121,18 @@ export async function fixture(draft: 18 | 22, audio = false, coverAudio = true, 
       if (videoReset) expect(videoReset).not.toHaveBeenCalled();
       if (audioReset) expect(audioReset).not.toHaveBeenCalled();
     };
-    return { player, client, server, transport: a, update, seeking, errors, destroy, unchanged, requests, fetches,
-      sendTimeline: async () => { await server.sendObject(timelineStream, 1n, enc.encode(JSON.stringify([[5000, [5, 0], 0]]))); await flush(128); },
+    return { player, client, server, transport: a, update, seeking, errors, destroy, unchanged, requests, fetches, joins, mediaJoins, wire, peerTransport: b,
+      replaceCatalog: async () => {
+        // Let request-stream cancellations reach the peer before replacement SUBSCRIBEs.
+        const subscribe = client.subscribe.bind(client);
+        const delayed = vi.spyOn(client, 'subscribe').mockImplementation(async (...args) => { await flush(128); return subscribe(...args); });
+        const replacement = await server.openSubgroup(100n, 1n, 0n, { publisherPriority: 128 }); streams.push(replacement);
+        await server.sendObject(replacement, 0n, enc.encode(JSON.stringify({ version: options.catalogVersion ?? 1, tracks: [
+          { name: 'video', packaging: 'loc', role: 'video', isLive: false,
+            codec: 'avc1.640028', width: 640, height: 360, bitrate: 500000, framerate: 30 },
+        ] }))); await flush(512); delayed.mockRestore();
+      },
+      sendTimeline: async () => { await server.sendObject(await liveStream(), 1n, enc.encode(JSON.stringify([[5000, [5, 0], 0]]))); await flush(128); },
       timelineFormat: () => (player as unknown as { timelineSource: { wireFormat?: string } | null }).timelineSource?.wireFormat,
       // Loopback endpoints settle their own transport.closed promise independently.
       disconnect: async () => { a.close({ closeCode: 0, reason: 'peer disconnected' }); await flush(128); },

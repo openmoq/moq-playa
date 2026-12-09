@@ -1,3 +1,4 @@
+import { refuseTimelineJoin } from '../test-support/timeline-join.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MoqtConnection, catToken } from '@openmoq/webtransport';
 import { LocmafEncoder, LocmafGroupState, parseLocmafTrackContext, readCmafObjectSamples, serializeLocmafObject } from '@openmoq/locmaf';
@@ -131,6 +132,7 @@ async function fixture(sameSize = false) {
   };
   server.onSubscribe = (id, ns, name) => { trace.push({ kind: 'SUBSCRIBE', id, name: dec.decode(name), namespace: ns.map(field => dec.decode(field)) }); subscriptions.push({ id, namespace: ns.map(field => dec.decode(field)), name: dec.decode(name) }); };
   server.onFetch = (id, message) => {
+    if (refuseTimelineJoin(server, id, message, subscriptions)) return;
     if (message.fetch.fetchType !== 1)
       throw new Error('standalone FETCH required');
     expect(message.fetch.trackNamespace.map(field => dec.decode(field))).toEqual(namespace);

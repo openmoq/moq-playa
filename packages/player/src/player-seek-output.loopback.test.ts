@@ -1,3 +1,4 @@
+import { refuseTimelineJoin } from '../test-support/timeline-join.js';
 import { createStatsSource } from './media-diagnostics.js';
 import { describe, expect, it, vi } from 'vitest';
 import { MoqtConnection, type WebTransportLike } from '@openmoq/webtransport';
@@ -49,6 +50,7 @@ async function fixture(draft: 18 | 22, endOfTrack: 0 | 1 = 1, objectTransform?: 
   };
   server.onSubscribe = (id, _ns, name) => { subs.push({ id, name: dec.decode(name) }); };
   server.onFetch = (id, request) => {
+    if (refuseTimelineJoin(server, id, request, subs)) return;
     if (request.fetch.fetchType !== 1) throw new Error('Expected historical standalone FETCH');
     fetches.push({ id, name: dec.decode(request.fetch.trackName), namespace: request.fetch.trackNamespace.map(field => dec.decode(field)) });
   };

@@ -140,7 +140,7 @@ interface MediaFetchInfo {
   readonly requestId: bigint;
   readonly connection: MoqtConnection;
   readonly trackName: string;
-  readonly mediaType: 'video' | 'audio';
+  readonly mediaType: 'video' | 'audio' | 'mediatimeline';
   readonly subscriptionRequestId: bigint | null;
   trackAlias: bigint | null;
   readonly warmStart?: boolean;
@@ -13790,6 +13790,8 @@ export class MoqtPlayer {
       onMediaAliasBound: (requestId, alias) => {
         const sub = this.activeSubscriptions.get(requestId);
         if (sub) this.deliverySubscriptions.set(alias, sub);
+        // d14 §9.16.2 permits joining only after SUBSCRIBE_OK.
+        if (conn.draftVersion === 14 && requestId === this.timelineRequestId && this.timelineSource?.connection === conn) this.timelineSource?.join?.();
         // The current session has bound this alias, so it is no longer a
         // retired session's route — whatever that session still sends on it
         // belongs to nobody.
@@ -15256,12 +15258,16 @@ export class MoqtPlayer {
       const timelineConnection = this.connection;
       const timelineWireFormat = this.catalogSlots.catalogManager?.wireFormat ?? (catalog.msfDraft === 'draft-02' ? 'msf-02' : null);
       let registration: NonNullable<MoqtPlayer['timelineSource']> | null = null;
+      const joinTimeline = () => registration?.join?.();
 
       const nsBytes = trackNamespaceFields(timelineTrack, this.config.namespace).map(field => this.enc.encode(field));
       const nameBytes = this.enc.encode(timelineTrack.name);
       // §9.10 + pre-send ownership: registration (incl. pendingMediaSubs for
       // the SUBSCRIBE_OK alias remap) happens inside onRequestId.
-      const reqIdBigInt = await this.subscribeAuxTrackOwned(nsBytes, nameBytes, subscribeOptions, {
+      const timelineFill = isDraft22(timelineConnection.draftVersion);
+      const timelineOptions = { ...subscribeOptions, subscriptionFilter: { type: 'LargestObject' as const },
+        ...(timelineFill ? { fill: CURRENT_GROUP_FILL } : {}) };
+      const reqIdBigInt = await this.subscribeAuxTrackOwned(nsBytes, nameBytes, timelineOptions, {
         trackName: timelineTrack.name, mediaType: 'mediatimeline', packaging: 'mediatimeline',
       }, (id) => {
         const issued = this.activeSubscriptions.get(id);
@@ -15270,11 +15276,37 @@ export class MoqtPlayer {
         registration = { connection: timelineConnection, trackName: issued.trackName, namespace: [...issued.namespace],
           wireFormat: timelineWireFormat };
         this.timelineSource = registration;
+        const source = registration;
+        const current = () => !this._destroyed && !this.isTerminalState() && this.connection === timelineConnection
+          && this.timelineRequestId === id && this.timelineSource === source && this.activeSubscriptions.get(id) === issued;
+        const fetchInfo = { trackName: issued.trackName, mediaType: 'mediatimeline' as const,
+          subscriptionRequestId: id, trackAlias: null };
+        if (timelineFill) this.registerMediaFetch(id, fetchInfo, timelineConnection);
+        let joined = false;
+        source.join = () => {
+          if (timelineFill || joined || !current()) return;
+          joined = true;
+          // d16 §9.16.2 / d18 §10.12.2: current Group head, in ascending order.
+          let fetchId: bigint | null = null;
+          void timelineConnection.joiningFetch({
+            joiningFetchType: 'relative', joiningRequestId: id, joiningStart: 0n, groupOrder: 'ascending',
+            onRequestId: requestId => {
+              if (!current()) throw new Error('Timeline subscription retired before FETCH emission');
+              fetchId = requestId;
+              this.registerMediaFetch(requestId, fetchInfo, timelineConnection);
+            },
+          }).catch(error => {
+            if (fetchId !== null && this.connection === timelineConnection) this.quarantineFetchRequest(fetchId);
+            this.log.warn('Timeline history unavailable for "%s", continuing live-only: %s', issued.trackName, String(error));
+          });
+        };
       }, (id) => {
         if (this.timelineRequestId === id && this.timelineSource === registration) {
           this.timelineRequestId = null; this.timelineSource = null;
         }
       });
+      // d16/d18 permit joining Pending subscriptions; SUBSCRIBE has now been emitted.
+      if (timelineConnection.draftVersion !== 14) joinTimeline();
       this.log.info('Subscribe mediatimeline "%s" requestId=%s', timelineTrack.name, reqIdBigInt);
     }
 
@@ -16736,7 +16768,7 @@ export class MoqtPlayer {
 
   /** Declaring identity captured from the timeline's issued auxiliary request. */
   private timelineSource: { connection: MoqtConnection; trackName: string; namespace: readonly string[];
-    wireFormat: CatalogManager['wireFormat'] } | null = null;
+    wireFormat: CatalogManager['wireFormat']; join?: () => void } | null = null;
 
 
   private noteLiveFrame(track: string, object: Extract<MoqtObject, { kind: 'data' }>, headers?: LocHeaders,

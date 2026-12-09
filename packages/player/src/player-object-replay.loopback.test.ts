@@ -1,3 +1,4 @@
+import { refuseTimelineJoin } from '../test-support/timeline-join.js';
 /**
  * Same-track alias reuse may deliver an immutable Object more than once: the
  * adapter admits a resubscription onto an alias still guarded by an ordinary
@@ -655,6 +656,7 @@ async function ownedLocmafFixture() {
     } };
   server.onSubscribe = (id, _ns, name) => { requests.push({ id, name: dec.decode(name) }); };
   server.onFetch = (id, message) => {
+    if (refuseTimelineJoin(server, id, message, requests)) return;
     if (message.fetch.fetchType !== 1) throw new Error('Expected standalone history');
     fetches.push({ id, name: dec.decode(message.fetch.trackName), group: message.fetch.startLocation.group, object: message.fetch.startLocation.object });
   };

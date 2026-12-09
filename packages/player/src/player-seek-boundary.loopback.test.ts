@@ -1,3 +1,4 @@
+import { refuseTimelineJoin } from '../test-support/timeline-join.js';
 import { describe, expect, it, vi } from 'vitest';
 import { MoqtConnection } from '@openmoq/webtransport';
 import { createLoopback, flush } from '../../webtransport/src/testkit/loopback.js';
@@ -15,7 +16,8 @@ async function fixture(draft: 18 | 22, audio = false, coverAudio = true, options
   const streams: bigint[] = [];
   const errors: string[] = [];
   const fetches: Array<{ name: string; group: bigint; object: bigint }> = [];
-  server.onFetch = (_id, message) => {
+  server.onFetch = (id, message) => {
+    if (refuseTimelineJoin(server, id, message, requests)) return;
     if (message.fetch.fetchType !== 1) throw new Error('Expected standalone history');
     fetches.push({ name: dec.decode(message.fetch.trackName), group: message.fetch.startLocation.group, object: message.fetch.startLocation.object });
   };

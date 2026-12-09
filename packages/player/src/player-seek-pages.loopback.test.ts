@@ -1,3 +1,4 @@
+import { refuseTimelineJoin } from '../test-support/timeline-join.js';
 import { describe, expect, it, vi, type MockInstance } from 'vitest';
 import { decodeFetchLocationFilter, createControlCodec, encodeFetchHeader, encodeFetchObject, FetchFlags, FetchSubgroupMode, varint, writeVarint, varintEncodingLength, MAX_VARINT, MAX_VI64 } from '@openmoq/transport';
 import { MoqtConnection } from '@openmoq/webtransport';
@@ -96,6 +97,7 @@ async function fixture(draft: 14 | 16 | 18 | 22, live: boolean, indexed: readonl
     return published.get(alias) ?? null;
   });
   server.onFetch = (id, message) => {
+    if (refuseTimelineJoin(server, id, message, subscriptions)) return;
     const request = message.fetch;
     if (request.fetchType !== 1) throw new Error('Expected standalone historical FETCH');
     const raw = message.parameters.get(0x21n)?.[0];
