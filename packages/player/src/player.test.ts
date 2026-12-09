@@ -12653,6 +12653,65 @@ describe('MSE gap-jump escalation and wiring', () => {
     await player.destroy();
   });
 
+  describe('MSE stall downshift recovery accounting', () => {
+    it.each(['resolved', 'rejected'] as const)('counts each issued downshift once when %s', async (outcome) => {
+      const { player, mockMs } = await cmafPlayer();
+      const internal = player as any;
+      internal.qualityController = { peekLowerVideoQuality: vi.fn(() => ({ name: 'lower' })) };
+      internal.bufferAbrController = {};
+      const select = vi.spyOn(player, 'selectVideoTrack').mockImplementation(() =>
+        outcome === 'rejected' ? Promise.reject(new Error('switch failed')) : Promise.resolve());
+      const events: unknown[] = [];
+      player.on('recovery_action', e => events.push(e));
+      try {
+        for (let issued = 1; issued <= 2; issued++) {
+          mockMs.onStall(300);
+          await Promise.resolve(); // rejection handling must not undo issued-action accounting
+          expect(select).toHaveBeenCalledTimes(issued);
+          expect(select).toHaveBeenLastCalledWith(expect.objectContaining({ name: 'lower' }), 'recovery', 'downshift');
+          expect(player.stats.recoveryActionCount).toBe(issued);
+          expect(events).toEqual(Array.from({ length: issued }, () => ({
+            type: 'recovery_action', action: { type: 'reduce_quality', reason: 'stall' },
+          })));
+        }
+      } finally {
+        await player.destroy();
+      }
+    });
+
+    it.each(['no lower track', 'pending switch', 'switch in progress', 'startup pending',
+      'seek preparing', 'media selection', 'ownership lost', 'media-gap'] as const)(
+      'does not count or issue a downshift: %s', async (guard) => {
+        const { player, mockMs } = await cmafPlayer();
+        const internal = player as any;
+        const peek = vi.fn(() => guard === 'no lower track' ? null : { name: 'lower' });
+        internal.qualityController = { peekLowerVideoQuality: peek };
+        internal.bufferAbrController = {};
+        const select = vi.spyOn(player, 'selectVideoTrack').mockResolvedValue(undefined);
+        const events: unknown[] = [];
+        player.on('recovery_action', e => events.push(e));
+        if (guard === 'pending switch') internal.pendingVideoSwitch = {};
+        if (guard === 'switch in progress') internal.switchInProgress = true;
+        if (guard === 'startup pending') mockMs.isStartupPending = () => true;
+        if (guard === 'seek preparing') internal.preparingMseSeek = {};
+        if (guard === 'media selection') internal.mediaSelection = {};
+        if (guard === 'ownership lost') vi.spyOn(internal, 'mediaRecoveryOwnsConnection').mockReturnValue(false);
+        try {
+          mockMs.onStall(300, guard === 'media-gap' ? 'media-gap' : undefined);
+          expect(select).not.toHaveBeenCalled();
+          expect(player.stats.recoveryActionCount).toBe(0);
+          expect(events).toEqual([]);
+          expect(peek).toHaveBeenCalledTimes(guard === 'no lower track' || guard === 'ownership lost' ? 1 : 0);
+        } finally {
+          internal.pendingVideoSwitch = null;
+          internal.switchInProgress = false;
+          internal.preparingMseSeek = null;
+          internal.mediaSelection = null;
+          await player.destroy();
+        }
+      });
+  });
+
   it('media-gap stalls are counted but exempt from the ABR emergency downshift', async () => {
     const { player, mockMs } = await cmafPlayer();
     const peek = vi.fn(() => null);

@@ -14465,6 +14465,10 @@ export class MoqtPlayer {
             this.selectVideoTrack({ name: newTrack.name, namespace: trackNamespaceFields(newTrack, this.config.namespace) }, 'recovery', 'downshift').catch((err) => {
               this.log.warn('Stall downshift to "%s" failed: %s', newTrack.name, err);
             });
+            this._stats.recordRecoveryAction();
+            this.emitter.emit('recovery_action', {
+              type: 'recovery_action', action: { type: 'reduce_quality', reason: 'stall' },
+            });
           }
         }
       };
