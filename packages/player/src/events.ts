@@ -388,12 +388,17 @@ export interface FirstFrameEvent {
 }
 
 /**
- * Playback stall **detected** — nothing rendered for longer than the
- * threshold.
+ * Playback stall: MSE starts from a stopped media clock (`waiting`); LOC uses
+ * the renderer's missing-frame timeout. A `media-gap` stall reports an already-elapsed
+ * skipped source hole, not an ongoing episode.
+ * Video freezes are measured by freezeCount / totalFreezesDuration in the stats
+ * report's `video-playout` entry from createStatsSource in `@openmoq/player/diagnostics`,
+ * or diagnosticSnapshot().videoPlayout. Adjacent-frame gaps over 5 s contribute to
+ * pauseCount / totalPausesDuration; batched observations use mean intervals and no durations.
  *
- * `durationMs` is the elapsed time when detection fired, not the length of the
- * outage: the episode is still in progress. Wait for {@link StallRecoveredEvent}
- * for the completed duration.
+ * Except for `media-gap`, `durationMs` is elapsed-at-detection while the episode
+ * is still in progress; wait for {@link StallRecoveredEvent} for its completed duration.
+ * For `media-gap`, it is the full skipped-hole interval; no recovery event follows.
  */
 export interface StallEvent {
   readonly type: 'stall';

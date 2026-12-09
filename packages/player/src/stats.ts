@@ -204,7 +204,16 @@ export interface PlayerStats {
   // ── Errors ──────────────────────────────────────────────────
   /** Player lifetime (survives migration) missing-group skip decisions across owned pipelines, including interrupted skips. */
   readonly gapCount: number;
-  /** Number of playback stalls. */
+  /** Number of playback stalls: MSE starts from a stopped media clock (`waiting`);
+   * LOC uses the renderer's missing-frame timeout. A `media-gap` stall reports
+   * an already-elapsed skipped source hole, not an ongoing episode.
+   * Video frozen while audio advances the clock is not an MSE stall. Read
+   * freezeCount / totalFreezesDuration in the stats report's `video-playout` entry
+   * from createStatsSource in `@openmoq/player/diagnostics`, or in
+   * diagnosticSnapshot().videoPlayout. Adjacent-frame gaps over 5 s contribute to
+   * pauseCount / totalPausesDuration; batched observations use mean intervals
+   * and contribute no durations.
+   */
   readonly stallCount: number;
   /** Bounded buffered-hole gap-jumps performed by the MSE adapter (source
    *  media missing and skipped; distinct from the LOC-pipeline gapCount). */
@@ -215,12 +224,14 @@ export interface PlayerStats {
   readonly locmafObjectsRejected: number;
   /**
    * Summed length of stalls that recovered or ended in a live catch-up jump or late-audio reference slip.
+   * MSE stalls start from a stopped media clock (`waiting`); LOC stalls use the
+   * renderer's missing-frame timeout. See {@link stallCount} for freeze/pause counters.
    *
    * A detection reports elapsed-at-threshold, a fixed latency into an outage
    * still in progress, so it contributes nothing. Episodes censored by pause,
    * seek, or destroy never complete and are likewise excluded. A gap-jump's
-   * `media-gap` interval is already resolved when reported and does contribute
-   * once.
+   * `media-gap` stall reports an already-elapsed skipped source hole, not an
+   * ongoing episode, and contributes once.
    */
   readonly totalStallDurationMs: number;
   /** Number of decode errors. */
