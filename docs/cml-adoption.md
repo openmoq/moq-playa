@@ -6,10 +6,13 @@ the line and size delta, what stayed local and why, the behaviour changes, and
 the issues worth raising upstream.
 
 `@svta/cml-iso-bmff` and its peer `@svta/cml-utils` are regular dependencies
-of `@openmoq/browser` and `@openmoq/locmaf`. Each package's tsup config marks
-every dependency `noExternal`, so the CML code is bundled into `dist/browser`.
-The root `NOTICE` file carries the attribution that the Apache-2.0 license
-requires.
+of `@openmoq/browser` and `@openmoq/locmaf`. The tsup configs mark every
+dependency `noExternal`, so CML is bundled into `dist/browser` in those two
+packages and in `@openmoq/player` and `@openmoq/playa`. Each package's
+`prepack` hook copies the root `NOTICE`, and its `files` list includes it
+in the tarball alongside the workspace license that pnpm supplies. Both
+release paths use `pnpm pack`. The same hook ships `NOTICE` in `@openmoq/msf`
+for fast-json-patch (MIT), also bundled by player and playa.
 
 Versions adopted: `cml-iso-bmff` 2.1.0 and `cml-utils` 1.8.0, both from the
 npm registry.
@@ -48,9 +51,9 @@ option, so `tfdt.baseMediaDecodeTime` is an exact `bigint` from CML's own
 more than ISO/IEC 14496-12 requires: more than one moof or traf, unknown
 versions and flags, a box whose size differs from the size its version and
 flags imply, child boxes that do not end exactly at their parent, and the
-`size == 0` and `size == 1` header forms. CML checks only the first of these
-rules, through its `truncated` option. The function applies each rule as a
-check on what CML returns:
+`size == 0` and `size == 1` header forms. CML checks containment through its
+`truncated` option; cardinality is checked locally. The function applies the remaining rules as checks on
+what CML returns:
 - *Exact containment.* The cursor is created with `truncated: 'throw'`, so
   `iterateChildBoxes` throws a `RangeError` before a box that overruns its
   parent, a size below the header size, or 1 to 7 bytes after the last
@@ -79,17 +82,19 @@ Header. The adapter converts a CML `RangeError` into the
 LOCMAF error of the right section (6, or 13 for the protection boxes) at the
 box offset.
 
-**The segment time ranges.** `readSegmentTimeRanges` decides whether a
-fragment can reach MSE, so a fragment that it cannot score must give null.
+**The segment time ranges.** `readSegmentTimeRanges` gives null when it
+cannot score a fragment. The MSE adapter appends that fragment anyway,
+without replay or ordering analysis: null is fail-open for playback.
 It reads the trafs, the tfhd, the tfdt and the truns with `truncated:
 'throw'`. A truncated box in the moof or in a traf is then `malformed-moof`,
 as a child with a size below 8 was in upstream's walk. With version 2.0.0
 the walk stopped at such a box with no error, and the function scored only
 the truns before it. The diagnostic detail is the message of the
 `RangeError`, so it names the cause (a truncated box, a short tfdt, an
-unsupported tfdt version).
+unsupported tfdt version). Duplicate tfhd and tfdt boxes use the last
+one, and a short tfhd keeps the default fields that fit, as before.
 
-**Lines.** mp4-box.ts 1423 → 1416 lines against upstream main; track-context.ts 198 → 232.
+**Lines at adoption.** mp4-box.ts 1423 → 1416 lines against upstream main; track-context.ts 198 → 232.
 
 **Per-fragment cost.** Four functions run on every fragment:
 `readSegmentTimeRanges`, `peekSegmentMetadata`, `readBaseMediaDecodeTime` and
@@ -97,7 +102,9 @@ unsupported tfdt version).
 tfdt lookup seeks straight to the first tfdt (`seekIsoBox` with the path
 `traf`, `tfdt` moves on to a later traf when a traf has none) and reads no
 other box. `readSegmentTimeRanges` reads each trun's count and summed per-sample
-durations with CML's `readTrunTotals`, which creates no object per sample. A
+durations with CML's `readTrunTotals`, which creates no object per sample.
+If its number total exceeds the safe integer range, Playa sums the validated
+duration fields again as `bigint`, preserving exact totals. A
 micro-benchmark on Node 24 (1-sample and 30-sample fragments) puts all four
 at or below the cost of the hand-written code they replaced.
 
@@ -130,14 +137,16 @@ gzipped). The CML writers are 1.8 kB of that growth.
   tkhd or hdlr sent the muxed moov to MSE.
 - *A tfdt version check*: CML's `readTfdt` reads every version other than 1
   as a 32-bit value; Playa rejects versions other than 0 and 1.
-- *A trun guard* that caps `sample_count` at 100 000 for the sample iterator
+- *A new trun guard* that caps `sample_count` at 100 000 for the sample iterator
   and the rewriter. CML's `readTrun` now rejects a count whose sample records
   do not fit the box, and it allocates nothing for a trun with no per-sample
   fields (it returns `sampleCount` only). Playa still resolves one sample
-  object per declared sample, so the cap stays, and the guard adds empty
-  records for the count-only form. `readSegmentTimeRanges` reads the truns
-  with `readTrunTotals`, which allocates nothing, so it has no cap, as
-  upstream had none.
+  object per declared sample, so the new cap limits that allocation, and the
+  guard adds empty records for the count-only form. The cap runs after
+  `readTrun`; it does not bound CML's allocation for explicit sample records
+  and can reject otherwise valid large runs. `readSegmentTimeRanges` reads
+  the truns with `readTrunTotals`, which creates no per-sample objects, so
+  it has no cap, as upstream had none.
 - *Sample resolution policy*: the resolution itself goes through CML's
   `resolveTrunSamples` (per-sample value, tfhd default, trex default). Playa
   keeps three rules on top, because CML follows the spec literally and tests
@@ -180,17 +189,17 @@ gzipped). The CML writers are 1.8 kB of that growth.
   fixed bytes).
 
 **Behaviour.** The documented contracts hold (the mp4-box tests, the BMFF
-corpus, the fuzz and regression suites pass unchanged). One difference on
-valid input: `filterInitSegment` reads the track_ID of a version 1 tkhd at
+corpus, the fuzz and regression suites pass unchanged). On valid input, `filterInitSegment` reads the track_ID of a version 1 tkhd at
 byte 28 of the box, where upstream read byte 32, so a muxed init with a
 version 1 tkhd now keeps the right trex. In `readSegmentTimeRanges`, 1 to 7
 bytes after the last child of a moof or a traf are now `malformed-moof`.
-Upstream ignored them. Other differences only on
-malformed input: CML reads a nested box with `size == 0` ("to end") or
-`size == 1` (largesize) as the spec says where Playa's walker stopped; a
-nested tfhd, tfdt or trun too short for its fields fails the enclosing moof
-(null) instead of being skipped; `readMdhdTimescale` still rejects versions
-other than 0/1 through an explicit check. `readFirstSamplePresentationTime`
+Upstream ignored them. CML also reads `size == 1` (largesize), a valid
+ISO BMFF form where Playa's walker stopped. Reading nested `size == 0`
+as extending to the parent end is a leniency: ISO/IEC 14496-12 section 4.2
+allows size 0 only for the last box in a file. A nested tfdt or trun too
+short for its fields produces `malformed-moof` and null; short tfhd defaults
+retain the tolerant read. `readMdhdTimescale` still rejects versions other
+than 0/1 through an explicit check. `readFirstSamplePresentationTime`
 returns null for a fragment that has a `uuid` box below 24 bytes, because
 CML counts the 16 bytes of `usertype` as header and treats a shorter `uuid`
 box as truncated. Upstream's walker skipped such a box. A differential fuzz of
@@ -291,9 +300,9 @@ gave `readSegmentTimeRanges` its `malformed-moof` report back.
 
 ## Third-party dependencies and the repository tooling
 
-Before this work no package had a third-party runtime dependency. One piece of
-tooling relied on that. `scripts/player-acceptance/group-tail-cli.mjs` links
-the package sources in an archived tree that has no `node_modules`, and it
+`@openmoq/msf` already had a third-party runtime dependency, fast-json-patch.
+One piece of tooling nevertheless left third-party imports external.
+`scripts/player-acceptance/group-tail-cli.mjs` links the package sources in an archived tree that has no `node_modules`, and it
 left every import outside `@openmoq/` external. With `@svta/cml-iso-bmff`
 imported by `@openmoq/browser` and `@openmoq/locmaf`, the helper modules it
 loads could not resolve that import. The checker now links a third-party

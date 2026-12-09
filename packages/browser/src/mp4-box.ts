@@ -468,9 +468,10 @@ export function readBaseMediaDecodeTime(moof: Uint8Array): bigint | null {
 /**
  * True when the box header has the 32-bit size form, so the size field is the
  * size of the box. False for `size == 0` (the box extends to the end of its
- * container) and for `size == 1` (largesize). CML's cursor accepts both forms
- * as ISO/IEC 14496-12 allows; {@link readFirstSamplePresentationTime} rejects
- * them.
+ * container) and for `size == 1` (largesize). Largesize is valid ISO BMFF.
+ * Nested size 0 is a CML leniency: ISO/IEC 14496-12 section 4.2 allows size 0
+ * only for the last box in a file. {@link readFirstSamplePresentationTime}
+ * rejects both forms.
  */
 function hasSize32(box: BoxCursor): boolean {
   return box.view.getUint32(box.start) === box.end - box.start;
@@ -613,8 +614,8 @@ export function concatBuffers(a: Uint8Array, b: Uint8Array): Uint8Array {
 // Supports the MseMediaSource's timeline index by deriving each moof's
 // [startTime, endTime) from tfdt + {trun per-sample | tfhd default |
 // trex default}. Returns per-moof ranges so multi-moof payloads are
-// handled correctly; returns null on any unscorable moof so the caller
-// drops the whole payload (unscored bytes must not reach MSE).
+// handled correctly. On any unscorable moof it returns null; the MSE adapter
+// fails open and appends the payload without replay or ordering analysis.
 //
 // @see ISO/IEC 14496-12 §8.8.7 (tfhd), §8.8.8 (trun), §8.8.3 (trex)
 
@@ -729,9 +730,8 @@ function computeTrunDuration(
  * Tri-state return:
  *   - `null`: at least one moof was found but could not be fully
  *             scored (missing tfdt, missing trun, no duration source,
- *             multi-traf, malformed). Caller MUST drop the whole
- *             payload — appending unscored bytes would bypass the
- *             overlap check.
+ *             multi-traf, malformed). The MSE adapter appends it without
+ *             replay or ordering analysis.
  *   - `[]`:   no moofs in the payload (init segment, mdat-only,
  *             unknown). Caller fails open.
  *   - `[r1,...]`: every moof scored successfully. Caller checks each
