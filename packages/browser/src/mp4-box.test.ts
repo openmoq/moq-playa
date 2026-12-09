@@ -1546,3 +1546,63 @@ describe('rewriteFragmentDropSamples on unusual boxes, as upstream', () => {
         expect(calls).toEqual([]);
     });
 });
+
+describe('segment range field parity', () => {
+    it.each([0, 1, 2, 3, 4, 5, 6, 7])('scores explicit durations with %i tfhd content bytes', (length) => {
+        const segment = moof([traf([
+            box('tfhd', new Uint8Array(length)), tfdtV0(10),
+            trunPerSampleDuration({ sampleDurations: [3] }),
+        ])]);
+        expect(readSegmentTimeRanges(segment)).toEqual([{ startTime: 10n, endTime: 13n, sampleCount: 1 }]);
+    });
+
+    it.each([0, 1, 2, 3, 4, 5, 6, 7])('preserves rewriter header handling with %i tfhd content bytes', (length) => {
+        const segment = cat(moof([traf([
+            box('tfhd', new Uint8Array(length)), tfdtV0(10),
+            trunPerSampleDuration({ sampleDurations: [3] }),
+        ])]), mdat(0));
+        let calls = 0;
+        expect(rewriteFragmentDropSamples(segment, () => { calls++; return false; })).toBeNull();
+        expect(calls).toBe(length < 4 ? 0 : 1);
+    });
+
+    it('uses the last duplicate tfhd defaults', () => {
+        const segment = moof([traf([
+            tfhd({ trackId: 1, defaultSampleDuration: 2 }),
+            tfhd({ trackId: 1, defaultSampleDuration: 3 }),
+            tfdtV0(10), trunNoPerSampleDuration(1),
+        ])]);
+        expect(readSegmentTimeRanges(segment)).toEqual([{ startTime: 10n, endTime: 13n, sampleCount: 1 }]);
+    });
+
+    it('uses the last duplicate tfdt', () => {
+        const segment = moof([traf([
+            tfhd({ trackId: 1, defaultSampleDuration: 1 }),
+            tfdtV0(10), tfdtV0(20), trunNoPerSampleDuration(1),
+        ])]);
+        expect(readSegmentTimeRanges(segment)).toEqual([{ startTime: 20n, endTime: 21n, sampleCount: 1 }]);
+    });
+
+    it('retains a duration before a truncated tfhd size default', () => {
+        const segment = moof([traf([
+            fullBox('tfhd', 0, 0x18, cat(u32(1), u32(3))),
+            tfdtV0(10), trunNoPerSampleDuration(1),
+        ])]);
+        expect(readSegmentTimeRanges(segment)).toEqual([{ startTime: 10n, endTime: 13n, sampleCount: 1 }]);
+    });
+
+    it.each([2097152, 2097153, 2097154])('sums %i maximum durations exactly across the safe integer boundary', (count) => {
+        // Fill one buffer instead of allocating millions of sample objects.
+        const run = new Uint8Array(16 + count * 4);
+        const view = new DataView(run.buffer);
+        view.setUint32(0, run.length);
+        run.set(fourcc('trun'), 4);
+        view.setUint32(8, 0x100);
+        view.setUint32(12, count);
+        for (let i = 0; i < count; i++) view.setUint32(16 + i * 4, 0xffffffff);
+        const segment = moof([traf([tfhd({ trackId: 1 }), tfdtV0(0), run])]);
+        expect(readSegmentTimeRanges(segment)).toEqual([
+            { startTime: 0n, endTime: BigInt(count) * 0xffffffffn, sampleCount: count },
+        ]);
+    });
+});

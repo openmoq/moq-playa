@@ -80,10 +80,8 @@ import {
   type IsoBoxType,
   type ParsedIsoBox,
   type TrackFragmentBaseMediaDecodeTimeBox,
-  type TrackFragmentHeaderBox,
   type TrackRunBox,
   type TrackRunSample,
-  type TrackRunTotals,
 } from '@svta/cml-iso-bmff';
 
 /** Read a big-endian uint32 from a Uint8Array at offset. */
@@ -124,7 +122,6 @@ export function boxSize(data: Uint8Array, offset: number): number {
  */
 type BoxCursor = IsoBoxReadCursor<bigint>;
 
-type TfhdBox = TrackFragmentHeaderBox<bigint>;
 type TfdtBox = TrackFragmentBaseMediaDecodeTimeBox<bigint>;
 
 /**
@@ -256,15 +253,15 @@ interface TrafBoxes<T> {
   readonly start: number;
   /** Offset of the first byte after the traf. */
   readonly end: number;
-  /** The first tfhd, if any. */
-  readonly tfhd: Located<TfhdBox> | undefined;
-  /** The first tfdt, if any. */
+  /** The last tfhd, if any. */
+  readonly tfhd: Located<TfhdHeader> | undefined;
+  /** The last tfdt, if any. */
   readonly tfdt: Located<TfdtBox> | undefined;
   readonly truns: readonly Located<T>[];
 }
 
 /**
- * Read the first tfhd, the first tfdt and every trun of every traf in a moof
+ * Read the last tfhd, the last tfdt and every trun of every traf in a moof
  * (header included). `readTrunBox` reads each trun, so a caller that needs
  * only durations does not pay for one object per sample. The moof's declared
  * size is not consulted: its children are read from byte 8 to the end of
@@ -284,15 +281,14 @@ function readTrafs<T>(
   const moofBody = cursorOver(moof, 'throw');
   moofBody.pos = 8;
   return seekIsoBoxes(moofBody, ['traf']).map((traf) => {
-    const tfhd = seekIsoBox(traf, ['tfhd']);
-    const tfdt = seekIsoBox(traf, ['tfdt']);
+    const tfhd = seekIsoBoxes(traf, ['tfhd']).at(-1);
+    const tfdt = seekIsoBoxes(traf, ['tfdt']).at(-1);
     return {
       start: traf.start,
       end: traf.end,
-      tfhd: tfhd ? locate(tfhd, readTfhd) : undefined,
+      tfhd: tfhd ? locate(tfhd, (cursor) => cursor.end - cursor.pos < 8
+        ? { flags: 0, defaults: {} } : readTfhdHeader(cursor)) : undefined,
       tfdt: tfdt ? locate(tfdt, readTfdtChecked) : undefined,
-      // seekIsoBoxes reads every child of the traf, so it checks
-      // the whole list. seekIsoBox above stops at the first match.
       truns: seekIsoBoxes(traf, ['trun']).map((trun) => locate(trun, readTrunBox)),
     };
   });
@@ -681,6 +677,24 @@ const TRUN_FLAG_SAMPLE_CTO = 0x000800;
 const TRUN_KNOWN_FLAGS = TRUN_FLAG_DATA_OFFSET | TRUN_FLAG_FIRST_SAMPLE_FLAGS | TRUN_FLAG_SAMPLE_DURATION
   | TRUN_FLAG_SAMPLE_SIZE | TRUN_FLAG_SAMPLE_FLAGS | TRUN_FLAG_SAMPLE_CTO;
 
+/** Keep CML's bounds checks and rescan only totals beyond exact number precision. */
+function readTrunTotalsExact(cursor: BoxCursor) {
+  const body = cursor.pos;
+  const totals = readTrunTotals(cursor);
+  const total = totals.totalSampleDuration;
+  if (total === undefined) return { sampleCount: totals.sampleCount, totalSampleDuration: undefined };
+  let exact = BigInt(total);
+  if (!Number.isSafeInteger(total)) {
+    const flags = cursor.view.getUint32(body) & 0xffffff;
+    const stride = 4 + ((flags & 0x200) ? 4 : 0) + ((flags & 0x400) ? 4 : 0) + ((flags & 0x800) ? 4 : 0);
+    exact = 0n;
+    for (let at = cursor.pos - totals.sampleCount * stride; at < cursor.pos; at += stride) {
+      exact += BigInt(cursor.view.getUint32(at));
+    }
+  }
+  return { sampleCount: totals.sampleCount, totalSampleDuration: exact };
+}
+
 /**
  * Compute the total sample duration contributed by one trun: the per-sample
  * durations if the trun carries them, else the tfhd default, else the trex
@@ -695,13 +709,13 @@ const TRUN_KNOWN_FLAGS = TRUN_FLAG_DATA_OFFSET | TRUN_FLAG_FIRST_SAMPLE_FLAGS | 
  *          duration source was usable for this trun.
  */
 function computeTrunDuration(
-  trun: TrackRunTotals,
+  trun: ReturnType<typeof readTrunTotalsExact>,
   tfhdDefault: number | undefined,
   trexDefault: number | undefined,
 ): { totalDuration: bigint; sampleCount: number; scored: boolean } {
   const { sampleCount, totalSampleDuration } = trun;
   if (totalSampleDuration !== undefined) {
-    return { totalDuration: BigInt(totalSampleDuration), sampleCount, scored: true };
+    return { totalDuration: totalSampleDuration, sampleCount, scored: true };
   }
 
   const fallback = tfhdDefault ?? (trexDefault !== undefined && trexDefault > 0 ? trexDefault : undefined);
@@ -765,11 +779,11 @@ export function readSegmentTimeRanges(
     const moof = segment.subarray(pos, pos + size);
     pos += size;
 
-    let trafs: TrafBoxes<TrackRunTotals>[];
+    let trafs: TrafBoxes<ReturnType<typeof readTrunTotalsExact>>[];
     try {
       // CML's readTrunTotals reads the sample count and the summed durations
       // and creates no object per sample, so it needs no sample_count cap.
-      trafs = readTrafs(moof, readTrunTotals);
+      trafs = readTrafs(moof, readTrunTotalsExact);
     } catch (error) {
       rethrowUnlessRangeError(error);
       // Positions in the message count from the first byte of the moof.
@@ -799,7 +813,7 @@ export function readSegmentTimeRanges(
     const bmd = traf.tfdt.box.baseMediaDecodeTime;
 
     // Resolve per-sample duration source for this moof's truns.
-    const tfhdDefault = traf.tfhd?.box.defaultSampleDuration;
+    const tfhdDefault = traf.tfhd?.box.defaults.defaultSampleDuration;
     const trexDefault = trex?.defaultSampleDuration;
 
     let totalDuration = 0n;
