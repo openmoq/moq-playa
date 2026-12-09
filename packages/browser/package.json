@@ -53,7 +53,9 @@
     "@openmoq/playback": "workspace:*",
     "@openmoq/player": "workspace:*",
     "@openmoq/webtransport": "workspace:*",
-    "@openmoq/loc": "workspace:*"
+    "@openmoq/loc": "workspace:*",
+    "@svta/cml-iso-bmff": "^2.1.0",
+    "@svta/cml-utils": "^1.8.0"
   },
   "scripts": {
     "build": "tsc && tsup",

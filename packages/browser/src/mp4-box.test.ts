@@ -30,6 +30,11 @@ import {
     rewriteFragmentDropSamples,
     boxType,
     boxSize,
+    filterInitSegment,
+    findTfdtOffset,
+    readBaseMediaDecodeTime,
+    patchBaseMediaDecodeTime,
+    readFirstSamplePresentationTime,
     type TrunSample,
 } from './mp4-box.js';
 
@@ -1192,5 +1197,352 @@ describe('rewriteFragmentDropSamples', () => {
         expect(newMdat.byteLength).toBe(20 + 30);
         for (let i = 0; i < 20; i++) expect(newMdat[i]).toBe(2);
         for (let i = 20; i < 50; i++) expect(newMdat[i]).toBe(3);
+    });
+
+    /** The types of the top-level boxes of a segment, in order. */
+    function topLevelTypes(segment: Uint8Array): string[] {
+        const types: string[] = [];
+        for (let pos = 0; pos + 8 <= segment.byteLength; pos += boxSize(segment, pos)) {
+            types.push(boxType(segment, pos));
+        }
+        return types;
+    }
+
+    const dropFirst = (s: TrunSample) => s.index === 0;
+
+    it('keeps a box between the moof and the mdat', () => {
+        const seg = buildFragment({ sampleSizes: [10, 20, 30] });
+        const moofSize = boxSize(seg, 0);
+        const withGap = cat(seg.subarray(0, moofSize), box('free', new Uint8Array(4)), seg.subarray(moofSize));
+        const out = rewriteFragmentDropSamples(withGap, dropFirst);
+        expect(out).not.toBeNull();
+        expect(topLevelTypes(out!)).toEqual(['moof', 'free', 'mdat']);
+        expect(totalMdatPayload(out!).byteLength).toBe(20 + 30);
+    });
+
+    it('keeps the bytes of the mdat after the last declared sample', () => {
+        const seg = buildFragment({ sampleSizes: [10, 20, 30] });
+        const moofSize = boxSize(seg, 0);
+        const longer = cat(seg, new Uint8Array([0xaa, 0xbb, 0xcc]));
+        new DataView(longer.buffer).setUint32(moofSize, boxSize(seg, moofSize) + 3);
+        const out = rewriteFragmentDropSamples(longer, dropFirst);
+        expect(out).not.toBeNull();
+        const payload = totalMdatPayload(out!);
+        expect(payload.byteLength).toBe(20 + 30 + 3);
+        expect([...payload.subarray(50)]).toEqual([0xaa, 0xbb, 0xcc]);
+    });
+
+    // buildFragment writes moof { mfhd (16 bytes), traf }, so the traf starts
+    // at byte 24 and ends where the moof ends.
+    it.each([
+        ['moof', [0]],
+        ['traf', [0, 24]],
+    ])('keeps bytes at the end of the %s that are not a complete box', (_name, sizeFields) => {
+        const seg = buildFragment({ sampleSizes: [10, 20, 30] });
+        const moofSize = boxSize(seg, 0);
+        const junk = new Uint8Array([1, 2, 3, 4]);
+        const padded = cat(seg.subarray(0, moofSize), junk, seg.subarray(moofSize));
+        const view = new DataView(padded.buffer);
+        for (const at of sizeFields) view.setUint32(at, view.getUint32(at) + junk.length);
+
+        const out = rewriteFragmentDropSamples(padded, dropFirst);
+        expect(out).not.toBeNull();
+        expect(topLevelTypes(out!)).toEqual(['moof', 'mdat']);
+        // The trun loses one record of 8 bytes (duration and size).
+        const newMoofSize = boxSize(out!, 0);
+        expect(newMoofSize).toBe(moofSize + junk.length - 8);
+        expect([...out!.subarray(newMoofSize - junk.length, newMoofSize)]).toEqual([...junk]);
+        expect(totalMdatPayload(out!).byteLength).toBe(20 + 30);
+    });
+
+    it('writes an extended duration above 2^32 - 1 modulo 2^32, as upstream did', () => {
+        const seg = buildFragment({ sampleSizes: [10, 20, 30], sampleDuration: 0xffffffff });
+        const out = rewriteFragmentDropSamples(seg, dropFirst);
+        expect(out).not.toBeNull();
+        // The kept durations are 0xffffffff and (0xffffffff + 0xffffffff) mod 2^32.
+        expect(readSegmentTimeRanges(out!)).toEqual([{
+            startTime: 0n,
+            endTime: 0xffffffffn + 0xfffffffen,
+            sampleCount: 2,
+        }]);
+        // The first sample is dropped, so the mdat keeps the bytes of samples 1 and 2.
+        expect(totalMdatPayload(out!).byteLength).toBe(20 + 30);
+    });
+});
+
+// ─── Truncated boxes and the CML walk ─────────────────────────────
+
+/** A box header with a size below the header size, and no body. */
+const UNDERSIZED = cat(u32(4), fourcc('free'));
+
+describe('readSegmentTimeRanges with a truncated box', () => {
+    it('reports malformed-moof for a traf child with a size below 8', () => {
+        // Before the fix, the walk stopped at the bad box and scored the
+        // first trun only.
+        const segment = cat(
+            moof([traf([
+                tfhd({ trackId: 1 }),
+                tfdtV0(0),
+                trunPerSampleDuration({ sampleDurations: [100, 100] }),
+                UNDERSIZED,
+                trunPerSampleDuration({ sampleDurations: [100] }),
+            ])]),
+            mdat(10),
+        );
+        const { spy, calls } = makeSpy();
+        expect(readSegmentTimeRanges(segment, undefined, spy)).toBeNull();
+        expect(calls).toHaveLength(1);
+        expect(calls[0]!.kind).toBe('malformed-moof');
+        expect(calls[0]!.detail).toMatch(/^moof at 0: Truncated box at \d+: size 4 is below the header size$/);
+    });
+
+    it('reports malformed-moof for a moof child with a size below 8', () => {
+        const segment = cat(
+            moof([
+                UNDERSIZED,
+                traf([tfhd({ trackId: 1 }), tfdtV0(0), trunPerSampleDuration({ sampleDurations: [100] })]),
+            ]),
+            mdat(10),
+        );
+        const { spy, calls } = makeSpy();
+        expect(readSegmentTimeRanges(segment, undefined, spy)).toBeNull();
+        expect(calls.map((c) => c.kind)).toEqual(['malformed-moof']);
+    });
+
+    it('reports malformed-moof for a traf child that overruns the traf', () => {
+        const run = trunPerSampleDuration({ sampleDurations: [100] });
+        const overrun = run.slice();
+        new DataView(overrun.buffer).setUint32(0, run.byteLength + 4);
+        const segment = cat(
+            moof([traf([tfhd({ trackId: 1 }), tfdtV0(0), overrun])]),
+            mdat(10),
+        );
+        const { spy, calls } = makeSpy();
+        expect(readSegmentTimeRanges(segment, undefined, spy)).toBeNull();
+        expect(calls[0]!.kind).toBe('malformed-moof');
+        expect(calls[0]!.detail).toMatch(/data ends at/);
+    });
+
+    it('names the cause of a malformed-moof that is not a truncated box', () => {
+        const segment = cat(
+            moof([traf([tfhd({ trackId: 1 }), fullBox('tfdt', 2, 0, u32(0)), trunNoPerSampleDuration(1)])]),
+            mdat(10),
+        );
+        const { spy, calls } = makeSpy();
+        expect(readSegmentTimeRanges(segment, undefined, spy)).toBeNull();
+        expect(calls[0]).toEqual({ kind: 'malformed-moof', detail: 'moof at 0: unsupported tfdt version 2' });
+    });
+});
+
+describe('readTrexDefaults with a short trex', () => {
+    it('skips a trex too short for its fields and keeps the others', () => {
+        const init = moov([mvex([
+            fullBox('trex', 0, 0, u32(1)),
+            trex({ trackId: 2, defaultSampleDuration: 50 }),
+        ])]);
+        const result = readTrexDefaults(init);
+        expect([...result.keys()]).toEqual([2]);
+        expect(result.get(2)!.defaultSampleDuration).toBe(50);
+    });
+});
+
+describe('tfdt lookup across trafs', () => {
+    // The first traf has no tfdt. The lookup moves on to the second traf.
+    const tfdtBox = tfdtV0(5555);
+    const firstTraf = traf([tfhd({ trackId: 1 })]);
+    const fragment = moof([firstTraf, traf([tfhd({ trackId: 2 }), tfdtBox])]);
+    const tfdtStart = 8 + firstTraf.byteLength + 8 + tfhd({ trackId: 2 }).byteLength;
+
+    it('reads the tfdt of a later traf', () => {
+        expect(readBaseMediaDecodeTime(fragment)).toBe(5555n);
+        expect(findTfdtOffset(fragment)).toEqual({ offset: tfdtStart, version: 0 });
+    });
+
+    it('patches the tfdt of a later traf', () => {
+        const copy = fragment.slice();
+        patchBaseMediaDecodeTime(copy, 7777n);
+        expect(readBaseMediaDecodeTime(copy)).toBe(7777n);
+    });
+});
+
+// ─── filterInitSegment ────────────────────────────────────────────
+
+describe('filterInitSegment', () => {
+    /** tkhd with every field. Version 0 is 92 bytes and version 1 is 104. */
+    function tkhd(version: 0 | 1, trackId: number): Uint8Array {
+        const times = version === 1 ? cat(u64(0n), u64(0n)) : cat(u32(0), u32(0));
+        const rest = new Uint8Array(version === 1 ? 72 : 68);
+        return fullBox('tkhd', version, 3, cat(times, u32(trackId), rest));
+    }
+
+    function hdlr(handler: string): Uint8Array {
+        return fullBox('hdlr', 0, 0, cat(u32(0), fourcc(handler), u32(0), u32(0), u32(0), new Uint8Array([0])));
+    }
+
+    function trak(header: Uint8Array, handler: string): Uint8Array {
+        return box('trak', cat(header, box('mdia', hdlr(handler))));
+    }
+
+    const ftyp = box('ftyp', cat(fourcc('iso6'), u32(0)));
+    const mvhd = fullBox('mvhd', 0, 0, new Uint8Array(96));
+    const video = trak(tkhd(0, 1), 'vide');
+    const audio = trak(tkhd(0, 2), 'soun');
+    const trexVideo = trex({ trackId: 1, defaultSampleDuration: 3000 });
+    const trexAudio = trex({ trackId: 2, defaultSampleDuration: 1024 });
+    const muxed = cat(ftyp, moov([mvhd, video, audio, mvex([trexVideo, trexAudio])]));
+
+    it('keeps the video trak and its trex', () => {
+        expect(filterInitSegment(muxed, 'vide'))
+            .toEqual(cat(ftyp, moov([mvhd, video, mvex([trexVideo])])));
+    });
+
+    it('keeps the audio trak and its trex', () => {
+        expect(filterInitSegment(muxed, 'soun'))
+            .toEqual(cat(ftyp, moov([mvhd, audio, mvex([trexAudio])])));
+    });
+
+    it('returns a single-trak init unchanged', () => {
+        const init = cat(ftyp, moov([mvhd, video, mvex([trexVideo])]));
+        expect(filterInitSegment(init, 'vide')).toBe(init);
+    });
+
+    it('returns the init unchanged when no trak has the handler', () => {
+        const init = cat(ftyp, moov([mvhd, video, trak(tkhd(0, 3), 'text'), mvex([trexVideo])]));
+        expect(filterInitSegment(init, 'soun')).toBe(init);
+    });
+
+    it('reads track_ID of a version 1 tkhd at byte 28 of the box', () => {
+        const videoV1 = trak(tkhd(1, 7), 'vide');
+        const trex7 = trex({ trackId: 7, defaultSampleDuration: 3000 });
+        const init = cat(ftyp, moov([videoV1, audio, mvex([trex7, trexAudio])]));
+        expect(filterInitSegment(init, 'vide')).toEqual(cat(ftyp, moov([videoV1, mvex([trex7])])));
+    });
+
+    it('filters when a dropped trak has a tkhd too short for CML readTkhd', () => {
+        const shortAudio = trak(fullBox('tkhd', 0, 3, cat(u32(0), u32(0), u32(2))), 'soun');
+        const init = cat(ftyp, moov([video, shortAudio, mvex([trexVideo, trexAudio])]));
+        expect(filterInitSegment(init, 'vide')).toEqual(cat(ftyp, moov([video, mvex([trexVideo])])));
+    });
+
+    it('filters when the kept trak has a tkhd that stops after track_ID', () => {
+        const shortVideo = trak(fullBox('tkhd', 0, 3, cat(u32(0), u32(0), u32(1))), 'vide');
+        const init = cat(ftyp, moov([shortVideo, audio, mvex([trexVideo, trexAudio])]));
+        expect(filterInitSegment(init, 'vide')).toEqual(cat(ftyp, moov([shortVideo, mvex([trexVideo])])));
+    });
+
+    it('drops a trak whose hdlr stops before handler_type', () => {
+        const shortHdlr = box('trak', cat(tkhd(0, 3), box('mdia', fullBox('hdlr', 0, 0, u32(0)))));
+        const init = cat(ftyp, moov([video, shortHdlr, audio, mvex([trexVideo, trexAudio])]));
+        expect(filterInitSegment(init, 'soun')).toEqual(cat(ftyp, moov([audio, mvex([trexAudio])])));
+    });
+
+    it('drops a trex too short for track_ID', () => {
+        const shortTrex = fullBox('trex', 0, 0, new Uint8Array(0));
+        const init = cat(ftyp, moov([video, audio, mvex([shortTrex, trexVideo, trexAudio])]));
+        expect(filterInitSegment(init, 'vide')).toEqual(cat(ftyp, moov([video, mvex([trexVideo])])));
+    });
+});
+
+// ─── rewriteFragmentDropSamples with signed composition offsets ───
+
+describe('rewriteFragmentDropSamples with a version 1 trun', () => {
+    it('keeps the negative composition time offset of each kept sample', () => {
+        // trun v1: sample_duration, sample_size and a signed
+        // sample_composition_time_offset for each sample.
+        const ctos = [-10, -20, 30];
+        const sizes = [4, 5, 6];
+        const records = ctos.flatMap((cto, i) => [u32(1000), u32(sizes[i]!), u32(cto >>> 0)]);
+        const trunBox = fullBox('trun', 1, 0x000b00, cat(u32(ctos.length), ...records));
+        const tfhdBox = fullBox('tfhd', 0, 0x020000, u32(1));
+        const segment = cat(
+            moof([fullBox('mfhd', 0, 0, u32(1)), traf([tfhdBox, tfdtV0(5000), trunBox])]),
+            box('mdat', new Uint8Array(15)),
+        );
+        expect(readFirstSamplePresentationTime(segment)).toBe(4990n);
+
+        const out = rewriteFragmentDropSamples(segment, (s) => s.index === 0);
+        expect(out).not.toBeNull();
+        // The first sample of the new trun is the old sample 1.
+        expect(readFirstSamplePresentationTime(out!)).toBe(4980n);
+        expect(readSegmentTimeRanges(out!)).toEqual([{ startTime: 5000n, endTime: 8000n, sampleCount: 2 }]);
+    });
+});
+
+describe('readSegmentTimeRanges with a large count-only trun', () => {
+    it('scores a trun above the sample_count cap of the sample iterator', () => {
+        const segment = cat(
+            moof([traf([tfhd({ trackId: 1, defaultSampleDuration: 2 }), tfdtV0(0), trunNoPerSampleDuration(200_000)])]),
+            mdat(10),
+        );
+        expect(readSegmentTimeRanges(segment)).toEqual([{ startTime: 0n, endTime: 400_000n, sampleCount: 200_000 }]);
+    });
+});
+
+// ─── The rewriter keeps the rules of the hand-written rewriter ────
+
+describe('rewriteFragmentDropSamples on unusual boxes, as upstream', () => {
+    /** tfhd with default-base-is-moof and a default duration of 100. */
+    const TFHD = fullBox('tfhd', 0, 0x020008, cat(u32(1), u32(100)));
+    /** trun with data_offset and sample sizes 3, 4 and 5, and no durations. */
+    function trunWithOffset(dataOffset: number): Uint8Array {
+        return fullBox('trun', 0, 0x000201, cat(u32(3), u32(dataOffset), u32(3), u32(4), u32(5)));
+    }
+    function fragment(trafChildren: Uint8Array[]): Uint8Array {
+        return cat(moof([fullBox('mfhd', 0, 0, u32(1)), traf(trafChildren)]), box('mdat', new Uint8Array(12)));
+    }
+    function spyDrop() {
+        const calls: number[] = [];
+        return { calls, drop: (s: TrunSample) => { calls.push(s.index); return s.index === 0; } };
+    }
+
+    it('writes a rebased data_offset modulo 2^32', () => {
+        const out = rewriteFragmentDropSamples(fragment([TFHD, tfdtV0(0), trunWithOffset(0x7fffffff)]), (s) => s.index === 0);
+        expect(out).not.toBeNull();
+        // moof(8) + mfhd(16) + traf header(8) + tfhd(20) + tfdt(16) puts the
+        // trun at 68, and data_offset after its header, version, flags and
+        // sample_count. The trun grows by 4 bytes: two records of 8 bytes in
+        // place of three of 4.
+        expect(new DataView(out!.buffer, out!.byteOffset).getInt32(68 + 16)).toBe((0x7fffffff + 4) | 0);
+    });
+
+    it('does not read the tfdt', () => {
+        const out = rewriteFragmentDropSamples(
+            fragment([TFHD, fullBox('tfdt', 2, 0, new Uint8Array(0)), trunWithOffset(0)]), (s) => s.index === 0);
+        expect(out).not.toBeNull();
+    });
+
+    it('keeps the defaults of a tfhd that stops inside a later default', () => {
+        // The flags announce a duration and a size default, and the box ends
+        // after the duration.
+        const shortTfhd = fullBox('tfhd', 0, 0x020018, cat(u32(1), u32(100)));
+        expect(parseTfhdDefaults(shortTfhd)).toEqual({ defaultSampleDuration: 100 });
+        const out = rewriteFragmentDropSamples(fragment([shortTfhd, tfdtV0(0), trunWithOffset(0)]), (s) => s.index === 0);
+        expect(out).not.toBeNull();
+        // The short tfhd has 20 bytes, so the trun is at 68 again. The kept
+        // samples take the duration default, and the last one absorbs the
+        // duration of the dropped sample.
+        const trun = out!.subarray(68, 68 + boxSize(out!, 68));
+        expect(iterateTrunSamples(trun, {})!.map((s) => s.duration)).toEqual([100, 200]);
+    });
+
+    for (const [name, child] of [
+        ['a box with size 0', cat(u32(0), fourcc('free'), new Uint8Array(4))],
+        ['a box with a largesize header', cat(u32(1), fourcc('free'), u64(16n))],
+        ['8 bytes of zeros after the last box', new Uint8Array(8)],
+    ] as const) {
+        it(`returns null before shouldDrop for ${name} in the traf`, () => {
+            const { calls, drop } = spyDrop();
+            expect(rewriteFragmentDropSamples(fragment([TFHD, tfdtV0(0), trunWithOffset(0), child]), drop)).toBeNull();
+            expect(calls).toEqual([]);
+        });
+    }
+
+    it('returns null before shouldDrop for a traf with a largesize header', () => {
+        const body = cat(TFHD, tfdtV0(0), trunWithOffset(0));
+        const largeTraf = cat(u32(1), fourcc('traf'), u64(BigInt(16 + body.byteLength)), body);
+        const segment = cat(box('moof', cat(fullBox('mfhd', 0, 0, u32(1)), largeTraf)), box('mdat', new Uint8Array(12)));
+        const { calls, drop } = spyDrop();
+        expect(rewriteFragmentDropSamples(segment, drop)).toBeNull();
+        expect(calls).toEqual([]);
     });
 });

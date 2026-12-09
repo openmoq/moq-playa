@@ -74,6 +74,26 @@ describe('parseLocmafTrackContext', () => {
         expect(enca).toMatchObject({ isProtected: true, perSampleIvSize: 16, sampleEntryType: 'enca', codecFourcc: 'mp4a' });
     });
 
+    it('rejects a schm too short for its fields (section 13)', () => {
+        const init = buildInit({
+            trackId: 1, timescale: 90000, handler: 'vide', encryption: { scheme: 'cenc', perSampleIvSize: 8 },
+        });
+        const at = indexOfFourcc(init, 'schm') - 4;
+        // Shrink schm to its version and flags; the rest of the old box becomes a free box.
+        new DataView(init.buffer).setUint32(at, 12);
+        init.set(concat(u32(8), ascii('free')), at + 12);
+        expect(sectionOf(init)).toBe('13');
+    });
+
+    it('rejects a protected tenc with no constant IV and no per-sample IV (section 13)', () => {
+        const init = cencVideoInit(0);
+        const at = indexOfFourcc(init, 'tenc') - 4;
+        // Shrink tenc to end after default_KID; the constant IV becomes a free box.
+        new DataView(init.buffer).setUint32(at, 32);
+        init.set(concat(u32(17), ascii('free')), at + 32);
+        expect(sectionOf(init)).toBe('13');
+    });
+
     it('rejects a multi-track init (section 4.1)', () => {
         expect(sectionOf(buildInit({ trackId: 1, timescale: 90000, handler: 'vide', extraTraks: 1 }))).toBe('4.1');
     });

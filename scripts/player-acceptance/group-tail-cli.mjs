@@ -49,7 +49,7 @@ export async function copyTailTestFiles(source, target, rows) {
 export async function checkTailTestGraph(directory, rows) {
   const { readFile, readdir, writeFile, mkdtemp, rm } = await import('node:fs/promises');
   const { join, dirname, resolve, relative, sep } = await import('node:path');
-  const { pathToFileURL } = await import('node:url');
+  const { pathToFileURL, fileURLToPath } = await import('node:url');
   const { createRequire } = await import('node:module');
   const { execFile } = await import('node:child_process');
   const { promisify } = await import('node:util');
@@ -70,9 +70,25 @@ export async function checkTailTestGraph(directory, rows) {
     if (json) { const pkg = JSON.parse(json); packages.set(pkg.name, { root, pkg }); }
   }
   const publicEntries = new Map();
+  // A third-party runtime dependency of a workspace package is linked from the
+  // copy installed beside this script. The archived tree has no node_modules,
+  // and an import left external would not resolve when the helpers are loaded.
+  const installed = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'packages');
+  const thirdParty = specifier => {
+    const name = specifier.split('/').slice(0, specifier.startsWith('@') ? 2 : 1).join('/');
+    for (const { root, pkg } of packages.values()) {
+      if (!pkg.dependencies || !(name in pkg.dependencies)) continue;
+      try { return createRequire(join(installed, relative(join(directory, 'packages'), root), 'package.json')).resolve(specifier); }
+      catch { /* not installed for this package; try the next one that declares it */ }
+    }
+    return null;
+  };
   const plugin = { name: 'archived-public-entries', setup(build) {
     build.onResolve({ filter: /^[^./]/ }, async args => {
-      if (!args.path.startsWith('@openmoq/')) return { path: args.path, external: true };
+      if (!args.path.startsWith('@openmoq/')) {
+        const path = thirdParty(args.path);
+        return path ? { path } : { path: args.path, external: true };
+      }
       const parts = args.path.split('/'), name = parts.slice(0, 2).join('/');
       const record = packages.get(name);
       if (!record) throw new Error(`Archived workspace package absent: ${name}`);
