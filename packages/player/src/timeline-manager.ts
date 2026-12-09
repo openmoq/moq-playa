@@ -117,3 +117,23 @@ export function timelineCovers(state: Pick<TimelineState, 'depends' | 'coverage'
   return state.coverage === undefined ? state.depends.includes(name)
     : namespace !== undefined && state.coverage.some(t => t.name === name && sameNamespaceFields(t.namespace, namespace));
 }
+
+/** Player policy: narrowest resolved coverage, then catalog order; never load-dependent.
+ * A declaration `allow` refuses is skipped before its dependencies are resolved. */
+export function pickTimeline(catalog: CatalogState, name: string, namespace: readonly string[],
+  defaultNamespace: readonly string[], allow?: (track: CatalogTrack) => boolean): CatalogTrack | undefined {
+  let picked: CatalogTrack | undefined, width = Infinity;
+  for (const track of catalog.tracks) {
+    if (track.packaging !== 'mediatimeline' || allow?.(track) === false) continue;
+    const declaringNamespace = namespaceFieldsOf(track) ?? defaultNamespace;
+    const identities = catalog.msfDraft === 'draft-02'
+      ? resolveTrackDependencies(track, catalog.tracks, catalog).map(t =>
+        JSON.stringify([namespaceFieldsOf(t) ?? defaultNamespace, t.name]))
+      : (track.depends ?? []).map(dependency => JSON.stringify([declaringNamespace, dependency]));
+    const coverage = new Set(identities);
+    if (coverage.has(JSON.stringify([namespace, name])) && coverage.size < width) {
+      picked = track; width = coverage.size;
+    }
+  }
+  return picked;
+}

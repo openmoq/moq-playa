@@ -4,9 +4,10 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import type { CatalogTrack } from '@openmoq/msf';
+import { parseCatalogAuto, type CatalogTrack } from '@openmoq/msf';
 import {
   createTimelineState,
+  pickTimeline,
   processTimelineObject,
   findSeekTarget,
   getTimelineDuration,
@@ -182,5 +183,37 @@ describe('timeline total order', () => {
     expect(getTimelineDuration(merged)).toBe(5000);
     expect(findSeekTarget(merged, 2000)).toEqual({ groupId: 3, objectId: 0 });
     expect(processTimelineObject(ordered, encodeTimeline(rows)).entries).toEqual(ordered.entries);
+  });
+});
+
+describe('timeline selection policy', () => {
+  const media = (name: string, renderGroup = 1) => ({ name, renderGroup, packaging: 'loc', role: 'video', isLive: true, codec: 'avc1', bitrate: 1, framerate: 30 });
+  const index = (name: string, depends: (string | number)[], namespace?: string[]) => ({ name, depends, namespace,
+    packaging: 'mediatimeline', isLive: true, mimeType: 'application/json' });
+  const catalog = (tracks: object[], version: string | number = 'draft-02') => parseCatalogAuto(JSON.stringify({ version, tracks }), ['live']);
+  it('picks separate indexes, ignores an unselected broad index and resolves a single-track render group', () => {
+    const state = catalog([media('v'), media('a', 2), index('broad', ['v', 'a']), index('v-index', [1]), index('a-index', ['a'])]);
+    expect(pickTimeline(state, 'v', ['live'], ['live'])?.name).toBe('v-index');
+    expect(pickTimeline(state, 'a', ['live'], ['live'])?.name).toBe('a-index');
+    expect(pickTimeline(state, 'missing', ['live'], ['live'])).toBeUndefined();
+  });
+  it('counts resolved identities once and breaks ties in catalog order', () => {
+    const state = catalog([media('v'), media('a', 2), index('broad', ['v', 'a']), index('first', ['v', 'v', 1]), index('second', ['v'])]);
+    expect(pickTimeline(state, 'v', ['live'], ['live'])?.name).toBe('first');
+    state.tracks.reverse();
+    expect(pickTimeline(state, 'v', ['live'], ['live'])?.name).toBe('second');
+  });
+  it('skips a refused declaration before resolving it and picks the next narrowest', () => {
+    const state = catalog([media('v'), media('a', 2), index('broad', ['v', 'a']), index('narrow', ['v'])]);
+    state.tracks.push({ ...state.tracks.at(-1)!, name: 'templated', depends: ['v-%id%'] });
+    expect(() => pickTimeline(state, 'v', ['live'], ['live'])).toThrow('Unresolved or ambiguous dependency');
+    expect(pickTimeline(state, 'v', ['live'], ['live'], track => track.name === 'broad')?.name).toBe('broad');
+  });
+  it('shares a sole index and scopes older dependency names to the declaring namespace', () => {
+    const shared = catalog([media('v'), media('a'), index('shared', [1])]);
+    expect(pickTimeline(shared, 'v', ['live'], ['live'])).toBe(pickTimeline(shared, 'a', ['live'], ['live']));
+    const legacy = catalog([media('v'), { ...index('foreign', ['v']), namespace: 'other' }, index('local', ['v'])], '1');
+    expect(pickTimeline(legacy, 'v', ['live'], ['live'])?.name).toBe('local');
+    expect(pickTimeline(legacy, 'v', ['other'], ['live'])?.name).toBe('foreign');
   });
 });

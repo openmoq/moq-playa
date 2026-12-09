@@ -197,7 +197,11 @@ export async function locSeekFixture(draft: 14 | 16 | 18 | 22, audio = false, co
       if (videoReset) expect(videoReset).not.toHaveBeenCalled();
       if (audioReset) expect(audioReset).not.toHaveBeenCalled();
     };
-    return { draft, player, client, server, update, seeking, seeked, decoder, renderer, errors, destroy, unchanged, requests, fetches, fetchIds, outputs, audioOutputs, joins, wire, a, b,
+    let catalogObject = 0n;
+    return { updateCatalog: async (tracks: object[]) => {
+      await server.sendObject(stream, ++catalogObject, enc.encode(JSON.stringify({ generatedAt: Number(catalogObject), deltaUpdate: [{ op: 'update', tracks }] })));
+      await flush(512);
+    }, draft, player, client, server, update, seeking, seeked, decoder, renderer, errors, destroy, unchanged, requests, fetches, fetchIds, outputs, audioOutputs, joins, wire, a, b,
       publishHead: (name: string, value: { group: bigint; object: bigint }) => { published.set(name, { ...value }); },
       setClockHook: (hook: () => void) => { clockHook = hook; },
       setNow: (value: number) => { now = value; },
