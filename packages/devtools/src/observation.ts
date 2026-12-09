@@ -12,8 +12,12 @@ export function reportFact(values: Iterable<unknown>, clockId: string): Fact {
 }
 export function createRecorder(runId: string, clock: { id: string; now: () => number }, maxBytes: number,
   writers: Set<(fact: Fact) => void>, baseline: () => readonly Fact[]): DiagnosticRecorder {
+    // A recording runs from Record to Stop, so only its byte budget may evict:
+    // no age window, and no event count that could fill before the bytes do.
+    const unbounded = Number.MAX_SAFE_INTEGER;
     const trace = new TraceRecorder({ runId, clock: { clock_id: clock.id, clock_type: 'monotonic', now: () => clock.now() }, eventSchemas: [], title: 'Playa DevTools recording',
-      limits: { maxLogMessageChars: MAX_MESSAGE_BYTES, denseMaxBytes: Math.floor(maxBytes / 2), sparseMaxBytes: Math.floor(maxBytes / 4), metadataMaxBytes: Math.floor(maxBytes / 8) } });
+      limits: { maxLogMessageChars: MAX_MESSAGE_BYTES, denseMaxBytes: Math.floor(maxBytes / 2), sparseMaxBytes: Math.floor(maxBytes / 4), metadataMaxBytes: Math.floor(maxBytes / 8),
+        denseMaxAgeMs: unbounded, sparseMaxAgeMs: unbounded, denseMaxEvents: unbounded, sparseMaxEvents: unbounded } });
     const base = { error: noop, warn: noop, info: noop, debug: noop };
     const sparse = trace.logger(base), dense = trace.logger(base, { lane: 'dense' });
     const dropped = { dense: 0n, sparse: 0n };

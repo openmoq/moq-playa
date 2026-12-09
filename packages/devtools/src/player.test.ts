@@ -145,6 +145,33 @@ it('records sanitized live observations through the owned recorder hook and expo
   }finally{attached.owner.close();installed.dispose();registry.dispose();await h.close();}
 });
 
+it('keeps the first received object in a recording that runs for ten minutes',async()=>{
+  const h=await live(),registry=new DiagnosticRegistry();const clock={id:'record',value:5,now(){return this.value;}};
+  const installed=installPlayerDiagnostics(h.engine,{registry,exposure:'production',clock});
+  const attached=attach(registry,installed.source);
+  const request=(message:Record<string,unknown>)=>messages(attached.owner.request(encodeMessage({...common,target:attached.snapshot.target,...message} as Message)));
+  try{
+    const started=request({kind:'record.start',requestId:'record'}).find(m=>m.kind==='record.started');
+    if(!started||started.kind!=='record.started')throw new Error('recording did not start');
+    await h.send();
+    clock.value+=600_000;
+    request({kind:'record.stop',requestId:'stop',recordingId:started.recordingId,token:started.token});
+    const replies=request({kind:'record.export',requestId:'export',recordingId:started.recordingId,token:started.token});
+    let data='';let final=false;
+    for(let i=0;i<100;i++){
+      for(const reply of replies.splice(0))if(reply.kind==='export.chunk'){data+=reply.data;final=reply.final;}
+      if(final)break;
+      const raw=attached.owner.pull();if(raw!==null)replies.push(...messages([raw]));
+    }
+    expect(final).toBe(true);
+    const records=data.split('\x1e').map(part=>part.trim()).filter(Boolean).map(part=>JSON.parse(part));
+    const marker='[devtools_observation:v1] ';
+    const recorded:Fact[]=records.map(record=>record.data?.message).filter((m):m is string=>typeof m==='string'&&m.startsWith(marker)).map(m=>JSON.parse(m.slice(marker.length)));
+    expect(recorded.filter(fact=>fact.kind==='object')).toEqual([expect.objectContaining({trackAlias:'77',groupId:'9007199254740993',objectId:'0',payloadBytes:20})]);
+    expect(records.at(-1)).toMatchObject({name:'playa:trace_window',data:{capture_start:5,capture_end:600_005,earliest_retained:5,dense:{evicted:false},sparse:{evicted:false}}});
+  }finally{attached.owner.close();installed.dispose();registry.dispose();await h.close();}
+});
+
 it('observes actual video-frame callbacks only while attached and cancels them on detach',async()=>{
   vi.useFakeTimers();const engine=player(),registry=new DiagnosticRegistry();
   let callback:((now:number,metadata:{mediaTime:number;presentedFrames:number})=>void)|undefined;

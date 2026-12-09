@@ -123,8 +123,10 @@ Exports use the existing sequential qlog format and schema URIs. Sanitized
 facts appear as `[devtools_observation:v1]` loglevel messages, with a metadata
 baseline and declared encoding. Object/control observations use dense
 retention; metrics/state use sparse retention, so object traffic does not
-evict the low-rate state window. Retention and truncation are disclosed by
-the recorder. Query strings, userinfo, tokens, init bytes and media payloads
+evict the low-rate state window. A recording has no age window or event
+count: it keeps everything from its start until a lane's byte budget fills,
+then evicts that lane's oldest events. Retention and truncation are disclosed
+by the recorder. Query strings, userinfo, tokens, init bytes and media payloads
 are not copied into facts or recording data.
 
 The baseline contains session, request and track state, not earlier media
