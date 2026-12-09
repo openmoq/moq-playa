@@ -25,7 +25,8 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "NOTICE"
   ],
   "keywords": [
     "moq",
@@ -61,7 +62,8 @@
   },
   "scripts": {
     "build": "tsc && tsup",
-    "build:browser": "tsup"
+    "build:browser": "tsup",
+    "prepack": "node ../../scripts/copy-package-notice.mjs"
   },
   "typesVersions": {
     "*": {

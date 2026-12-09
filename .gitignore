@@ -16,3 +16,5 @@ packages/**/*.tgz
 .claude/
 reports/
 release/
+
+/packages/*/NOTICE

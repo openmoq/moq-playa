@@ -21,7 +21,8 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "NOTICE"
   ],
   "keywords": [
     "moq",
@@ -49,7 +50,8 @@
   },
   "scripts": {
     "build": "tsc && tsup",
-    "build:browser": "tsup"
+    "build:browser": "tsup",
+    "prepack": "node ../../scripts/copy-package-notice.mjs"
   },
   "dependencies": {
     "fast-json-patch": "^3.1.1"
