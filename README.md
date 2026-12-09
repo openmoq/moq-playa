@@ -190,8 +190,8 @@ await player.destroy();     // tear down connection and clean up
 
 // State
 player.state          // 'idle' | 'loading' | 'playing' | 'paused' | 'ended' | 'error'
-player.currentTime    // ms; sampled on access, including hidden/no-RAF reads
-player.duration       // known timeline duration in ms, otherwise undefined
+player.currentTime    // ms; media timeline with entries, otherwise playback time
+player.duration       // ms; catalog duration or last timeline PTS (including live), else undefined
 player.isLive         // planned selection at ready, then adopted video or audio is live; undefined before catalog acceptance
 player.seekable       // current timeline covers the selected media identities
 player.volume         // 0–1
@@ -249,6 +249,17 @@ are not identifiers. A change to `framerate` also triggers `levelschange`.
 
 Register event listeners before `load()` to observe startup events. The lifecycle,
 state and event lines above illustrate separate API calls, not a playback script.
+
+With an applicable timeline, `currentTime` uses the media timeline on both output
+paths, before and after a seek. `seek(ms)` takes that same media presentation axis;
+`seek(player.currentTime - 10_000)` requests ten seconds back when covered by the
+index. Without timeline entries, `currentTime` is playback time, not media time:
+element time on the element path, elapsed playing time on the frame path. Apps
+that need elapsed playing time should keep their own clock. The
+clock changes once entries exist and output can be mapped: a known placement on
+the element path, an indexed source anchor and a presented frame on the frame
+path. This change of origin can move the reported number backwards. Thereafter,
+unmapped frames hold the last media position, and pauses hold the value.
 
 On the built-in MSE and frame paths, `seek()` resolves after admission of bounded
 historical retrieval, not after output lands. `currentTime` holds the admitted
@@ -442,6 +453,8 @@ situation and recoverable in another.
 ---
 
 ## `@openmoq/player` MoqtPlayer API
+
+`playbackPositionMs` reports media timeline time on both output paths before and after a seek when mapped, and otherwise returns `null` for playback-time fallback.
 
 ```ts
 // Hooks run synchronously: return the intent to proceed, or null to cancel.

@@ -262,10 +262,14 @@ export class Player {
   get activeMediaType(): 'canvas' | 'video' | null { return this._activeMediaType; }
 
   /**
-   * Playback position in ms, sampled on access without waiting for an animation
-   * frame. An owned seek holds its target until media output establishes the
-   * new position. Other playback samples the active video or elapsed playback
-   * time while playing, retaining the last value otherwise.
+   * Position in milliseconds, sampled on access. With an applicable timeline,
+   * both output paths report media timeline time before and after a seek.
+   * Without timeline entries, this is playback time, not media time: element
+   * time or elapsed playing time. The clock changes at the first mappable
+   * output after entries arrive; different origins can make that change jump
+   * backwards. Unmapped output holds the last media position. Pauses hold it.
+   * Apps needing elapsed playing time should keep their own clock.
+   * An admitted seek holds its target until output establishes the position.
    */
   get currentTime(): number {
     if (this.presentationRetired) return this._currentTime;
@@ -309,7 +313,8 @@ export class Player {
    * Retains its last value after destroy; no further livechange events are emitted. */
   get isLive(): boolean | undefined { return this.readyLiveness ?? this._isLive; }
 
-  /** Stream duration in ms, or undefined for live. */
+  /** Catalog track duration, otherwise the last timeline entry's media PTS, in ms.
+   * Defined for live streams with timeline entries; undefined without either. */
   get duration(): number | undefined { return this._duration; }
 
   /** Whether the current timeline covers the selected media identities. */

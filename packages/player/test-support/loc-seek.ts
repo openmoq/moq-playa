@@ -11,6 +11,7 @@ import { videoInit, audioInit } from '../../locmaf/test-support/cmaf.js';
 const enc = new TextEncoder(), dec = new TextDecoder();
 
 export async function locSeekFixture(draft: 14 | 16 | 18 | 22, audio = false, coverAudio = true, options: {
+  createPlayer?: (config: MoqtPlayerConfig) => MoqtPlayer;
   reconnect?: () => MoqtConnection;
   playerConfig?: Partial<MoqtPlayerConfig>;
   catalogDocument?: unknown;
@@ -67,7 +68,7 @@ export async function locSeekFixture(draft: 14 | 16 | 18 | 22, audio = false, co
   const serverConnected = server.connect(b, draft < 18 ? { maxRequestId: varint(100n) } : {});
   void serverConnected.catch(error => errors.push(String(error)));
   let connections = 0;
-  const player = new MoqtPlayer({
+  const player = (options.createPlayer ?? (config => new MoqtPlayer(config)))({
     url: 'https://seek.example/moq', namespace: ['live', 'show'],
     ...(options.configuredDraft === null ? {} : { draftVersion: options.configuredDraft ?? draft }),
     ...(options.frameVideo || options.frameAudio || options.frameAlternative ? { locmafDecoding: 'frame' as const } : {}),

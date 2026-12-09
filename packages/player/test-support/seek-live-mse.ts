@@ -40,7 +40,7 @@ export function mdat(bytes: Uint8Array): Uint8Array {
 
 type WireFetch = { id: bigint; namespace: string[]; name: string; start: { group: bigint; object: bigint }; end: { group: bigint; object: bigint }; filter?: readonly bigint[] };
 // Real player + SDK/Session + format consumers. Native append and landing are controlled witnesses, not browser decoding.
-export async function fixture(draft: 18 | 22, live: boolean, indexed: readonly (readonly [number, readonly [number, number], number])[] = locations, options: {audio?: boolean; reconnect?: () => MoqtConnection; connectionTimeoutMs?:number; receiptClock?:boolean; startPaused?: boolean; playerConfig?: Partial<MoqtPlayerConfig>; buffers?: { min?: number; target?: number }; rateOutput?: Pick<MediaSourceLike, 'setPlaybackRate' | 'getBufferAheadUs'>} = {}) {
+export async function fixture(draft: 18 | 22, live: boolean, indexed: readonly (readonly [number, readonly [number, number], number])[] = locations, options: { createPlayer?: (config: MoqtPlayerConfig) => MoqtPlayer; audio?: boolean; reconnect?: () => MoqtConnection; connectionTimeoutMs?:number; receiptClock?:boolean; startPaused?: boolean; playerConfig?: Partial<MoqtPlayerConfig>; buffers?: { min?: number; target?: number }; rateOutput?: Pick<MediaSourceLike, 'setPlaybackRate' | 'getBufferAheadUs'>} = {}) {
   let now = 100_000;
   const { a, b } = createLoopback();
   const client = new MoqtConnection(draft, { terminatedAliasTtlMs: 50 }), server = new MoqtConnection(draft, { role: 'server' });
@@ -101,7 +101,7 @@ export async function fixture(draft: 18 | 22, live: boolean, indexed: readonly (
   server.onError = error => { errors.push(`peer: ${error.message}`); };
   const connected = server.connect(b); void connected.catch(error => { errors.push(String(error)); });
   let connections = 0;
-  const player = new MoqtPlayer({ ...options.playerConfig, url: 'https://seek-live.invalid/moq', namespace: ['live', 'show'], draftVersion: draft,
+  const player = (options.createPlayer ?? (config => new MoqtPlayer(config)))({ ...options.playerConfig, url: 'https://seek-live.invalid/moq', namespace: ['live', 'show'], draftVersion: draft,
     ...(options.receiptClock ? { clock: { now: () => now } } : {}),
     connectionTimeoutMs: options.connectionTimeoutMs ?? 10_000, disableAudio: !options.audio, catalogBootstrap: 'subscribe', locmafDecoding: 'mse', logLevel: 'none',
     createConnection: () => connections++ && options.reconnect ? options.reconnect() : client, createTransport: async () => a, createMediaSource: () => source,
