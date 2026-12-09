@@ -113,7 +113,14 @@ describe('baseline test-support overlay boundary', () => {
       await expect(checkTailTestGraph(original, beforeSupport)).rejects.toThrow(/Could not resolve[^\n]*program-switch-observer\.mjs/);
       const copied = await copyTailTestFiles(root, original, rows);
       expect(copied).toHaveLength(rows.length);
+      await expect(access(join(original, 'node_modules'))).rejects.toMatchObject({ code: 'ENOENT' });
       const graph = await checkTailTestGraph(original, rows);
+      // Declared third-party dependencies must be bundled from the installed checkout.
+      // Leaving these external breaks helper loading from an archive without node_modules.
+      for (const name of ['cml-iso-bmff', 'cml-utils']) {
+        expect(graph.inputs.some(path => path.includes(`/@svta/${name}/`))).toBe(true);
+      }
+      expect(graph.inputs.some(path => path.includes('/fast-json-patch/'))).toBe(true);
       expect(graph.pageLinked).toBe(true); expect(graph.runnerLinked).toBe(true);
       expect(graph.helperModulesLoaded).toHaveLength(6);
       expect(graph.inputs).toContain('packages/player/src/player.ts');

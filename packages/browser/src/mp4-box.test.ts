@@ -844,6 +844,7 @@ describe('rewriteFragmentDropSamples', () => {
     function buildFragment(opts: {
         sampleSizes: readonly number[];
         sampleDuration?: number;
+        dataOffset?: number;
     }): Uint8Array {
         const totalBytes = opts.sampleSizes.reduce((a, b) => a + b, 0);
         const sampleDuration = opts.sampleDuration ?? 3000;
@@ -855,8 +856,9 @@ describe('rewriteFragmentDropSamples', () => {
         ));
         // trun: sample_duration (0x000100) + sample_size (0x000200) = 0x000300
         const trunBody: Uint8Array[] = [u32(opts.sampleSizes.length)];
+        if (opts.dataOffset !== undefined) trunBody.push(u32(opts.dataOffset));
         for (const sz of opts.sampleSizes) trunBody.push(u32(sampleDuration), u32(sz));
-        const trunBox = fullBox('trun', 0, 0x000300, cat(...trunBody));
+        const trunBox = fullBox('trun', 0, 0x000300 | (opts.dataOffset === undefined ? 0 : 1), cat(...trunBody));
         const tfdt = fullBox('tfdt', 0, 0, u32(0));
         const trafBox = traf([tfhdBox, tfdt, trunBox]);
         const moofBox = moof([fullBox('mfhd', 0, 0, u32(1)), trafBox]);
@@ -1211,13 +1213,22 @@ describe('rewriteFragmentDropSamples', () => {
     const dropFirst = (s: TrunSample) => s.index === 0;
 
     it('keeps a box between the moof and the mdat', () => {
-        const seg = buildFragment({ sampleSizes: [10, 20, 30] });
-        const moofSize = boxSize(seg, 0);
-        const withGap = cat(seg.subarray(0, moofSize), box('free', new Uint8Array(4)), seg.subarray(moofSize));
+        const gap = box('free', new Uint8Array(4));
+        const placeholder = buildFragment({ sampleSizes: [10, 20, 30], dataOffset: 0 });
+        const moofSize = boxSize(placeholder, 0);
+        const seg = buildFragment({ sampleSizes: [10, 20, 30], dataOffset: moofSize + gap.length + 8 });
+        const withGap = cat(seg.subarray(0, moofSize), gap, seg.subarray(moofSize));
+        const trunAt = 24 + 8 + 20 + 16; // mfhd, traf header, tfhd, tfdt
+        expect(boxType(withGap, trunAt)).toBe('trun');
+        expect(new DataView(withGap.buffer).getInt32(trunAt + 16)).toBe(moofSize + gap.length + 8);
         const out = rewriteFragmentDropSamples(withGap, dropFirst);
         expect(out).not.toBeNull();
         expect(topLevelTypes(out!)).toEqual(['moof', 'free', 'mdat']);
         expect(totalMdatPayload(out!).byteLength).toBe(20 + 30);
+        const dataOffset = new DataView(out!.buffer, out!.byteOffset).getInt32(trunAt + 16);
+        expect(dataOffset).toBe(boxSize(out!, 0) + gap.length + 8);
+        expect([...out!.subarray(dataOffset, dataOffset + 20)]).toEqual(Array(20).fill(2));
+        expect([...out!.subarray(dataOffset + 20, dataOffset + 50)]).toEqual(Array(30).fill(3));
     });
 
     it('keeps the bytes of the mdat after the last declared sample', () => {
@@ -1591,18 +1602,65 @@ describe('segment range field parity', () => {
         expect(readSegmentTimeRanges(segment)).toEqual([{ startTime: 10n, endTime: 13n, sampleCount: 1 }]);
     });
 
-    it.each([2097152, 2097153, 2097154])('sums %i maximum durations exactly across the safe integer boundary', (count) => {
+    it.each([[2097152, false], [2097153, false], [2097154, false], [2097153, true]] as const)('sums %i maximum durations exactly (optional fields: %s)', (count, optional) => {
         // Fill one buffer instead of allocating millions of sample objects.
-        const run = new Uint8Array(16 + count * 4);
+        const stride = optional ? 16 : 4;
+        const records = optional ? 24 : 16;
+        const run = new Uint8Array(records + count * stride);
         const view = new DataView(run.buffer);
         view.setUint32(0, run.length);
         run.set(fourcc('trun'), 4);
-        view.setUint32(8, 0x100);
+        view.setUint32(8, optional ? 0xf05 : 0x100);
         view.setUint32(12, count);
-        for (let i = 0; i < count; i++) view.setUint32(16 + i * 4, 0xffffffff);
+        for (let i = 0; i < count; i++) view.setUint32(records + i * stride, 0xffffffff);
         const segment = moof([traf([tfhd({ trackId: 1 }), tfdtV0(0), run])]);
         expect(readSegmentTimeRanges(segment)).toEqual([
             { startTime: 0n, endTime: BigInt(count) * 0xffffffffn, sampleCount: count },
         ]);
+    });
+});
+
+describe('fragment parser boundaries', () => {
+    it.each([1, 2, 3, 4, 5, 6, 7])('rejects %i trailing bytes in either container', (length) => {
+        const children = [tfhd({ trackId: 1, defaultSampleDuration: 1 }), tfdtV0(0), trunNoPerSampleDuration(1)];
+        for (const segment of [
+            moof([traf(children), new Uint8Array(length)]),
+            moof([traf([...children, new Uint8Array(length)])]),
+        ]) {
+            const { spy, calls } = makeSpy();
+            expect(readSegmentTimeRanges(segment, undefined, spy)).toBeNull();
+            expect(calls.map(call => call.kind)).toContain('malformed-moof');
+        }
+    });
+
+    it('rejects a trun missing the size field even with a default duration', () => {
+        const segment = moof([traf([
+            tfhd({ trackId: 1, defaultSampleDuration: 1 }), tfdtV0(0),
+            fullBox('trun', 0, 0x200, u32(1)),
+        ])]);
+        const { spy, calls } = makeSpy();
+        expect(readSegmentTimeRanges(segment, undefined, spy)).toBeNull();
+        expect(calls.map(call => call.kind)).toContain('malformed-moof');
+    });
+
+    it.each(['traf', 'trun'])('refuses a %s parent overrun before calling the drop predicate', (type) => {
+        const run = trunNoPerSampleDuration(1);
+        const segment = cat(moof([traf([tfhd({ trackId: 1, defaultSampleDuration: 1 }), run])]), mdat(0));
+        const at = type === 'traf' ? 8 : 16 + tfhd({ trackId: 1, defaultSampleDuration: 1 }).length;
+        const view = new DataView(segment.buffer);
+        view.setUint32(at, view.getUint32(at) + 1);
+        let calls = 0;
+        expect(rewriteFragmentDropSamples(segment, () => { calls++; return true; })).toBeNull();
+        expect(calls).toBe(0);
+    });
+
+    it.each([100000, 100001])('applies the count-only rewriter cap at %i samples', (count) => {
+        const segment = cat(moof([traf([
+            tfhd({ trackId: 1, defaultSampleDuration: 1 }), trunNoPerSampleDuration(count),
+        ])]), mdat(0));
+        let calls = 0;
+        const output = rewriteFragmentDropSamples(segment, () => { calls++; return false; });
+        expect(output).toBeNull();
+        expect(calls).toBe(count === 100000 ? count : 0);
     });
 });
