@@ -35,6 +35,11 @@ export default defineConfig({
     // or: npx vite --host
     ...(process.env.VITE_HOST ? { host: process.env.VITE_HOST } : {}),
   },
+  // Pre-bundled dependencies use the same target as the build; the default
+  // dev target cannot lower the syntax some published dependencies ship.
+  optimizeDeps: {
+    esbuildOptions: { target: 'es2022' },
+  },
   resolve: {
     alias: {
       '@openmoq/transport/trace-recorder': resolve(__dirname, '../packages/transport/src/qlog/trace-recorder.ts'),
