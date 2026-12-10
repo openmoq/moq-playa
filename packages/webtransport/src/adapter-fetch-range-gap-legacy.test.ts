@@ -19,8 +19,7 @@ for (const draft of [18, 22] as const) {
         // FETCH_OK: EndOfTrack 0, End Location 2/9, Parameter Count 0.
         transport.bidi[0]!.push(bytes('18000400020900')); await flush(512);
         // Absolute range endpoint 2/3; then implicit next Object 2/4.
-        // Only draft18 carries Payload Length 0 on the range marker.
-        transport.openIncomingUni().push(bytes('0500' + flag + '0203' + (draft === 18 ? '00' : '') + '13000701aa'));
+        transport.openIncomingUni().push(bytes('0500' + flag + '0203' + '13000701aa'));
         await flush(512);
         expect(objects).toEqual([
           expect.objectContaining({ kind: 'gap', groupId: 2n, objectId: 3n, status }),

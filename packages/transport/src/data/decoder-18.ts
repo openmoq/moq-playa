@@ -498,14 +498,8 @@ export function decodeFetchObjectHeader18(
   if (rangeKind !== undefined) {
     const gd = readVi64(buf, pos); pos += gd.bytesRead;
     const od = readVi64(buf, pos); pos += od.bytesRead;
-    // Keep the established draft-18 framing separate from the draft-22
-    // marker-only form. Never guess the form from the following byte.
-    if (version === 18) {
-      const pl = readVi64(buf, pos); pos += pl.bytesRead;
-      if (pl.value !== 0n) {
-        throw new ProtocolViolationError(`End-of-Range marker has a non-zero payload length (${pl.value})`);
-      }
-    }
+    // The marker ends after the Object ID in every draft, as moxygen, LibMoQ and
+    // red5-moq-relay encode it.
     // Drafts 18 and 22 carry absolute IDs; draft 23 delta-codes them.
     const { groupId, objectId } = isDraft23(version)
       ? decodeEndOfRange23(gd.value, od.value, prior, isFirstObject, groupOrder)

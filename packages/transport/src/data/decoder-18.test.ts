@@ -440,7 +440,7 @@ describe('decodeFetchObject18 — subgroup modes', () => {
 
 describe('decodeFetchObject18 — End of Range markers', () => {
   it('decodes 0x8C End of Non-Existent Range', () => {
-    const buf = pack(0x8cn, 3n /*group*/, 9n /*object*/, 0n /*payloadLen*/);
+    const buf = pack(0x8cn, 3n /*group*/, 9n /*object*/);
     const { item, nextPrior } = decodeFetchObject18(buf, 0, undefined, true, 'ascending');
     const m = item as FetchEndOfRange;
     expect(m.nonExistent).toBe(true);
@@ -451,7 +451,7 @@ describe('decodeFetchObject18 — End of Range markers', () => {
   });
 
   it('decodes 0x10C End of Unknown Range (nonExistent=false)', () => {
-    const { item } = decodeFetchObject18(pack(0x10cn, 1n, 2n, 0n), 0, undefined, true, 'ascending');
+    const { item } = decodeFetchObject18(pack(0x10cn, 1n, 2n), 0, undefined, true, 'ascending');
     expect((item as FetchEndOfRange).nonExistent).toBe(false);
   });
 
@@ -459,7 +459,7 @@ describe('decodeFetchObject18 — End of Range markers', () => {
     // First a real object sets prior subgroup=0; then an EoR marker; then an
     // object with subgroup mode PRIOR must see subgroup=0 (the actual object).
     const first = decodeFetchObject18(pack(BigInt(FIRST), 10n, 5n, u8(3), 1n, raw(0x01)), 0, undefined, true, 'ascending');
-    const afterEor = decodeFetchObject18(pack(0x8cn, 12n, 0n, 0n), 0, first.nextPrior, false, 'ascending');
+    const afterEor = decodeFetchObject18(pack(0x8cn, 12n, 0n), 0, first.nextPrior, false, 'ascending');
     expect(afterEor.nextPrior.lastObjectSubgroupId).toBe(0n); // unchanged by the marker
     expect(afterEor.nextPrior.groupId).toBe(12n); // position from marker
     // Next object: subgroup mode PRIOR → uses the last actual object's subgroup (0).
@@ -469,7 +469,7 @@ describe('decodeFetchObject18 — End of Range markers', () => {
   });
 
   it('referencing prior subgroup after an EoR-only stream (no actual object) is a PROTOCOL_VIOLATION', () => {
-    const eor = decodeFetchObject18(pack(0x8cn, 1n, 2n, 0n), 0, undefined, true, 'ascending');
+    const eor = decodeFetchObject18(pack(0x8cn, 1n, 2n), 0, undefined, true, 'ascending');
     expect(() => decodeFetchObject18(pack(0x01n, 1n, raw(0x09)), 0, eor.nextPrior, false, 'ascending')).toThrow(/prior Subgroup ID/i);
   });
 });
@@ -484,9 +484,11 @@ describe('decodeFetchObject18 — invalid flags', () => {
 describe('decodeFetchObject18 — tightenings', () => {
   const prior: FetchObjectPrior18 = { groupId: 10n, objectId: 5n, lastObjectSubgroupId: 4n, lastObjectPriority: 3 };
 
-  it('rejects an End-of-Range marker with a non-zero payload length', () => {
-    const buf = pack(0x8cn, 1n, 2n, 1n /*payloadLen*/, raw(0xff));
-    expect(() => decodeFetchObject18(buf, 0, undefined, true, 'ascending')).toThrow(/non-zero payload/i);
+  it('an End-of-Range marker ends after its Object ID (no Payload Length)', () => {
+    const buf = pack(0x8cn, 1n, 2n, 0x00n /* next object's flags */);
+    const { item, bytesRead } = decodeFetchObject18(buf, 0, undefined, true, 'ascending');
+    expect(item).toMatchObject({ groupId: 1n, objectId: 2n, nonExistent: true });
+    expect(bytesRead).toBe(buf.length - 1);
   });
 
   it('PRIOR_PLUS_ONE subgroup overflow above 2^64-1 is a PROTOCOL_VIOLATION', () => {

@@ -229,10 +229,7 @@ describe('owner-local initial warm admission', () => {
     await prefix.send(0n);
     const pipe = h.b.uniOut.at(-1)!;
     // Absolute Locations 9/1 (DNE), 9/2 (Unknown), then normal Object 9/3.
-    // Draft 18 carries a zero Payload Length on each range; 22 omits it.
-    pipe.injectRead(Uint8Array.from(draft === 18
-      ? [0x80, 0x8c, 9, 1, 0, 0x81, 0x0c, 9, 2, 0]
-      : [0x80, 0x8c, 9, 1, 0x81, 0x0c, 9, 2]));
+    pipe.injectRead(Uint8Array.from([0x80, 0x8c, 9, 1, 0x81, 0x0c, 9, 2]));
     pipe.injectRead(Uint8Array.of(0x10, 128, 4, 0, 3, 255, 128));
     await prefix.fin();
     expect(push.mock.calls.some(([obj]) => obj.kind === 'data' && obj.objectId === 3n)).toBe(true);

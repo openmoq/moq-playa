@@ -270,13 +270,12 @@ function encodeFetch16(o: { groupId: bigint; subgroupId: bigint; objectId: bigin
   return out.slice(0, p);
 }
 
-/** draft-16 End-of-Range: flags, Group ID, Object ID, payload length (optionally non-zero, consumed and skipped). */
-function encodeRange16(nonExistent: boolean, groupId: bigint, objectId: bigint, skipped: Uint8Array): Uint8Array {
-  const out = new Uint8Array(32 + skipped.length);
+/** draft-16 End-of-Range: flags, Group ID, Object ID. */
+function encodeRange16(nonExistent: boolean, groupId: bigint, objectId: bigint): Uint8Array {
+  const out = new Uint8Array(32);
   let p = 0;
   p += writeVarint(nonExistent ? 0x8cn : 0x10cn, out, p);
   p += writeVarint(groupId, out, p); p += writeVarint(objectId, out, p);
-  p += writeVarint(BigInt(skipped.length), out, p); out.set(skipped, p); p += skipped.length;
   return out.slice(0, p);
 }
 
@@ -337,16 +336,16 @@ describe('object header parsers agree at every chunk boundary of valid streams',
     }), fcParams());
   });
 
-  it('draft-16 FETCH streams with End-of-Range markers, including a skipped non-zero marker payload', () => {
+  it('draft-16 FETCH streams with End-of-Range markers', () => {
     const item = fc.oneof(
       fc.record({ kind: fc.constant('object' as const), groupId: smallId, subgroupId: smallId, objectId: smallId,
         priority: priorityByte, extensions: fc.option(bytes(12), { nil: undefined }), payload: payloadBytes }),
-      fc.record({ kind: fc.constant('range' as const), nonExistent: fc.boolean(), groupId: smallId, objectId: smallId, skipped: bytes(6) }),
+      fc.record({ kind: fc.constant('range' as const), nonExistent: fc.boolean(), groupId: smallId, objectId: smallId }),
     );
     fc.assert(fc.property(fc.array(item, { minLength: 1, maxLength: 4 }), items => {
       let prior: FetchPriorContext | undefined, first = true;
       for (const it of items) {
-        const encoded = it.kind === 'object' ? encodeFetch16(it) : encodeRange16(it.nonExistent, it.groupId, it.objectId, it.skipped);
+        const encoded = it.kind === 'object' ? encodeFetch16(it) : encodeRange16(it.nonExistent, it.groupId, it.objectId);
         const priorNow = prior, firstNow = first;
         everyPrefix(encoded, prefix => agree('valid-fetch16', prefix, 0,
           () => fromFetch(decodeFetchObject(prefix, 0, priorNow, firstNow)),

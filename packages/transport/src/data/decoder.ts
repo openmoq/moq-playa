@@ -420,17 +420,17 @@ export function decodeFetchObjectHeader(
   pos += flagsBytes;
   validateFetchFlags(flags);
 
-  // End of Range markers (§10.4.4.2): Group ID and Object ID are present;
-  // Subgroup/Priority/Extensions are NOT. Object Payload Length is still present.
+  // End of Range markers (§10.4.4.2): only Group ID and Object ID follow the
+  // flags. The field diagram leaves Object Payload Length unbracketed, but
+  // moxygen, LibMoQ and red5-moq-relay all end the marker after the Object ID
+  // (the LibMoQ vectors fetch_eor_*.bin).
   if (isEndOfRangeFlags(flags)) {
     const { value: groupId, bytesRead: gidBytes } = readVarint(buf, pos);
     pos += gidBytes;
     const { value: objectId, bytesRead: oidBytes } = readVarint(buf, pos);
     pos += oidBytes;
-    const { value: payloadLength, bytesRead: plBytes } = readVarint(buf, pos);
-    pos += plBytes;
     return {
-      kind: 'range', flags, headerBytes: pos - offset, payloadLength, objectStatus: undefined,
+      kind: 'range', flags, headerBytes: pos - offset, payloadLength: varint(0), objectStatus: undefined,
       propertiesOffset: undefined, propertiesLength: 0,
       groupId, subgroupId: undefined, objectId, publisherPriority: undefined, isDatagram: false,
     };
@@ -600,15 +600,6 @@ export function decodeFetchObject(
   const numPayloadLen = Number(header.payloadLength);
 
   if (header.kind === 'range') {
-    // End of Range should have no payload - warn if non-zero but still consume it
-    if (numPayloadLen > 0) {
-      if (pos + numPayloadLen > buf.length) {
-        throw new RangeError(
-          `End of Range payload length ${numPayloadLen} exceeds remaining buffer (${buf.length - pos} bytes)`,
-        );
-      }
-      pos += numPayloadLen;
-    }
     const endOfRange: FetchEndOfRange = {
       flags: header.flags,
       groupId: header.groupId!,

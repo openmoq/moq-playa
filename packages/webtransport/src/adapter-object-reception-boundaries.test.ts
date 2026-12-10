@@ -71,7 +71,7 @@ function fetchItems(draft: Draft, items: readonly FetchItemSpec[]): Uint8Array[]
     }
     if (item.kind === 'status14') throw new Error('status Objects in FETCH are draft-14 only');
     if (draft === 16) {
-      if (item.kind === 'range') return varints(0x8cn, item.group, item.object, 0n);
+      if (item.kind === 'range') return varints(0x8cn, item.group, item.object);
       // GROUP|OBJECT|PRIORITY and an explicit Subgroup ID.
       return concat(varints(0x1fn, item.group, item.subgroup, item.object), Uint8Array.of(FETCH_PRIORITY), varints(BigInt(item.payload.length)), item.payload);
     }

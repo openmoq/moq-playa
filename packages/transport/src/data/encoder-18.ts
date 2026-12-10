@@ -282,8 +282,8 @@ const RANGE_FLAGS: Record<FetchRangeKind, number> = {
 /**
  * Encode an End-of-Range marker: Serialization Flags 0x8C (non-existent),
  * 0x10C (unknown), 0x20C (timed out, draft 22+) or 0x40C (gone, draft 23),
- * then Group ID and Object ID. Draft 18 retains its zero Payload Length field;
- * the draft-22 form omits it. Drafts 18 and 22 write absolute IDs; draft 23
+ * then Group ID and Object ID, with no Payload Length (as moxygen, LibMoQ and
+ * red5-moq-relay encode it). Drafts 18 and 22 write absolute IDs; draft 23
  * writes them relative to `prior` unless this is the stream's first entry
  * (§11.4.2.1). Position prior advances to the marker; field priors are unchanged.
  *
@@ -316,12 +316,11 @@ export function encodeFetchEndOfRange18(
       oField = objectId - prior.objectId - 1n;
     }
   }
-  const size = vi64EncodingLength(flags) + vi64EncodingLength(gField) + vi64EncodingLength(oField) + (version === 18 ? 1 : 0);
+  const size = vi64EncodingLength(flags) + vi64EncodingLength(gField) + vi64EncodingLength(oField);
   const buf = new Uint8Array(size);
   let p = writeVi64(flags, buf, 0);
   p += writeVi64(gField, buf, p);
-  p += writeVi64(oField, buf, p);
-  if (version === 18) writeVi64(0n, buf, p);
+  writeVi64(oField, buf, p);
   const nextPrior: FetchObjectPrior18 = {
     groupId, objectId,
     lastObjectSubgroupId: prior?.lastObjectSubgroupId,
