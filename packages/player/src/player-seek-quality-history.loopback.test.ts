@@ -20,12 +20,17 @@ interface Fetch { id: bigint; name: string; namespace: string[]; start: Location
 const inits = { video: buildInit({ trackId: 1, timescale: 1000, handler: 'vide' }), audio: buildInit({ trackId: 2, timescale: 1000, handler: 'soun' }) };
 const role = (name: string): Role => name === 'audio' ? 'audio' : 'video';
 const marker = (name: string) => name === 'old-video' ? 11 : name === 'new-video' ? 22 : 33;
-const timeline = [[4000, [3, 0], 0], [6000, [4, 0], 0], [8000, [4, 1], 0], [10000, [5, 0], 0], [3600000, [900, 0], 0]];
+type Index = readonly (readonly [number, readonly [number, number], number])[];
+const timeline: Index = [[4000, [3, 0], 0], [6000, [4, 0], 0], [8000, [4, 1], 0], [10000, [5, 0], 0], [3600000, [900, 0], 0]];
 
 // Real player, SDK and format consumers. Native terminals/position are controlled; this is not browser evidence.
 async function fixture(draft: 18 | 22, options: {
   authorization?: ConstructorParameters<typeof MoqtPlayer>[0]['authorization'];
-  timelineEntries?: readonly (readonly [number, readonly [number, number], number])[];
+  timelineEntries?: Index;
+  /** Audio's own index on a second timeline track; the first then names only the two video tracks. */
+  audioTimeline?: Index;
+  /** 'draft-02' lets a later catalog Object update a track's `depends`. */
+  catalogVersion?: string;
   timelineLive?: boolean;
   clock?: ConstructorParameters<typeof MoqtPlayer>[0]['clock'];
 } = {}) {
@@ -114,7 +119,7 @@ async function fixture(draft: 18 | 22, options: {
   };
   server.onSubscribe = (id, fields, name) => { subscriptions.push({ id, namespace: fields.map(field => dec.decode(field)), name: dec.decode(name) }); };
   server.onFetch = (id, message) => {
-    if (refuseTimelineJoin(server, id, message, subscriptions)) return;
+    if (refuseTimelineJoin(server, id, message, subscriptions) || refuseTimelineJoin(server, id, message, subscriptions, 'audio-timeline')) return;
     if (message.fetch.fetchType !== 1) throw new Error('This bounded fixture requires standalone published history');
     const request = message.fetch;
     fetches.push({ id, name: dec.decode(request.trackName), namespace: request.trackNamespace.map(field => dec.decode(field)),
@@ -177,10 +182,13 @@ async function fixture(draft: 18 | 22, options: {
       { name: 'audio', role: 'audio', altGroup: 21, bitrate: 64000, samplerate: 48000, channelConfig: '2', lang: 'en' }]
       .map(track => ({ ...track, packaging: 'locmaf', locmafVersion: '0.3', renderGroup: 1, isLive: true,
         codec: track.role === 'video' ? 'avc1.640028' : 'mp4a.40.2', initRef: track.role + '-init' }));
-    await publish('catalog', 100n, 0n, 0n, enc.encode(JSON.stringify({ version: '1', initDataList: (['video', 'audio'] as const).map(kind => ({ id: kind + '-init', type: 'inline', data: Buffer.from(inits[kind]).toString('base64') })),
-      tracks: [...tracks, { name: 'timeline', packaging: 'mediatimeline', isLive: options.timelineLive ?? true, mimeType: 'application/json', depends: ['old-video', 'new-video', 'audio'] }] })));
+    await publish('catalog', 100n, 0n, 0n, enc.encode(JSON.stringify({ version: options.catalogVersion ?? '1', initDataList: (['video', 'audio'] as const).map(kind => ({ id: kind + '-init', type: 'inline', data: Buffer.from(inits[kind]).toString('base64') })),
+      tracks: [...tracks, { name: 'timeline', packaging: 'mediatimeline', isLive: options.timelineLive ?? true, mimeType: 'application/json',
+        depends: ['old-video', 'new-video', ...(options.audioTimeline ? [] : ['audio'])] },
+        ...(options.audioTimeline ? [{ name: 'audio-timeline', packaging: 'mediatimeline', isLive: true, mimeType: 'application/json', depends: ['audio'] }] : [])] })));
     await acceptSub('old-video', 200n); await acceptSub('audio', 201n); await acceptSub('timeline', 300n);
     await publish('timeline', 300n, 0n, 0n, enc.encode(JSON.stringify(options.timelineEntries ?? timeline)));
+    if (options.audioTimeline) { await acceptSub('audio-timeline', 301n); await publish('audio-timeline', 301n, 0n, 0n, enc.encode(JSON.stringify(options.audioTimeline))); }
     await publish('old-video', 200n, 900n, 0n, payload('old-video', 900n, 0n, 3600000n));
     await publish('audio', 201n, 900n, 0n, payload('audio', 900n, 0n, 3600000n, 1250));
     const target0 = payload('new-video', 4n, 0n, 6000n), target1 = payload('new-video', 4n, 1n, 8000n);
@@ -819,6 +827,62 @@ describe.each([18, 22] as const)('whole-group historical quality preparation dra
       expect(f.seeked).toHaveBeenCalledOnce(); expect(f.leases).toContainEqual({ roles: ['video'], outcome: 'discard' });
       expect(f.errors).toEqual([]);
       await f.close(target);
+    } finally { await f.destroy(); }
+  });
+
+  it('pages the target by the video index when audio seeks with an index of its own', async () => {
+    // The audio index has no entry in Groups 4 and 5; the video index bounds the target at [5,0].
+    const f = await fixture(draft, { audioTimeline: [[4000, [3, 0], 0], [3600000, [900, 0], 0]] });
+    try {
+      const history = await f.landHistory();
+      expect(history.audio.end).toEqual({ group: 899n, object: 0n });
+      await f.player.selectVideoTrack(ref('new-video')); await flush(512);
+      const target = f.request('new-video', 4n, 0n);
+      expect(target.end).toEqual({ group: 5n, object: 1n });
+      await f.send(history.video, 4n, 0n, 6000n);
+      await f.open(target, { group: 5n, object: 0n });
+      await f.send(target, 4n, 0n, 6000n); await f.send(target, 4n, 1n, 8000n); await f.send(target, 5n, 0n, 10000n); await f.completeNative('video');
+      expect(f.player.selection.video?.name).toBe('new-video'); expect(f.switched).toHaveBeenCalledOnce();
+      expect(f.player.selection.audio?.name).toBe('audio'); expect(f.resources).toHaveLength(1); expect(f.errors).toEqual([]);
+      await f.close(target);
+    } finally { await f.destroy(); }
+  });
+
+  // The seek is admitted with video on `timeline`. A catalog update then trades the two indexes:
+  // `audio-timeline` names both video tracks and `timeline` names audio.
+  it.each(['before the switch is requested', 'while the target is preparing'] as const)(
+    'keeps the old rendition when the catalog moves both renditions to another index %s', async when => {
+    const f = await fixture(draft, { catalogVersion: 'draft-02', audioTimeline: timeline });
+    const rebind = () => f.publish('catalog', 100n, 0n, 1n, enc.encode(JSON.stringify({ generatedAt: 1, deltaUpdate: [{ op: 'update', tracks: [
+      { parentName: 'timeline', depends: ['audio'] }, { parentName: 'audio-timeline', depends: ['audio', 'old-video', 'new-video'] }] }] })));
+    const targets = () => f.fetches.filter(row => row.name === 'new-video');
+    try {
+      const history = await f.landHistory();
+      if (when === 'before the switch is requested') {
+        await rebind();
+        await expect(f.player.selectVideoTrack(ref('new-video'))).rejects.toThrow('Historical video renditions need a common media timeline');
+        await flush(512); expect(targets()).toEqual([]);
+        expect(f.errors).toEqual(['Track switch to "new-video" failed: Historical video renditions need a common media timeline']);
+        await f.send(history.video, 4n, 0n, 6000n);
+      } else {
+        await f.player.selectVideoTrack(ref('new-video')); await flush(512);
+        const target = f.request('new-video', 4n, 0n);
+        await rebind();
+        await f.send(history.video, 4n, 0n, 6000n);
+        await f.open(target, { group: 5n, object: 0n });
+        await f.send(target, 4n, 0n, 6000n); await f.send(target, 4n, 1n, 8000n); await f.send(target, 5n, 0n, 10000n);
+        // The prepared target is not committed on a record video is no longer bound to.
+        expect(f.errors).toEqual(['Track switch to "new-video" failed: Historical rendition no longer has a covered future group join']);
+        expect(targets()).toHaveLength(1); expect(f.fetchCancel.mock.calls.map(([id]) => id)).toEqual([target.id]);
+      }
+      // The seek goes on with its admitted requests and output.
+      await f.completeNative('video');
+      expect(f.player.selection.video?.name).toBe('old-video'); expect(f.switched).not.toHaveBeenCalled();
+      expect(f.appends.filter(row => row.owner === history.resource.resource && row.role === 'video'))
+        .toEqual([4, 6].map(start => expect.objectContaining({ name: 'old-video', start, completed: true, discarded: false })));
+      expect(f.fetchCancel.mock.calls.some(([id]) => id === history.video.id || id === history.audio.id)).toBe(false);
+      expect(f.resources).toHaveLength(1); expect(history.resource.cancel).not.toHaveBeenCalled(); expect(f.leases).toEqual([]);
+      f.advance(6.375); expect(f.player.playbackPositionMs).toBe(6375); expect(f.player.state).toBe('playing');
     } finally { await f.destroy(); }
   });
 });

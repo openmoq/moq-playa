@@ -13,7 +13,8 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 async function settle() { for (let i = 0; i < 32; i++) await Promise.resolve(); }
-function fixture(audio = false, autoAccept = true) {
+const shared = { location: { groupId: 3n, objectId: 0n }, mediaPts: 4000 };
+function fixture(audio = false, autoAccept = true, audioIndex = shared) {
   const epoch = {}, nativeId = {}, position = deferred<MediaSeekSample>();
   let current = true, nativeCurrent = true, appendObserver: MediaAppendObserver | null = null;
   const roles = audio ? ['video', 'audio'] as const : ['video'] as const;
@@ -42,7 +43,7 @@ function fixture(audio = false, autoAccept = true) {
   const adopt = vi.fn((owned: { resource: MediaSeekResource; assembler: CmafAssemblerLike }) => { playerOwned = owned; });
   type Options = ConstructorParameters<typeof MseSeekPlayback>[0];
   const options: { -readonly [K in keyof Options]: Options[K] } = { epoch, source, liveAssembler: live, createAssembler: create, tracks,
-    location: { groupId: 3n, objectId: 0n }, mediaPts: 4000, timestampRounding: 'floor' as const, targetMs: 5000,
+    index: new Map(tracks.map(track => [track.role, track.role === 'audio' ? audioIndex : shared])), timestampRounding: 'floor' as const, targetMs: 5000,
     maxObjects: 500, maxBytes: 8 * 1024 * 1024, preparationTimeoutMs: 1000, playing: true,
     isCurrent: () => current, beforeResourceChange: vi.fn(), adopt, onSegment: vi.fn(), onPosition: adopted,
     onPageDrained: drained,
@@ -69,8 +70,8 @@ function fixture(audio = false, autoAccept = true) {
   cleanups.push(() => {
     cancelAttempt(); playerOwned?.resource.cancel(); playerOwned?.assembler.destroy(); live.destroy();
   });
-  const object = (role: 'video' | 'audio', raw = 4000n, id = 0n): MoqtObject => ({ kind: 'data',
-    trackAlias: varint(0), groupId: varint(3), subgroupId: varint(0), objectId: varint(id), publisherPriority: 128,
+  const object = (role: 'video' | 'audio', raw = 4000n, id = 0n, group = 3): MoqtObject => ({ kind: 'data',
+    trackAlias: varint(0), groupId: varint(group), subgroupId: varint(0), objectId: varint(id), publisherPriority: 128,
     payload: buildChunk({ trackId: role === 'video' ? 1 : 2, bmdt: raw,
       samples: [{ duration: 2000, size: 4, flags: SYNC_FLAGS }], mdat: Uint8Array.of(1, 2, 3, 4) }) });
   const land = () => { position.resolve({ epoch, resource: nativeId, currentTime: 5.001, buffered: { start: 4, end: 6 } }); };
@@ -79,6 +80,25 @@ function fixture(audio = false, autoAccept = true) {
 }
 
 describe('owned historical MSE media', () => {
+  // Audio's own entry: 4500 ms at [7,0]; video's stays 4000 ms at [3,0].
+  const own = { location: { groupId: 7n, objectId: 0n }, mediaPts: 4500 };
+  it('checks each role\'s first sample against its own entry when the roles are on different indexes', async () => {
+    const f = fixture(true, true, own); f.startPages();
+    await f.receivers.get('video')!.onObject(f.object('video'));
+    await f.receivers.get('audio')!.onObject(f.object('audio', 4500n, 0n, 7));
+    expect(f.begin).toHaveBeenCalledOnce(); expect(f.failed).not.toHaveBeenCalled();
+    const other = fixture(true, true, own); other.startPages();
+    await other.receivers.get('video')!.onObject(other.object('video'));
+    // 4000 ms is the video entry's time, not the audio entry's.
+    await expect(other.receivers.get('audio')!.onObject(other.object('audio', 4000n, 0n, 7))).rejects.toThrow(/does not match its media timeline index/);
+    expect(other.begin).not.toHaveBeenCalled(); expect(other.failed).toHaveBeenCalledOnce();
+  });
+
+  it('refuses a target before either role\'s own entry', () => {
+    expect(() => fixture(true, true, { ...own, mediaPts: 5001 })).toThrow(RangeError);
+    expect(() => fixture(true, true, { ...own, mediaPts: 5000 })).not.toThrow();
+  });
+
   it('releases bounded receive credit when accepted video precedes the audio FETCH body', async () => {
     const f = fixture(true); f.startPages();
     let released = false;

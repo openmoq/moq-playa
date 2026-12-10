@@ -43,7 +43,7 @@ function fixture(audio = false, autoAccept = true) {
   const adopt = vi.fn((owned: { resource: MediaSeekResource; assembler: CmafAssemblerLike }) => { playerOwned = owned; });
   type Options = ConstructorParameters<typeof MseSeekPlayback>[0];
   const options: { -readonly [K in keyof Options]: Options[K] } = { epoch, source, liveAssembler: live, createAssembler: create, tracks,
-    location: { groupId: 3n, objectId: 0n }, mediaPts: 4000, timestampRounding: 'floor' as const, targetMs: 5000,
+    index: new Map(tracks.map(track => [track.role, { location: { groupId: 3n, objectId: 0n }, mediaPts: 4000 }])), timestampRounding: 'floor' as const, targetMs: 5000,
     maxObjects: 500, maxBytes: 8 * 1024 * 1024, preparationTimeoutMs: 1000, playing: true,
     isCurrent: () => current, beforeResourceChange: vi.fn(), adopt, onSegment: vi.fn(), onPosition: adopted,
     onPageDrained: drained,

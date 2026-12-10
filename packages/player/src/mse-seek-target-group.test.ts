@@ -53,7 +53,7 @@ async function fixture(draft: 18 | 22, packaging: 'locmaf' | 'cmaf' = 'locmaf', 
     assembler = new CmafAssembler({ ...cb, onSegment: (role, bytes, name, group, inputs, key) => cb.onSegment(role,
       corruptEmission && group === 5n ? chunk(5500n, 0, 125, SYNC_FLAGS) : bytes, name, group, inputs, key) }); return assembler;
   }, tracks,
-    location: { groupId: 3n, objectId: 0n }, mediaPts: 4000, timestampRounding: 'floor', targetMs: 5000,
+    index: new Map(tracks.map(track => [track.role, { location: { groupId: 3n, objectId: 0n }, mediaPts: 4000 }])), timestampRounding: 'floor', targetMs: 5000,
     maxObjects: limits.maxObjects, maxBytes: limits.maxBytes, preparationTimeoutMs: 1000, playing: false, isCurrent: checks,
     beforeResourceChange: vi.fn(), adopt: vi.fn(), onSegment: vi.fn(), onPosition: positions,
     onPageDrained: vi.fn(), onPageError: failures, onError: failures, onDiscard: discarded });

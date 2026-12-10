@@ -385,6 +385,7 @@
     "packages/player/src/player-locmaf-gap-nal-length.loopback.test.ts",
     "packages/player/src/player-locmaf-gap-recovery.loopback.test.ts",
     "packages/player/src/player-seek-boundary.loopback.test.ts",
+    "packages/player/src/player-seek-cmaf-per-track.loopback.test.ts",
     "packages/player/src/player-seek-frame-quality.loopback.test.ts",
     "packages/player/src/player-seek-live.loopback.test.ts",
     "packages/player/src/player-seek-loc-legacy.loopback.test.ts",

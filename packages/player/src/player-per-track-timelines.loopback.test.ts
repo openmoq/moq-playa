@@ -54,13 +54,13 @@ describe.each([18, 22] as const)('per-track timelines draft %s', draft => {
     } finally { await f.close(); }
   });
 
-  it('control: tracks played through MSE still need one shared index to seek', async () => {
+  it('seeks tracks played through MSE with each role\'s own index', async () => {
     const f = await mseFixture(draft, false, undefined, { audio: true, audioTimeline: true });
     try {
       expect(f.subscriptions.map(sub => sub.name)).toEqual(['catalog', 'video', 'audio', 'timeline', 'audio-timeline']);
-      expect(f.player.duration).toBe(6000); expect(f.player.seekable).toBe(false);
-      await expect(f.player.seek(5000)).rejects.toThrow('Cannot seek: audio track "audio" is not covered by the media timeline');
-      expect(f.fetches).toEqual([]); expect(f.errors).toEqual([]);
+      expect(f.player.duration).toBe(6000); expect(f.player.seekable).toBe(true);
+      await f.player.seek(5000); await flush(256);
+      expect(f.fetches.map(fetch => fetch.name)).toEqual(['video', 'audio']); expect(f.errors).toEqual([]);
     } finally { await f.destroy(); }
   });
 

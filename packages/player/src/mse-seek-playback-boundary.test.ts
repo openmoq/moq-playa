@@ -39,7 +39,7 @@ async function fixture(scale = 12288, offset = 0, packaging: 'cmaf' | 'locmaf' =
   const actor = new MseSeekPlayback({ epoch, source, liveAssembler: previous,
     createAssembler: callbacks => { owned = new CmafAssembler(callbacks); return owned; },
     tracks: [{ role: 'video', namespace: ['show'], name: 'old', sourceKey: 'old', codec: 'avc1.640028', init, packaging }],
-    location: { groupId: 3n, objectId: 0n }, mediaPts: 4000, timestampRounding: 'floor', targetMs: 5000,
+    index: new Map([['video', { location: { groupId: 3n, objectId: 0n }, mediaPts: 4000 }]]), timestampRounding: 'floor', targetMs: 5000,
     maxObjects: 10, maxBytes: 8192, preparationTimeoutMs: 1000, playing: false, isCurrent: () => current,
     beforeResourceChange: vi.fn(), adopt: vi.fn(), onSegment: vi.fn(), onDiscard, onPosition, onPageDrained: vi.fn(), onPageError, onError });
   cleanups.push(() => { actor.cancel(); resource.cancel(); owned?.destroy(); previous.destroy(); });

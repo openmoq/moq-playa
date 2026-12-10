@@ -46,7 +46,7 @@ async function fixture(draft: 18 | 22, far = false, policy: { maxObjects?: numbe
   const playback = new MseSeekPlayback({ epoch, source, liveAssembler: live,
     createAssembler: callbacks => { assembler = new CmafAssembler(callbacks); return assembler; },
     tracks: [{ role: 'video', name: 'v', namespace: ['one/slash', 'field'], sourceKey: 'video', codec: 'avc1.640028', init, packaging: 'locmaf' }],
-    location: { groupId: 3n, objectId: 0n }, mediaPts: 4000, timestampRounding: 'floor', targetMs: 5000,
+    index: new Map([['video', { location: { groupId: 3n, objectId: 0n }, mediaPts: 4000 }]]), timestampRounding: 'floor', targetMs: 5000,
     maxObjects: policy.maxObjects ?? 10, maxBytes: policy.maxBytes ?? 8192, preparationTimeoutMs: 1000, playing: false, isCurrent: () => current,
     beforeResourceChange: vi.fn(), adopt: vi.fn(), onSegment: vi.fn(), onPosition: adopted,
     onPageDrained: drained, onPageError: failed, onError: failed });

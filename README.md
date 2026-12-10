@@ -193,7 +193,7 @@ player.state          // 'idle' | 'loading' | 'playing' | 'paused' | 'ended' | '
 player.currentTime    // ms; media timeline with entries, otherwise playback time
 player.duration       // ms; catalog duration or last timeline PTS (including live), else undefined
 player.isLive         // planned selection at ready, then adopted video or audio is live; undefined before catalog acceptance
-player.seekable       // current timeline covers the selected media identities
+player.seekable       // each selected track's media timeline is loaded and covers it
 player.volume         // 0–1
 player.muted          // boolean
 player.levels         // available video quality levels
@@ -255,6 +255,16 @@ With an applicable timeline, `currentTime` reports media time on both paths;
 is available, even indefinitely for an empty or broken index. A mapped value can
 jump, including backwards, because clock origins differ.
 
+A catalog can give several tracks one media timeline or each track its own
+(MSF-02 §7). Each selected track uses the timeline that names it in `depends`;
+when more than one does, the one naming the fewest tracks, then the first in the
+catalog. `seek(ms)` finds the target in each selected track's own timeline and
+retrieves that track from its own Location, so video and audio need not share
+Group boundaries. Timelines of tracks played together are taken to count the same
+media time; the player does not verify it. `duration` and the mapped live
+`currentTime` follow the video track's timeline; without a selected video track,
+`duration` follows the audio track's.
+
 Without an applicable timeline, LOC video reports playback time: 1× elapsed
 eligible playing time after the first drawn frame, held during pause and detected
 stalls. Hidden reads return this estimate, not proof that frames drew. Audio-only
@@ -275,7 +285,7 @@ output. LOC mapping is relative to the indexed sample; the MSF timestamp roundin
 limits nominal content precision to approximately 1 ms, not universal browser
 landing accuracy or capture-clock synchronization.
 
-`seekable` describes timeline coverage; custom outputs must also supply owned seek
+`seekable` reports that every selected track's own timeline is loaded and covers it; custom outputs must also supply owned seek
 capabilities (`beginSeek` for MSE, `createFrameOutput` for frame playback). Unsupported
 capabilities or unproven mappings refuse the request. The legacy fallback for other
 output configurations updates subscription filters in place and emits `seeked`

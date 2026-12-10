@@ -253,7 +253,7 @@ function fixture(audio = false, autoAppend = true, packaging: 'locmaf' | 'cmaf' 
   let owned: { resource: MediaSeekResource; assembler: CmafAssemblerLike } | null = null;
   type Options = ConstructorParameters<typeof MseSeekPlayback>[0];
   const options: { -readonly [K in keyof Options]: Options[K] } = { epoch, source, liveAssembler: live, createAssembler: create, tracks,
-    location: { groupId: 3n, objectId: indexed.objectId }, mediaPts: indexed.mediaPts, timestampRounding: 'floor', targetMs: indexed.targetMs,
+    index: new Map(tracks.map(track => [track.role, { location: { groupId: 3n, objectId: indexed.objectId }, mediaPts: indexed.mediaPts }])), timestampRounding: 'floor', targetMs: indexed.targetMs,
     maxObjects: 10, maxBytes: 8192, preparationTimeoutMs: 1000, playing: false, isCurrent: () => current,
     beforeResourceChange: vi.fn(), adopt: value => { owned = value; adopted(value); }, onSegment: vi.fn(), onDiscard: vi.fn(),
     onPosition: positioned, onPageDrained: drained, onPageError: pageError, onError: failed, onSubmitted: vi.fn(),
