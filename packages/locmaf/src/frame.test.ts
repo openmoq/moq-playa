@@ -133,6 +133,23 @@ describe('codecDescriptionFromInit (section 16, codec configuration from the CMA
         expect(Array.from(codecDescriptionFromInit(audioInit())!)).toEqual([0x12, 0x10]);
     });
 
+    it.each([
+        [1, 1, 28], // ISO AudioSampleEntryV1
+        [0, 1, 44], // QuickTime v1
+        [0, 2, 64], // QuickTime v2
+        [0, 0, 28],
+        [0, 3, 28], // Existing unknown-version fallback
+        [1, 0, 28],
+        [1, 2, 28], // No QuickTime extension in stsd v1
+        [1, 3, 28],
+    ])('reads audio esds in stsd v%i, entry v%i at offset %i', (stsdVersion, audioEntryVersion, audioFieldsLength) => {
+        for (const encryption of [undefined, { scheme: 'cenc', perSampleIvSize: 8 }]) {
+            const init = buildInit({ trackId: 2, timescale: 48000, handler: 'soun',
+                stsdVersion, audioEntryVersion, audioFieldsLength, encryption });
+            expect(codecDescriptionFromInit(init)).toEqual(Uint8Array.of(0x12, 0x10));
+        }
+    });
+
     it('returns null for a Header without a sample entry', () => {
         expect(codecDescriptionFromInit(buildInit({ trackId: 1, timescale: 90000, handler: 'vide', emptyStsd: true }))).toBeNull();
     });

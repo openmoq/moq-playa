@@ -75,6 +75,26 @@ describe('parseLocmafTrackContext', () => {
         expect(enca).toMatchObject({ isProtected: true, perSampleIvSize: 16, sampleEntryType: 'enca', codecFourcc: 'mp4a' });
     });
 
+    it.each([
+        [1, 1, 28], // ISO AudioSampleEntryV1
+        [0, 1, 44], // QuickTime v1
+        [0, 2, 64], // QuickTime v2
+        [0, 0, 28],
+        [0, 3, 28], // Existing unknown-version fallback
+        [1, 0, 28],
+        [1, 2, 28], // No QuickTime extension in stsd v1
+        [1, 3, 28],
+    ])('reads audio sinf in stsd v%i, entry v%i at offset %i', (stsdVersion, audioEntryVersion, audioFieldsLength) => {
+        const kid = Uint8Array.from({ length: 16 }, (_, i) => i + 1);
+        const init = buildInit({ trackId: 2, timescale: 48000, handler: 'soun',
+            stsdVersion, audioEntryVersion, audioFieldsLength,
+            encryption: { scheme: 'cenc', perSampleIvSize: 8, kid } });
+        expect(parseLocmafTrackContext(init)).toMatchObject({
+            sampleEntryType: 'enca', codecFourcc: 'mp4a', schemeType: 'cenc',
+            isProtected: true, perSampleIvSize: 8, defaultKid: kid,
+        });
+    });
+
     it('rejects a schm too short for its fields (section 13)', () => {
         const init = buildInit({
             trackId: 1, timescale: 90000, handler: 'vide', encryption: { scheme: 'cenc', perSampleIvSize: 8 },

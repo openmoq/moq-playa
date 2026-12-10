@@ -161,7 +161,7 @@ export function parseLocmafTrackContext(init: Uint8Array, budget?: LocmafReadBud
     let defaultKid: Uint8Array | null = null;
     let constantIv: Uint8Array | null = null;
     let schemeType: string | null = null;
-    const fixed = entry === undefined ? undefined : protectedEntryFieldsLength(init, entry);
+    const fixed = entry === undefined ? undefined : protectedEntryFieldsLength(init, entry, init[stsd!.contentStart]!);
     if (entry !== undefined && fixed !== undefined) {
         const sinf = childBoxes(init, entry.contentStart + fixed, entry.end, '13', budget).find((b) => b.type === 'sinf');
         if (sinf !== undefined) {
@@ -221,12 +221,15 @@ export function parseLocmafTrackContext(init: Uint8Array, budget?: LocmafReadBud
  * entry (encv: VisualSampleEntry, enca: AudioSampleEntry including the
  * QuickTime v1/v2 extensions), or undefined for any other entry.
  */
-function protectedEntryFieldsLength(buf: Uint8Array, entry: IsoBoxHeader): number | undefined {
+function protectedEntryFieldsLength(buf: Uint8Array, entry: IsoBoxHeader, stsdVersion: number): number | undefined {
     if (entry.type === 'encv') return 78;
     if (entry.type !== 'enca') return undefined;
     if (entry.end - entry.contentStart < 28) {
         throw new LocmafFormatError('13', entry.start, 'enca sample entry too short');
     }
+    // ISO/IEC 14496-12, 12.2.3: AudioSampleEntry/AudioSampleEntryV1 have 28 fixed bytes.
+    // In stsd v1, keep that fallback for unknown entry versions too.
+    if (stsdVersion === 1) return 28;
     const version = viewOf(buf).getUint16(entry.contentStart + 8);
     return version === 1 ? 44 : version === 2 ? 64 : 28;
 }

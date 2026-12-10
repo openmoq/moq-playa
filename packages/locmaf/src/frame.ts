@@ -138,12 +138,15 @@ export function ticksToMicros(ticks: bigint, timescale: number): bigint {
  * QuickTime v1/v2 extensions), undefined for an entry this module does not
  * know how to walk.
  */
-function sampleEntryFieldsLength(buf: Uint8Array, entry: IsoBoxHeader, handler: string): number | undefined {
+function sampleEntryFieldsLength(buf: Uint8Array, entry: IsoBoxHeader, handler: string, stsdVersion: number): number | undefined {
     const video = handler === 'vide' || entry.type === 'encv';
     const audio = handler === 'soun' || entry.type === 'enca';
     if (video) return 78;
     if (!audio) return undefined;
     if (entry.end - entry.contentStart < 28) return undefined;
+    // ISO/IEC 14496-12, 12.2.3: AudioSampleEntry/AudioSampleEntryV1 have 28 fixed bytes.
+    // In stsd v1, keep that fallback for unknown entry versions too.
+    if (stsdVersion === 1) return 28;
     const version = viewOf(buf).getUint16(entry.contentStart + 8);
     return version === 1 ? 44 : version === 2 ? 64 : 28;
 }
@@ -183,7 +186,7 @@ export function codecDescriptionFromInit(init: Uint8Array, budget?: LocmafReadBu
     if (stsd === undefined || stsd.end - stsd.contentStart < 8 || view.getUint32(stsd.contentStart + 4) === 0) return null;
     const entry = childBoxes(init, stsd.contentStart + 8, stsd.end, SECTION, budget)[0];
     if (entry === undefined) return null;
-    const fixed = sampleEntryFieldsLength(init, entry, handler);
+    const fixed = sampleEntryFieldsLength(init, entry, handler, init[stsd.contentStart]!);
     if (fixed === undefined || entry.contentStart + fixed > entry.end) return null;
 
     for (const child of childBoxes(init, entry.contentStart + fixed, entry.end, SECTION, budget)) {
