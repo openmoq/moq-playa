@@ -20,6 +20,7 @@ interface PendingAppend {
   readonly token: object;
   readonly endTimeSeconds: number;
   readonly coversTarget: boolean;
+  readonly coveredFromSeconds?: number;
   readonly resolve: () => void;
   readonly reject: (error: Error) => void;
   appended: boolean;
@@ -27,6 +28,8 @@ interface PendingAppend {
 interface RoleState {
   frontier: MseSeekSubmissionFrontier;
   covered: boolean;
+  /** Set when this role's first covering media starts after the target. */
+  coveredFromSeconds?: number | undefined;
   preCoverageBytes: number;
   ended: boolean;
   pending: PendingAppend | null;
@@ -90,7 +93,8 @@ export class MseSeekOutput {
 
   /** One outstanding input per FETCH; callers must await credit before reading its next Object. */
   append(role: Role, bytes: Uint8Array, name: string, group: bigint, sourceKey: string,
-      evidence: { readonly endTimeSeconds: number; readonly coversTarget: boolean }, token?: object, submission?: Submission): Promise<void> {
+      evidence: { readonly endTimeSeconds: number; readonly coversTarget: boolean; readonly coveredFromSeconds?: number },
+      token?: object, submission?: Submission): Promise<void> {
     if (!this.current()) { this.cancel(); return Promise.reject(this.aborted()); }
     const state = this.roles.get(role);
     if (state?.suspension) return Promise.reject(new Error('Seek media role is suspended'));
@@ -265,6 +269,7 @@ export class MseSeekOutput {
         this.fail(new Error(`Seek append ${observation.state}: ${observation.reason}`)); return;
       }
       pending.appended = true;
+      if (!state.covered && pending.coversTarget) state.coveredFromSeconds = pending.coveredFromSeconds;
       state.covered ||= pending.coversTarget;
       if (state.covered) state.preCoverageBytes = 0;
       const suspension = state.suspension;
@@ -279,7 +284,10 @@ export class MseSeekOutput {
     if (this.positioning || ![...this.roles.values()].every(state => state.covered)) return;
     this.positioning = true;
     let work: Promise<MediaSeekSample>;
-    try { work = this.options.resource.position(this.options.targetMs / 1000); }
+    // A role whose media begins just after the target has nothing buffered at it.
+    const time = Math.max(this.options.targetMs / 1000,
+      ...[...this.roles.values()].map(state => state.coveredFromSeconds ?? 0));
+    try { work = this.options.resource.position(time); }
     catch (error) { this.fail(error); return; }
     void Promise.resolve(work).then(sample => {
       if (!this.current()) { this.cancel(); return; }

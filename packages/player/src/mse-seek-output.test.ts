@@ -76,6 +76,18 @@ describe('MSE output owned by a seek', () => {
     expect(f.failed).not.toHaveBeenCalled(); f.output.cancel();
   });
 
+  it('positions on the first frame when coverage starts just after the requested time', async () => {
+    const f = fixture(['video', 'audio']);
+    const video = f.output.append('video', Uint8Array.of(1), 'video', 3n, 'video',
+      { endTimeSeconds: 6, coversTarget: true, coveredFromSeconds: 5.000333 });
+    f.terminal(0); await video;
+    const audio = f.append('audio'); f.terminal(1); await audio;
+    // Nothing is buffered at 5.000 for video, so the playhead goes to where its media begins.
+    expect(f.resource.position).toHaveBeenCalledExactlyOnceWith(5.000333);
+    f.land(); await settle();
+    expect(f.failed).not.toHaveBeenCalled(); f.output.cancel();
+  });
+
   it('requires every selected role to append target coverage, rather than borrowing video readiness for audio', async () => {
     const f = fixture(['video', 'audio']);
     const video = f.append('video'); f.terminal(0); await video;

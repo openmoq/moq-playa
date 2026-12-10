@@ -277,12 +277,19 @@ export class SeekCmafInput {
   }
 }
 
-/** Coverage is measured on emitted presentation time. Without a target, observe ends only. */
-export function seekChunkCoverage(bytes: Uint8Array, context: LocmafTrackContext, targetMs?: number, retainMinimum = false) {
+/**
+ * Coverage is measured on emitted presentation time. Without a target, observe ends only.
+ *
+ * A media timeline lists times in whole milliseconds, rounded down, so the frame
+ * listed at a seek target may start up to 1 ms after it. With `listedTarget` that
+ * frame covers the target, and `coveredFromSeconds` says where its media begins.
+ */
+export function seekChunkCoverage(bytes: Uint8Array, context: LocmafTrackContext, targetMs?: number, retainMinimum = false,
+    listedTarget = false) {
   const reads = readCmafObjectSamples(bytes, context);
   if (reads === null) throw new Error('Seek assembler emitted incomplete media');
   const targetUs = targetMs === undefined ? undefined : targetMs * 1000;
-  let endTimeSeconds = -Infinity, coversTarget = false, maxPresentationEndTicks: bigint | null = null;
+  let endTimeSeconds = -Infinity, coversExactly = false, lateStartUs = Infinity, maxPresentationEndTicks: bigint | null = null;
   let minPresentationTicks: bigint | null = null;
   for (const read of reads) {
     let decodeTime = read.effective.baseMediaDecodeTime;
@@ -296,10 +303,16 @@ export function seekChunkCoverage(bytes: Uint8Array, context: LocmafTrackContext
       endTimeSeconds = Math.max(endTimeSeconds, endUs / 1_000_000);
       const endTicks = presentation + duration;
       if (maxPresentationEndTicks === null || endTicks > maxPresentationEndTicks) maxPresentationEndTicks = endTicks;
-      coversTarget ||= targetUs !== undefined && startUs <= targetUs && targetUs < endUs;
+      if (targetUs !== undefined && targetUs < endUs) {
+        if (startUs <= targetUs) coversExactly = true;
+        else if (listedTarget && startUs < targetUs + 1000) lateStartUs = Math.min(lateStartUs, startUs);
+      }
       decodeTime += duration;
     }
   }
   if (!Number.isFinite(endTimeSeconds) || maxPresentationEndTicks === null) throw new Error('Seek assembler emitted no samples');
-  return { endTimeSeconds, coversTarget, maxPresentationEndTicks, ...(retainMinimum ? { minPresentationTicks: minPresentationTicks! } : {}) };
+  const coversLate = !coversExactly && lateStartUs !== Infinity;
+  return { endTimeSeconds, coversTarget: coversExactly || coversLate, maxPresentationEndTicks,
+    ...(coversLate ? { coveredFromSeconds: lateStartUs / 1_000_000 } : {}),
+    ...(retainMinimum ? { minPresentationTicks: minPresentationTicks! } : {}) };
 }

@@ -784,7 +784,7 @@ export class MseSeekPlayback {
   }
   private coverage(output: Output, bytes: Uint8Array, placed: boolean) {
     const candidate = output.candidate;
-    if (!candidate) return seekChunkCoverage(bytes, output.input.context, this.options.targetMs);
+    if (!candidate) return seekChunkCoverage(bytes, output.input.context, this.options.targetMs, false, true);
     if (candidate.options.readiness === 'indexed-boundary' || candidate.options.readiness === 'indexed-group') {
       const evidence = seekChunkCoverage(bytes, output.input.context, undefined, candidate.group !== null);
       return { ...evidence, endTimeSeconds: evidence.endTimeSeconds + (placed ? candidate.offset : 0) };
