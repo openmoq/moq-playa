@@ -9737,6 +9737,9 @@ export class MoqtConnection {
               objectId: item.objectId as bigint,
               ...(item.publisherPriority !== undefined ? { priority: item.publisherPriority } : {}),
             };
+            // Only an Object ends the "first Object" rules: an End of Range
+            // ahead of it leaves nothing for it to inherit from.
+            isFirstObject = false;
           } else if (!('marker' in item)) {
             // FetchEndOfRange — emit as gap (End of Group / End of Track markers
             // exist only on the draft-23 decoder)
@@ -9763,7 +9766,6 @@ export class MoqtConnection {
             } else this.onObject?.(streamId, delivered);
           }
 
-          isFirstObject = false;
           continue;
         } catch (e) {
           if (!(e instanceof RangeError)) throw e;
