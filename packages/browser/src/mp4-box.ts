@@ -59,6 +59,7 @@ import {
   endIsoBox,
   iterateChildBoxes,
   readInt64AsBigInt,
+  readIsoBoxSize,
   readMdhd,
   readTfdt,
   readTfhd,
@@ -1195,44 +1196,41 @@ export function iterateTrunSamples(
  * Returns `null` if either box is missing or the segment is malformed.
  */
 function locateMoofMdat(segment: Uint8Array): {
-  moofOffset: number; moofSize: number;
-  mdatOffset: number; mdatSize: number;
+  moofOffset: number; moofSize: number; moofHeader: number;
+  mdatOffset: number; mdatSize: number; mdatHeader: number;
 } | null {
-  let pos = 0;
+  const view = new DataView(segment.buffer, segment.byteOffset, segment.byteLength);
+  if (!hasBoundedHeaders(view, 0, segment.byteLength)) return null;
+  let moofHeader = 0, mdatHeader = 0;
   let moofOffset = -1;
   let moofSize = 0;
   let mdatOffset = -1;
   let mdatSize = 0;
-  while (pos + 8 <= segment.byteLength) {
-    const t = boxType(segment, pos);
-    const s = boxSize(segment, pos);
-    if (s < 8) return null;
+  for (const [t, child] of iterateChildBoxes(cursorOver(segment))) {
+    const pos = child.start, s = child.end - pos;
     if (t === 'moof' && moofOffset === -1) {
       moofOffset = pos;
       moofSize = s;
+      moofHeader = child.pos - pos;
     } else if (t === 'mdat' && moofOffset !== -1 && mdatOffset === -1) {
       mdatOffset = pos;
       mdatSize = s;
+      mdatHeader = child.pos - pos;
     }
-    pos += s;
   }
   if (moofOffset === -1 || mdatOffset === -1) return null;
-  return { moofOffset, moofSize, mdatOffset, mdatSize };
+  return { moofOffset, moofSize, moofHeader, mdatOffset, mdatSize, mdatHeader };
 }
 
-/**
- * True when every box header of a list has a size field of 8 or more. The
- * list is walked as the hand-written rewriter walked it: from `start`, by the
- * size field of each box, while 8 bytes are left before `end`. A size of 0
- * (to the end) or 1 (largesize) fails, and so do 8 or more bytes after the
- * last box with a size field below 8. CML reads the first two forms, but the
- * rewriter keeps the rule of the hand-written code: it did not rewrite such a
- * fragment.
- */
-function hasHeadersOf8(view: DataView, start: number, end: number): boolean {
+/** ISO/IEC 14496-12 §4.2: accept bounded largesize, but not size == 0. */
+function hasBoundedHeaders(view: DataView, start: number, end: number): boolean {
   for (let pos = start; pos + 8 <= end;) {
-    const size = view.getUint32(pos);
-    if (size < 8) return false;
+    const declared = view.getUint32(pos);
+    if (declared !== 1 && declared < 8) return false;
+    // Check the uint64 against the available bytes before converting or adding.
+    if (declared === 1 && (end - pos < 16 || view.getBigUint64(pos + 8) > BigInt(end - pos))) return false;
+    const size = readIsoBoxSize(view, pos, end);
+    if (!size) return false;
     pos += size;
   }
   return true;
@@ -1245,22 +1243,21 @@ function hasHeadersOf8(view: DataView, start: number, end: number): boolean {
  *
  * Offsets are relative to the moof's first byte.
  */
-function locateTrafBoxes(moof: Uint8Array): {
-  trafOffset: number; trafSize: number;
+function locateTrafBoxes(moof: Uint8Array, moofHeader: number): {
+  trafOffset: number; trafSize: number; trafHeader: number;
   tfhd: TfhdHeader;
   trun: TrunBox; trunOffset: number; trunSize: number;
 } | null {
   if (moof.byteLength < 8) return null;
-  // The rewriter copies bytes that are not a complete box, so a truncated box
-  // ends the walk with no error. It reads only the tfhd and the trun, as the
-  // hand-written rewriter did.
+  // Preserve short trailing padding; read only the tfhd and the trun.
   const moofBody = cursorOver(moof);
-  moofBody.pos = 8;
+  moofBody.pos = moofHeader;
+  const view = new DataView(moof.buffer, moof.byteOffset, moof.byteLength);
+  if (!hasBoundedHeaders(view, moofHeader, moof.byteLength)) return null;
   const trafs = seekIsoBoxes(moofBody, ['traf']);
   if (trafs.length !== 1) return null;
   const traf = trafs[0]!;
-  const view = new DataView(moof.buffer, moof.byteOffset, moof.byteLength);
-  if (!hasHeadersOf8(view, 8, moof.byteLength) || !hasHeadersOf8(view, traf.start + 8, traf.end)) return null;
+  if (!hasBoundedHeaders(view, traf.pos, traf.end)) return null;
 
   const tfhdBox = seekIsoBox(traf, ['tfhd']);
   const truns = seekIsoBoxes(traf, ['trun']);
@@ -1269,7 +1266,7 @@ function locateTrafBoxes(moof: Uint8Array): {
   const { start: trunOffset, end: trunEnd } = trunBox;
   try {
     return {
-      trafOffset: traf.start, trafSize: traf.end - traf.start,
+      trafOffset: traf.start, trafSize: traf.end - traf.start, trafHeader: traf.pos - traf.start,
       tfhd: readTfhdHeader(tfhdBox),
       trun: readTrunGuarded(trunBox), trunOffset, trunSize: trunEnd - trunOffset,
     };
@@ -1289,8 +1286,7 @@ const REWRITE_CONFIG = { writers: { trun: writeTrun } };
  * `null` if:
  *   - the segment has no moof/mdat,
  *   - the moof has multi-traf or multi-trun,
- *   - a box of the moof or the traf has a size field below 8 (this includes
- *     `size == 0` and largesize), or overruns its parent,
+ *   - a box has size == 0, an invalid header, or overruns its parent,
  *   - the tfhd is too short for its version and flags, or the trun is
  *     malformed,
  *   - mdat is too small to contain the declared samples,
@@ -1298,10 +1294,9 @@ const REWRITE_CONFIG = { writers: { trun: writeTrun } };
  * Each of these is found before `shouldDrop` runs. The rebuilt segment must
  * also have the planned size, but no input is known to fail that check.
  *
- * The rules follow the hand-written rewriter that this function replaced.
  * The tfhd defaults that fit the box are used, the tfdt is not read, and the
- * extended duration of the last kept sample and the rebased `data_offset` are
- * written modulo 2^32.
+ * extended duration of the last kept sample and the rebased `data_offset`
+ * must fit their fields or the rewrite returns null.
  *
  * Pure: does not mutate the input.
  *
@@ -1323,9 +1318,10 @@ const REWRITE_CONFIG = { writers: { trun: writeTrun } };
  * (BASE_DATA_OFFSET) — return `null` in that case so the caller falls
  * back to the original. CMAF segments routinely use the
  * `default_base_is_moof` flag (0x020000) instead, where `data_offset` is
- * measured from the moof start. The trun is the only box of the moof that
- * changes size, so the mdat moves by the trun's size change and
- * `data_offset` is rebased by the same amount.
+ * measured from the moof start. Rebase by the entire sample-data displacement.
+ * Largesize acceptance is local: assembler framing and other readers still use
+ * 32-bit sizes. Copied position-sensitive siblings (such as sidx) remain verbatim;
+ * their offsets are not repaired, preserving existing behaviour.
  */
 export function rewriteFragmentDropSamples(
   segment: Uint8Array,
@@ -1338,9 +1334,9 @@ export function rewriteFragmentDropSamples(
   const moofEnd = loc.moofOffset + loc.moofSize;
   const mdatEnd = loc.mdatOffset + loc.mdatSize;
   const moof = segment.subarray(loc.moofOffset, moofEnd);
-  const mdatPayload = segment.subarray(loc.mdatOffset + 8, mdatEnd);
+  const mdatPayload = segment.subarray(loc.mdatOffset + loc.mdatHeader, mdatEnd);
 
-  const traf = locateTrafBoxes(moof);
+  const traf = locateTrafBoxes(moof, loc.moofHeader);
   if (!traf) return null;
 
   // Reject fragments using absolute base_data_offset — re-anchoring is
@@ -1376,10 +1372,9 @@ export function rewriteFragmentDropSamples(
   }
   if (keptRecords.length === samples.length) return null;
   const lastKept = keptRecords[keptRecords.length - 1];
-  // The duration field has 32 bits, and the sum is written modulo 2^32, as
-  // the hand-written rewriter did. CML's writer throws for a value above
-  // 2^32 - 1, and a null here would leave the RASL samples in the fragment.
-  if (lastKept) lastKept.sampleDuration = ((lastKept.sampleDuration ?? 0) + droppedDuration) >>> 0;
+  // ISO/IEC 14496-12 §8.8.8.2: uint32 duration and int32 data_offset.
+  // CML's checked writes reject overflow; null lets the caller keep the original.
+  if (lastKept) lastKept.sampleDuration = (lastKept.sampleDuration ?? 0) + droppedDuration;
 
   try {
     const trun: TrunBox = {
@@ -1389,13 +1384,12 @@ export function rewriteFragmentDropSamples(
     };
     // Write the trun once on its own to learn its size change.
     const trunDelta = writeIsoBox(trun, REWRITE_CONFIG).byteLength - traf.trunSize;
-    // data_offset is a signed 32-bit field, and the sum is written modulo
-    // 2^32, as the hand-written rewriter did. CML's writer throws for a value
-    // outside the field.
-    if (trun.dataOffset !== undefined) trun.dataOffset = (trun.dataOffset + trunDelta) | 0;
+    // Rebuilt moof, traf and mdat headers are 8 bytes; trunDelta includes its header.
+    const layoutDelta = trunDelta + (8 - loc.moofHeader) + (8 - traf.trafHeader) + (8 - loc.mdatHeader);
+    if (trun.dataOffset !== undefined) trun.dataOffset += layoutDelta;
 
     const moofBody = cursorOver(moof);
-    moofBody.pos = 8;
+    moofBody.pos = loc.moofHeader;
     // Bytes of the moof or the traf that are not a complete box are kept.
     const boxes = editChildBoxes(moofBody, (_type, child) => child.start !== traf.trafOffset ? undefined : {
       type: 'traf',
@@ -1404,7 +1398,7 @@ export function rewriteFragmentDropSamples(
 
     // One buffer of the exact output size: prefix (styp/sidx), moof, the
     // bytes between moof and mdat, mdat, trailing boxes.
-    const size = segment.byteLength + trunDelta - droppedBytes;
+    const size = segment.byteLength + layoutDelta - droppedBytes;
     const cursor = createIsoBoxWriteCursor({ capacity: size, ...REWRITE_CONFIG });
     writeChildBoxes(cursor, [
       segment.subarray(0, loc.moofOffset),
@@ -1422,8 +1416,6 @@ export function rewriteFragmentDropSamples(
     // the rebuild did not reproduce the moof, so no fragment is returned.
     return cursor.pos === size ? cursor.bytes : null;
   } catch (error) {
-    // Every value of the new trun comes from the parsed boxes or is written
-    // modulo 2^32, so CML's writer is not expected to throw here.
     rethrowUnlessRangeError(error);
     return null;
   }

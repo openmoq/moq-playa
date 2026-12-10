@@ -1266,18 +1266,9 @@ describe('rewriteFragmentDropSamples', () => {
         expect(totalMdatPayload(out!).byteLength).toBe(20 + 30);
     });
 
-    it('writes an extended duration above 2^32 - 1 modulo 2^32, as upstream did', () => {
+    it('returns null when the extended duration overflows uint32', () => {
         const seg = buildFragment({ sampleSizes: [10, 20, 30], sampleDuration: 0xffffffff });
-        const out = rewriteFragmentDropSamples(seg, dropFirst);
-        expect(out).not.toBeNull();
-        // The kept durations are 0xffffffff and (0xffffffff + 0xffffffff) mod 2^32.
-        expect(readSegmentTimeRanges(out!)).toEqual([{
-            startTime: 0n,
-            endTime: 0xffffffffn + 0xfffffffen,
-            sampleCount: 2,
-        }]);
-        // The first sample is dropped, so the mdat keeps the bytes of samples 1 and 2.
-        expect(totalMdatPayload(out!).byteLength).toBe(20 + 30);
+        expect(rewriteFragmentDropSamples(seg, dropFirst)).toBeNull();
     });
 });
 
@@ -1489,9 +1480,9 @@ describe('readSegmentTimeRanges with a large count-only trun', () => {
     });
 });
 
-// ─── The rewriter keeps the rules of the hand-written rewriter ────
+// ─── Rewriter layout and fallback boundaries ──────────────────────
 
-describe('rewriteFragmentDropSamples on unusual boxes, as upstream', () => {
+describe('rewriteFragmentDropSamples on unusual boxes', () => {
     /** tfhd with default-base-is-moof and a default duration of 100. */
     const TFHD = fullBox('tfhd', 0, 0x020008, cat(u32(1), u32(100)));
     /** trun with data_offset and sample sizes 3, 4 and 5, and no durations. */
@@ -1506,14 +1497,9 @@ describe('rewriteFragmentDropSamples on unusual boxes, as upstream', () => {
         return { calls, drop: (s: TrunSample) => { calls.push(s.index); return s.index === 0; } };
     }
 
-    it('writes a rebased data_offset modulo 2^32', () => {
-        const out = rewriteFragmentDropSamples(fragment([TFHD, tfdtV0(0), trunWithOffset(0x7fffffff)]), (s) => s.index === 0);
-        expect(out).not.toBeNull();
-        // moof(8) + mfhd(16) + traf header(8) + tfhd(20) + tfdt(16) puts the
-        // trun at 68, and data_offset after its header, version, flags and
-        // sample_count. The trun grows by 4 bytes: two records of 8 bytes in
-        // place of three of 4.
-        expect(new DataView(out!.buffer, out!.byteOffset).getInt32(68 + 16)).toBe((0x7fffffff + 4) | 0);
+    it('returns null when the rebased data_offset overflows int32', () => {
+        expect(rewriteFragmentDropSamples(fragment([TFHD, tfdtV0(0), trunWithOffset(0x7fffffff)]),
+            (s) => s.index === 0)).toBeNull();
     });
 
     it('does not read the tfdt', () => {
@@ -1538,7 +1524,6 @@ describe('rewriteFragmentDropSamples on unusual boxes, as upstream', () => {
 
     for (const [name, child] of [
         ['a box with size 0', cat(u32(0), fourcc('free'), new Uint8Array(4))],
-        ['a box with a largesize header', cat(u32(1), fourcc('free'), u64(16n))],
         ['8 bytes of zeros after the last box', new Uint8Array(8)],
     ] as const) {
         it(`returns null before shouldDrop for ${name} in the traf`, () => {
@@ -1548,12 +1533,52 @@ describe('rewriteFragmentDropSamples on unusual boxes, as upstream', () => {
         });
     }
 
-    it('returns null before shouldDrop for a traf with a largesize header', () => {
-        const body = cat(TFHD, tfdtV0(0), trunWithOffset(0));
-        const largeTraf = cat(u32(1), fourcc('traf'), u64(BigInt(16 + body.byteLength)), body);
-        const segment = cat(box('moof', cat(fullBox('mfhd', 0, 0, u32(1)), largeTraf)), box('mdat', new Uint8Array(12)));
+    function large(type: string, body: Uint8Array): Uint8Array {
+        return cat(u32(1), fourcc(type), u64(BigInt(16 + body.length)), body);
+    }
+
+    it.each(['moof', 'traf', 'trun', 'mdat', 'all', 'siblings'])('rewrites largesize %s with exact offsets and payload', (shape) => {
+        const wrap = (type: string, body: Uint8Array) =>
+            shape === type || shape === 'all' ? large(type, body) : box(type, body);
+        const sibling = shape === 'siblings' ? large('free', u32(123)) : new Uint8Array();
+        const header = shape === 'siblings' ? large('tfhd', TFHD.subarray(8)) : TFHD;
+        const makeMoof = (offset: number) => wrap('moof', cat(
+            fullBox('mfhd', 0, 0, u32(1)), sibling,
+            wrap('traf', cat(header, tfdtV0(0), wrap('trun', trunWithOffset(offset).subarray(8)), sibling))));
+        const prefix = box('styp', u32(0));
+        const gap = box('free', u32(42));
+        const payload = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        const input = cat(prefix, makeMoof(makeMoof(0).length + gap.length +
+            (shape === 'mdat' || shape === 'all' ? 16 : 8)), gap, wrap('mdat', payload));
+        const saved = input.slice();
+        const out = rewriteFragmentDropSamples(input, (s) => s.index === 0)!;
+        expect(out).not.toBeNull();
+        const moofAt = prefix.length;
+        const trunAt = moofAt + 8 + 16 + sibling.length + 8 + header.length + tfdtV0(0).length;
+        const dataOffset = new DataView(out.buffer, out.byteOffset).getInt32(trunAt + 16);
+        expect(dataOffset).toBe(boxSize(out, moofAt) + gap.length + 8);
+        expect(out.subarray(moofAt + dataOffset)).toEqual(payload.subarray(3));
+        expect(out.length).toBe(moofAt + dataOffset + 9);
+        expect(input).toEqual(saved);
+        if (sibling.length) expect(out.subarray(moofAt + 24, moofAt + 24 + sibling.length)).toEqual(sibling);
+    });
+
+    it.each([0n, 8n, 15n, 1000n, 9007199254740993n, 0xffffffffffffffffn])(
+        'rejects out-of-bounds largesize %s before shouldDrop', (size) => {
+            const malformed = cat(u32(1), fourcc('free'), u64(size));
+            for (const segment of [cat(malformed, fragment([TFHD, trunWithOffset(0)])),
+                fragment([TFHD, trunWithOffset(0), malformed]),
+                cat(moof([malformed, traf([TFHD, trunWithOffset(0)])]), mdat(12))]) {
+                const { calls, drop } = spyDrop();
+                expect(rewriteFragmentDropSamples(segment, drop)).toBeNull();
+                expect(calls).toEqual([]);
+            }
+        });
+
+    it('rejects a truncated largesize header', () => {
         const { calls, drop } = spyDrop();
-        expect(rewriteFragmentDropSamples(segment, drop)).toBeNull();
+        expect(rewriteFragmentDropSamples(fragment([TFHD, trunWithOffset(0),
+            cat(u32(1), fourcc('free'), u32(0))]), drop)).toBeNull();
         expect(calls).toEqual([]);
     });
 });
