@@ -88,6 +88,20 @@ describe('MSE output owned by a seek', () => {
     expect(f.failed).not.toHaveBeenCalled(); f.output.cancel();
   });
 
+  it('waits for every role to extend past the first frame before positioning on it', async () => {
+    const f = fixture(['video', 'audio']);
+    const video = f.output.append('video', Uint8Array.of(1), 'video', 3n, 'video',
+      { endTimeSeconds: 6, coversTarget: true, coveredFromSeconds: 5.000333 });
+    f.terminal(0); await video;
+    // Audio covers the requested time but stops where the video starts, so they do not overlap yet.
+    const short = f.append('audio', 5.000333); f.terminal(1); await short;
+    expect(f.resource.position).not.toHaveBeenCalled();
+    const more = f.append('audio', 5.5); f.terminal(2); await more;
+    expect(f.resource.position).toHaveBeenCalledExactlyOnceWith(5.000333);
+    f.land(); await settle();
+    expect(f.failed).not.toHaveBeenCalled(); f.output.cancel();
+  });
+
   it('requires every selected role to append target coverage, rather than borrowing video readiness for audio', async () => {
     const f = fixture(['video', 'audio']);
     const video = f.append('video'); f.terminal(0); await video;

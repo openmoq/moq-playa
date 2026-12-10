@@ -30,6 +30,7 @@ interface RoleState {
   covered: boolean;
   /** Set when this role's first covering media starts after the target. */
   coveredFromSeconds?: number | undefined;
+  appendedEndSeconds?: number;
   preCoverageBytes: number;
   ended: boolean;
   pending: PendingAppend | null;
@@ -269,6 +270,7 @@ export class MseSeekOutput {
         this.fail(new Error(`Seek append ${observation.state}: ${observation.reason}`)); return;
       }
       pending.appended = true;
+      state.appendedEndSeconds = Math.max(state.appendedEndSeconds ?? 0, pending.endTimeSeconds);
       if (!state.covered && pending.coversTarget) state.coveredFromSeconds = pending.coveredFromSeconds;
       state.covered ||= pending.coversTarget;
       if (state.covered) state.preCoverageBytes = 0;
@@ -282,11 +284,14 @@ export class MseSeekOutput {
 
   private maybePosition(): void {
     if (this.positioning || ![...this.roles.values()].every(state => state.covered)) return;
+    const target = this.options.targetMs / 1000;
+    // A role whose media begins just after the target has nothing buffered at it.
+    const time = Math.max(target, ...[...this.roles.values()].map(state => state.coveredFromSeconds ?? 0));
+    // Every role must then reach past that later time, or there is no buffered
+    // range to move the playhead into and the element ignores the request.
+    if (time > target && [...this.roles.values()].some(state => (state.appendedEndSeconds ?? 0) < time + 0.001)) return;
     this.positioning = true;
     let work: Promise<MediaSeekSample>;
-    // A role whose media begins just after the target has nothing buffered at it.
-    const time = Math.max(this.options.targetMs / 1000,
-      ...[...this.roles.values()].map(state => state.coveredFromSeconds ?? 0));
     try { work = this.options.resource.position(time); }
     catch (error) { this.fail(error); return; }
     void Promise.resolve(work).then(sample => {
