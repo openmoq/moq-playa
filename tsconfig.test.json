@@ -388,6 +388,7 @@
     "packages/player/src/player-seek-frame-quality.loopback.test.ts",
     "packages/player/src/player-seek-live.loopback.test.ts",
     "packages/player/src/player-seek-loc-legacy.loopback.test.ts",
+    "packages/player/src/player-seek-loc-per-track.loopback.test.ts",
     "packages/player/src/player-seek-loc.loopback.test.ts",
     "packages/player/src/player-seek-locmaf-legacy.loopback.test.ts",
     "packages/player/src/player-seek-locmaf-pressure-ownership.loopback.test.ts",

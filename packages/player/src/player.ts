@@ -49,7 +49,7 @@ import { getSubgroupIdMode, SubgroupIdMode } from '@openmoq/transport';
 import { PlaybackPipeline, SyncController, DeliveryLagDetector, isKeyframePayload } from '@openmoq/playback';
 import { BufferBasedController } from '@openmoq/playback';
 import type { ClockSource, DecoderCommand, PlaybackEvent, RecoveryAction, RecoveryController, DecoderFeedback, PlaybackInputObserver, AudioTimingSource, VideoTimingSource, PlaybackSample } from '@openmoq/playback';
-import type { AltGroup, CatalogState, CatalogTrack, ResolvedTrackNamespace } from '@openmoq/msf';
+import type { AltGroup, CatalogState, CatalogTrack, MediaTimelineEntry, ResolvedTrackNamespace } from '@openmoq/msf';
 import type { SelectionIntent, TrackIdentity } from './catalog-selection.js';
 import { buildCatalogSelection, resolveSelection } from './catalog-selection.js';
 import { composeSelection } from './selection-composition.js';
@@ -829,6 +829,8 @@ interface TimelineRecord {
   requestId: bigint | null;
   payloadFailure: string | null;
 }
+/** One role's timeline as a seek is admitted with it; the state keeps the coverage read then. */
+type SeekIndex = { readonly record: TimelineRecord; readonly source: NonNullable<TimelineRecord['source']>; readonly timeline: TimelineState };
 
 interface LocSeekAttempt {
   readonly failReturn: (error: Error) => void;
@@ -5519,7 +5521,10 @@ export class MoqtPlayer {
       const prevEntryCount = timeline.entries.length;
       const entries = parseMediaTimeline(obj.payload);
       for (const attempt of [this.preparingLocSeek, this.activeLocSeek]) {
-        if (attempt?.connection === source.connection && attempt.timelineRecord === record) attempt.playback.observeTimeline(entries);
+        if (attempt?.connection !== source.connection) continue;
+        // The update dates only the roles this record serves in the attempt.
+        const roles = [...attempt.roleTimelines].flatMap(([role, served]) => served === record ? [role] : []);
+        if (roles.length) attempt.playback.observeTimeline(entries, roles);
       }
       // A failed mapping may retire playback and synchronously invoke public
       // hooks. Do not publish metadata into a replacement source or lifetime.
@@ -6209,15 +6214,17 @@ export class MoqtPlayer {
 
     const context = this.getSeekContext();
     if ('error' in context) throw new Error(context.error);
-    const { timeline, mediaSubscriptions } = context;
+    const { mediaSubscriptions } = context;
 
-    // §7: Look up the MOQT location for the target PTS
-    const target = findSeekTarget(timeline, timeMs);
-    if (!target) {
+    // §7: Look up each role's MOQT location for the target PTS; `seeked` reports the primary's
+    const targets = this.seekTargets(context, timeMs), primary = targets?.get('video') ?? targets?.get('audio');
+    if (!targets || !primary) {
       throw new RangeError(`Seek target ${timeMs}ms is before the first timeline sample`);
     }
-
-    this.assertTimelineWindow({ groupId: BigInt(target.groupId), objectId: BigInt(target.objectId) });
+    const target = { groupId: primary.location[0], objectId: primary.location[1] };
+    for (const [role, { location }] of targets) {
+      this.assertTimelineWindow({ groupId: BigInt(location[0]), objectId: BigInt(location[1]) }, undefined, context.roles.get(role)!.record.state);
+    }
     if (this.mediaSource && this.cmafAssembler && this.cmafInitialized) {
       this.startMseSeek(timeMs, target, context);
       return;
@@ -6228,7 +6235,7 @@ export class MoqtPlayer {
     });
     if (selectedTracks.length && selectedTracks.every(track => track?.packaging === 'loc'
         || track?.packaging === 'locmaf' && this.locmafFramePath)) {
-      this.startLocSeek(timeMs, target, context);
+      this.startLocSeek(timeMs, targets, context);
       return;
     }
 
@@ -6253,27 +6260,28 @@ export class MoqtPlayer {
     // §9.11.1: "it might still receive Objects outside the new range if the
     // publisher sent them before the update was processed."
     // Pass target groupId so pipelines reject stale in-flight objects.
-    const targetGroupBigInt = BigInt(target.groupId);
+    const targetGroup = (role: SeekRole) => BigInt((targets.get(role) ?? primary).location[0]);
     for (const sub of this.activeSubscriptions.values()) {
       if (sub.trackAlias !== null) this.subscriptionManager?.setMinimumMediaLocation(sub.trackAlias, undefined);
     }
     this.subscriptionManager?.resetMediaConsumer();
     for (const decoder of this.locmafDecoders.values()) decoder.reset();
     this.clearLocmafFrameReaders();
-    this.videoPipeline?.reset(targetGroupBigInt);
-    this.audioPipeline?.reset(targetGroupBigInt);
+    this.videoPipeline?.reset(targetGroup('video'));
+    this.audioPipeline?.reset(targetGroup('audio'));
     this.resetMediaClock();
     this.commandDispatcher?.flush();
 
     // §9.2.2.5: Send REQUEST_UPDATE with AbsoluteStart filter for each
     // active MEDIA subscription (not timeline subscription).
     if (this.connection) {
-      for (const [requestId] of mediaSubscriptions) {
+      for (const [requestId, , role] of mediaSubscriptions) {
+        const [groupId, objectId] = (targets.get(role) ?? primary).location;
         this.connection.requestUpdate(varint(requestId), {
           subscriptionFilter: {
             type: 'AbsoluteStart',
-            startGroup: varint(BigInt(target.groupId)),
-            startObject: varint(BigInt(target.objectId)),
+            startGroup: varint(BigInt(groupId)),
+            startObject: varint(BigInt(objectId)),
           },
         }).catch((err: unknown) => {
           const cause = err instanceof Error ? err : new Error(String(err));
@@ -6282,7 +6290,7 @@ export class MoqtPlayer {
           this.emitError(createPlayerError(
             'degraded', 'connection', PlayerErrorCode.SEEK_FAILED,
             `Seek REQUEST_UPDATE failed: ${cause.message}`,
-            { cause, context: { requestId, timeMs, groupId: target.groupId } },
+            { cause, context: { requestId, timeMs, groupId } },
           ));
         });
       }
@@ -17081,7 +17089,9 @@ export class MoqtPlayer {
     this.assertQualitySpacing(old, declared, reason);
     const target = structuredClone(declared), targetNs = [...trackNamespaceFields(target, this.config.namespace)];
     const timeline = record?.state;
+    // Timeline updates reach every video actor through the record the seek was admitted with, so the switch stays on it.
     const common = () => source != null && (this.ownsTimeline(record) && record?.source === source) && (record?.state ?? null) !== null
+      && record === attempt.roleTimelines.get('video')
       && this.timelineCoversTrack(oldTrack.name, oldTrack.namespace) && this.timelineCoversTrack(target.name, targetNs)
       && (source.wireFormat === 'msf-00' || source.wireFormat === 'msf-01' || source.wireFormat === 'msf-02');
     const selectionCurrent = () => (['video', 'audio'] as const).every(role => {
@@ -17094,13 +17104,15 @@ export class MoqtPlayer {
       && this.subscriptionManager === manager && this.commandDispatcher === output.pipelines.commandDispatcher
       && this.syncController === sync && (this.ownsTimeline(record) && record?.source === source);
     const observed = this.seekPlaybackPositionMs, frontier = attempt.playback.videoCutFrontier();
-    if (!timeline || !common() || !baseCurrent() || observed === null || !frontier || frontier.owner !== oldOwner) {
+    if (!record || !source || !timeline || !common() || !baseCurrent() || observed === null || !frontier || frontier.owner !== oldOwner) {
       throw new Error('Playing frame rendition has no current common indexed frontier');
     }
+    // The switch keeps the seek's video record and the coverage read now; a later binding change does not redirect it.
+    const index: SeekIndex = { record, source, timeline };
     const plan = selectFrameQualityCut({ draftVersion: connection.draftVersion, trackName: target.name, namespace: trackNamespaceFields(target, this.config.namespace), timeline,
       afterContentMs: Math.max(observed, frontier.positionMs) });
     if (plan.kind !== 'candidate') throw new Error(`No declared future frame boundary: ${plan.reason}`);
-    this.assertTimelineWindow(plan.location, target);
+    this.assertTimelineWindow(plan.location, target, timeline);
     if (!baseCurrent() || !selectionCurrent() || attempt.playback.videoRoleOwner() !== oldOwner) throw new Error('Playing frame rendition was superseded');
     if (!automaticAllowed()) return;
     if (reason === 'manual') this.qualityController?.lockManual();
@@ -17307,9 +17319,9 @@ export class MoqtPlayer {
           retrieval = new SeekRoleRetrieval({ connection, track: targetTrack, location: plan.location,
             timeoutMs: this.config.connectionTimeoutMs!, maxObjects: 512, maxBytes: 8 * 1024 * 1024,
             isCurrent: () => current() && (phase !== 'adopted' || retained.current),
-            getTimeline: () => (this.ownsTimeline(record) && record?.source === source) ? record?.state ?? null : null,
-            validateLocation: location => this.assertTimelineWindow(location, target),
-            boundRange: (start, end) => this.boundTimelineRange(start, end, target),
+            getTimeline: () => this.seekTimeline(index),
+            validateLocation: location => this.assertTimelineWindow(location, target, record.state),
+            boundRange: (start, end) => this.boundTimelineRange(start, end, target, record.state),
             getPreparingGroup: () => retained.preparingGroup(), canProbeLive: () => phase === 'adopted', admitHead: () => current(),
             beforeSubscribe: () => this.hooks.beforeSubscribe.run({ trackName: target.name, namespace: targetNs, mediaType: 'video' }) !== null,
             beginPage: identity => retained.beginPage(identity), acceptPage: (identity, end, receipt) => retained.acceptPage(identity, end, receipt),
@@ -17372,9 +17384,8 @@ export class MoqtPlayer {
     if (timeMs === null || previous.playback.readPositionMs() !== timeMs) throw new Error('Paused frame position is unavailable');
     const context = this.getSeekContext();
     if ('error' in context) throw new Error(context.error);
-    const location = findSeekTarget(context.timeline, timeMs);
-    const entry = location && context.timeline.entries.find(item => item.location[0] === location.groupId && item.location[1] === location.objectId);
-    if (!location || !entry) throw new Error('Owned frame index position is unavailable');
+    const targets = this.seekTargets(context, timeMs), entry = targets?.get('video');
+    if (!targets || !entry) throw new Error('Owned frame index position is unavailable');
     const snapshot = structuredClone(target), init = this.locSeekFrameInit(snapshot)?.slice();
     const description = init && codecDescriptionFromInit(init);
     if (target.packaging === 'locmaf' && (!description || !MoqtPlayer.sameBytes(description, seed.requested))) {
@@ -17398,7 +17409,7 @@ export class MoqtPlayer {
           || !this.timelineCoversTrack(old.name, owned.namespace) || !this.timelineCoversTrack(snapshot.name, targetNs)
           || declaring?.packaging !== 'mediatimeline' || !this.trackDependsOn(declaring, old.name, owned.namespace) || !this.trackDependsOn(declaring, snapshot.name, targetNs)
           || !timeline.entries.some(item => item.mediaPts === entry.mediaPts
-            && item.location[0] === location.groupId && item.location[1] === location.objectId)) {
+            && item.location[0] === entry.location[0] && item.location[1] === entry.location[1])) {
         throw new Error('Frame quality requires a common media timeline with a current owned index');
       }
       const current = this.catalogTrackFor(snapshot.name, targetNs, 'video');
@@ -17414,7 +17425,7 @@ export class MoqtPlayer {
     const { quality, done } = createLocSeekQuality(old.name, snapshot.name, reason,
       trackNamespaceFields(old, this.config.namespace), trackNamespaceFields(snapshot, this.config.namespace));
     quality.preparation = { previous, track: snapshot, validate };
-    try { this.startLocSeek(timeMs, location, context, { admission: {}, reason: 'quality', quality }); }
+    try { this.startLocSeek(timeMs, targets, context, { admission: {}, reason: 'quality', quality }); }
     catch (error) {
       quality.settle(error instanceof Error ? error : new Error('Frame quality admission failed', { cause: error }));
       quality.preparation = null;
@@ -17747,25 +17758,34 @@ export class MoqtPlayer {
 
   /** Shared availability policy; cached metadata alone does not admit a seek. */
   private getSeekContext() {
-    const timeline = this.primaryTimeline()?.state;
-    if (!timeline || timeline.entries.length === 0) {
-      return { error: this.primaryTimeline()?.payloadFailure ?? 'Cannot seek: no media timeline loaded' };
+    const primary = this.primaryTimeline(), timeline = primary?.state;
+    if (!primary || !timeline || timeline.entries.length === 0) {
+      return { error: primary?.payloadFailure ?? 'Cannot seek: no media timeline loaded' };
     }
-    const source = this.primaryTimeline()?.source;
+    const source = primary.source;
     // Library safety policy: a replacement connection must revalidate the
     // cached timeline's declaring context before using it to move media.
     if (!source || source.connection !== this.connection || source.trackName !== timeline.trackName) {
       return { error: 'Cannot seek: media timeline declaring identity is unavailable' };
     }
     const initIds = new Set(this.initTrackRequestIds.values());
-    const mediaSubscriptions = [...this.activeSubscriptions].filter(([id, sub]) =>
-      (sub.mediaType === 'video' || sub.mediaType === 'audio') && !initIds.has(id));
+    const mediaSubscriptions = [...this.activeSubscriptions].flatMap(([id, sub]) =>
+      (sub.mediaType === 'video' || sub.mediaType === 'audio') && !initIds.has(id) ? [[id, sub, sub.mediaType] as const] : []);
     // MSF-02 §7.2 expands dependencies to identities; older drafts scope names locally.
     // Validate issued identities, including pending media requests; an
     // auxiliary init's placeholder media type does not make it seekable.
-    const coverageError = (role: string, name: string, namespace: readonly string[] | undefined): string | null =>
-      namespace === undefined || !this.timelineCoversTrack(name, namespace)
-        ? `Cannot seek: ${role} track "${name}" is not covered by the media timeline` : null;
+    // Each role seeks through the loaded record picked for its own track. A track
+    // played through MSE, or no longer declared, still moves with the primary's one index.
+    const roles = new Map<SeekRole, SeekIndex>([[this.roleTimeline.video === primary ? 'video' : 'audio', { record: primary, source, timeline }]]);
+    const coverageError = (role: SeekRole, name: string, namespace: readonly string[] | undefined): string | null => {
+      const declared = namespace && this.catalogTrackFor(name, namespace);
+      const record = !declared || this.usesMse(declared.packaging) ? primary : this.roleTimeline[role];
+      if (namespace === undefined || !record?.state?.entries.length || !record.source || this.timelineFor(name, namespace) !== record) {
+        return `Cannot seek: ${role} track "${name}" is not covered by the media timeline`;
+      }
+      roles.set(role, { record, source: record.source, timeline: record.state });
+      return null;
+    };
     // Adopted outputs survive finite subscription completion. Their coverage
     // requirement does not disappear when their request leaves the live map.
     for (const role of ['video', 'audio'] as const) {
@@ -17773,15 +17793,26 @@ export class MoqtPlayer {
       const error = selected && coverageError(role, selected.name, selected.namespaceFields);
       if (error) return { error };
     }
-    for (const [, sub] of mediaSubscriptions) {
-      const error = coverageError(sub.mediaType, sub.trackName, sub.namespace);
+    for (const [, sub, role] of mediaSubscriptions) {
+      const error = coverageError(role, sub.trackName, sub.namespace);
       if (error) return { error };
     }
-    return { timeline, mediaSubscriptions, source, record: this.primaryTimeline()! };
+    return { timeline, mediaSubscriptions, source, record: primary, roles };
   }
 
+  /** MSF-02 §7.1: every role's entry at or before the time, each in its own timeline. */
+  private seekTargets(context: { roles: ReadonlyMap<SeekRole, SeekIndex> }, timeMs: number): Map<SeekRole, MediaTimelineEntry> | null {
+    const targets = new Map<SeekRole, MediaTimelineEntry>();
+    for (const [role, { timeline }] of context.roles) {
+      const target = findSeekTarget(timeline, timeMs);
+      const entry = target && timeline.entries.find(item => item.location[0] === target.groupId && item.location[1] === target.objectId);
+      if (!entry) return null;
+      targets.set(role, entry);
+    }
+    return targets;
+  }
 
-  private seekTimeline(context: { record: TimelineRecord; source: NonNullable<TimelineRecord['source']>; timeline: TimelineState }): TimelineState | null {
+  private seekTimeline(context: SeekIndex): TimelineState | null {
     const state = context.record.state;
     return this.ownsTimeline(context.record) && context.record.source === context.source && state
       ? { ...context.timeline, entries: state.entries, isLive: state.isLive, trackDuration: state.trackDuration } : null;
@@ -17872,7 +17903,7 @@ export class MoqtPlayer {
     if (this.state !== PlayerState.PLAYING || this.preparingMseSeek) { pending.deadline = null; return; }
     const role = attempt.roles.includes('video') ? 'video' : 'audio';
     const ended = attempt.ended.has(role) || [...attempt.bridges].some(owner => owner.role === role && owner.ending)
-      || attempt.timelineRecord.state?.isLive !== true;
+      || attempt.roleTimelines.get(role)?.state?.isLive !== true;
     if (ended || !attempt.source.seekToLiveEdge) { this.pendingSeekLiveJump = null; return; }
     // Prefix work retains the bridge's native-work barrier, outside its peer wait.
     if ([...attempt.bridges].some(owner => !owner.input && !owner.ending)) return;
@@ -17920,8 +17951,9 @@ export class MoqtPlayer {
     }
     if (!current()) return;
     const tracks = 'roles' in attempt ? [...attempt.tracks.values()] : attempt.tracks;
-    const hasLive = attempt.timelineRecord.state?.isLive === true && tracks.filter(track => attempt.retrievals.get(track.role)?.needsLiveReturn).every(track =>
-      this.catalogTrackFor(track.name, track.namespace, track.role)?.isLive === true);
+    const needing = tracks.filter(track => attempt.retrievals.get(track.role)?.needsLiveReturn);
+    const hasLive = (needing.length ? needing : tracks).every(track => attempt.roleTimelines.get(track.role)?.state?.isLive === true)
+      && needing.every(track => this.catalogTrackFor(track.name, track.namespace, track.role)?.isLive === true);
     if (newer()) { this.pendingFailedSeekReturn = { attempt, cause }; return; }
     if (!hasLive || 'source' in attempt && !attempt.source.seekToLiveEdge) {
       for (const retrieval of attempt.retrievals.values()) if (retrieval.needsLiveReturn) retrieval.cancel();
@@ -18030,10 +18062,10 @@ export class MoqtPlayer {
     try {
       const context = this.getSeekContext();
       if ('error' in context) throw new Error(context.error);
-      const target = findSeekTarget(context.timeline, timeMs);
-      if (!target) throw new RangeError('Resume position precedes the available media timeline');
+      const targets = this.seekTargets(context, timeMs);
+      if (!targets) throw new RangeError('Resume position precedes the available media timeline');
       const resume = this.activeLocSeek?.playback.resumePoint ?? undefined;
-      this.startLocSeek(timeMs, target, context, { admission, reason: 'resume', ...(resume ? { resume } : {}) });
+      this.startLocSeek(timeMs, targets, context, { admission, reason: 'resume', ...(resume ? { resume } : {}) });
     } catch (error) {
       if (!ownsFailure() || this.state !== PlayerState.PLAYING || this.playbackIntent !== true) return;
       let cause = error instanceof Error ? error : new Error('LOC resume failed', { cause: error });
@@ -18046,7 +18078,7 @@ export class MoqtPlayer {
   }
 
 
-  private startLocSeek(timeMs: number, target: { groupId: number; objectId: number },
+  private startLocSeek(timeMs: number, targets: ReadonlyMap<SeekRole, MediaTimelineEntry>,
     context: Extract<ReturnType<MoqtPlayer['getSeekContext']>, { timeline: TimelineState }>,
     continuation?: LocSeekOperation): void {
     const connection = this.connection!, selection = this._selection;
@@ -18084,9 +18116,15 @@ export class MoqtPlayer {
     }
     const wireFormat = context.source.wireFormat;
     if (wireFormat !== 'msf-00' && wireFormat !== 'msf-01' && wireFormat !== 'msf-02') throw new Error('Cannot seek: media timeline representation is unavailable');
-    const entry = context.timeline.entries.find(item => item.location[0] === target.groupId && item.location[1] === target.objectId);
-    if (!entry) throw new Error('Cannot seek: indexed media timestamp is unavailable');
-    this.assertTimelineWindow({ groupId: BigInt(entry.location[0]), objectId: BigInt(entry.location[1]) });
+    // Each role starts at its own entry and is dated only by its own record.
+    const indexes = new Map(tracks.map(({ role }) => {
+      const index = context.roles.get(role), entry = targets.get(role);
+      if (!index || !entry) throw new Error('Cannot seek: indexed media timestamp is unavailable');
+      const location = { groupId: BigInt(entry.location[0]), objectId: BigInt(entry.location[1]) };
+      this.assertTimelineWindow(location, undefined, index.record.state);
+      const owned = () => this.ownsTimeline(index.record) && index.record.source === index.source;
+      return [role, { ...index, location, mediaPts: entry.mediaPts, owned, getTimelineEntries: () => owned() ? index.record.state?.entries ?? null : null }] as const;
+    }));
     const epoch = continuation?.admission ?? {};
     this.locSeekAdmission = epoch;
     const activeQuality = this.activeLocSeek?.quality;
@@ -18109,7 +18147,6 @@ export class MoqtPlayer {
     if (this.currentMigration || this.mediaSelection || this.pendingVideoSwitch || this.switchInProgress || this.pendingRetypes.size) {
       throw new Error('Cannot seek while another media change is preparing');
     }
-    const location = { groupId: BigInt(target.groupId), objectId: BigInt(target.objectId) };
     let attempt!: LocSeekAttempt;
     const live = () => !this._destroyed && !this.isTerminalState() && !attempt.retired && this.connection === connection
       && (!quality || attempt.positioned || quality.pending)
@@ -18163,8 +18200,7 @@ export class MoqtPlayer {
         this.refreshLocFrameResources(attempt);
         this.bindLocDiagnostics(this.mediaDiagnosticRuntime);
       },
-      getTimelineEntries: () => (this.ownsTimeline(context.record) && context.record.source === context.source) ? context.record.state?.entries ?? null : null,
-      location, mediaPts: entry.mediaPts, targetMs: timeMs, timestampRounding: wireFormat === 'msf-00' ? 'nearest' : 'floor',
+      index: indexes, targetMs: timeMs, timestampRounding: wireFormat === 'msf-00' ? 'nearest' : 'floor',
       ...(resume ? { resume } : {}),
       ...(quality ? { requiredPositionMs: timeMs } : {}),
       playing: this.playbackIntent === true, isCurrent: live,
@@ -18259,18 +18295,19 @@ export class MoqtPlayer {
     const retrievals = new Map<'video' | 'audio', SeekRoleRetrieval>();
     for (const track of tracks) {
       let firstPage = true;
+      const index = indexes.get(track.role)!;
       const alias = context.mediaSubscriptions.find(([, sub]) => sub.mediaType === track.role && sub.trackName === track.name
         && sub.namespace !== undefined && sameNamespaceFields(sub.namespace, track.namespace))?.[1].trackAlias;
-      const retrieval = new SeekRoleRetrieval({ connection, track, location, timeoutMs: this.config.connectionTimeoutMs!,
+      const retrieval = new SeekRoleRetrieval({ connection, track, location: index.location, timeoutMs: this.config.connectionTimeoutMs!,
       maxObjects: 512, maxBytes: 8 * 1024 * 1024, isCurrent: live,
-      getTimeline: () => this.seekTimeline(context),
-      validateLocation: location => this.assertTimelineWindow(location, this.catalogTrackFor(track.name, track.namespace), context.record.state),
-        boundRange: (start, end) => this.boundTimelineRange(start, end, this.catalogTrackFor(track.name, track.namespace), context.record.state),
+      getTimeline: () => this.seekTimeline(index),
+      validateLocation: location => this.assertTimelineWindow(location, this.catalogTrackFor(track.name, track.namespace), index.record.state),
+        boundRange: (start, end) => this.boundTimelineRange(start, end, this.catalogTrackFor(track.name, track.namespace), index.record.state),
       // A finite index's last entry is a start anchor, not its final Object.
       // Let the shared service take its initial published snapshot; subsequent
       // requests retain the consumer's complete-group preparation boundary.
-      getPreparingGroup: () => firstPage && !context.timeline.isLive ? null : playback.preparingGroup(track.role),
-      canProbeLive: () => attempt.output !== null, admitHead: () => (this.ownsTimeline(context.record) && context.record.source === context.source),
+      getPreparingGroup: () => firstPage && !index.timeline.isLive ? null : playback.preparingGroup(track.role),
+      canProbeLive: () => attempt.output !== null, admitHead: index.owned,
       beforeSubscribe: () => this.hooks.beforeSubscribe.run({ trackName: track.name, namespace: track.namespace, mediaType: track.role }) !== null,
       beginPage: identity => { const receiver = playback.beginPage(track.role, identity); firstPage = false; return receiver; }, acceptPage: (identity, end, receipt) => playback.acceptPage(track.role, identity, end, receipt),
       beginLive: (owner, properties) => playback.beginLive(track.role, owner, properties),
@@ -18298,7 +18335,7 @@ export class MoqtPlayer {
       retrievals.set(track.role, retrieval);
     }
     attempt = { epoch, failReturn: failed, reason: continuation?.reason ?? 'seek', ...(quality ? { quality } : {}), tracks, initialDispatcher: oldDispatcher,
-      connection, timelineRecord: context.record, roleTimelines: new Map(tracks.map(track => [track.role, context.record])),
+      connection, timelineRecord: context.record, roleTimelines: new Map(tracks.map(track => [track.role, indexes.get(track.role)!.record])),
       playback, retrievals, preparingRetrievals: new Set(), bridges: new Set(), output: null, videoOutput: null, positioned: false, retired: false };
     oldDispatcher = null;
     this.retireLocSeek(this.preparingLocSeek); this.preparingLocSeek = attempt;

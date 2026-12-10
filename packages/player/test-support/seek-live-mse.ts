@@ -41,7 +41,7 @@ export function mdat(bytes: Uint8Array): Uint8Array {
 
 type WireFetch = { id: bigint; namespace: string[]; name: string; start: { group: bigint; object: bigint }; end: { group: bigint; object: bigint }; filter?: readonly bigint[] };
 // Real player + SDK/Session + format consumers. Native append and landing are controlled witnesses, not browser decoding.
-export async function fixture(draft: 18 | 22, live: boolean, indexed: readonly (readonly [number, readonly [number, number], number])[] = locations, options: { createPlayer?: (config: MoqtPlayerConfig) => MoqtPlayer; audio?: boolean; reconnect?: () => MoqtConnection; connectionTimeoutMs?:number; receiptClock?:boolean; startPaused?: boolean; playerConfig?: Partial<MoqtPlayerConfig>; buffers?: { min?: number; target?: number }; rateOutput?: Pick<MediaSourceLike, 'setPlaybackRate' | 'getBufferAheadUs'>} = {}) {
+export async function fixture(draft: 18 | 22, live: boolean, indexed: readonly (readonly [number, readonly [number, number], number])[] = locations, options: { createPlayer?: (config: MoqtPlayerConfig) => MoqtPlayer; audio?: boolean; audioTimeline?: boolean; reconnect?: () => MoqtConnection; connectionTimeoutMs?:number; receiptClock?:boolean; startPaused?: boolean; playerConfig?: Partial<MoqtPlayerConfig>; buffers?: { min?: number; target?: number }; rateOutput?: Pick<MediaSourceLike, 'setPlaybackRate' | 'getBufferAheadUs'>} = {}) {
   let now = 100_000;
   const { a, b } = createLoopback();
   const client = new MoqtConnection(draft, { terminatedAliasTtlMs: 50 }), server = new MoqtConnection(draft, { role: 'server' });
@@ -88,11 +88,11 @@ export async function fixture(draft: 18 | 22, live: boolean, indexed: readonly (
   };
   server.setLargestLocationProvider(id => {
     const name = subscriptions.find(sub => sub.id === id)?.name;
-    const alias = name === 'catalog' ? 100n : name === 'timeline' ? 300n : 200n;
+    const alias = name === 'catalog' ? 100n : name === 'timeline' ? 300n : name === 'audio-timeline' ? 301n : 200n;
     return published.get(alias) ?? null;
   });
   server.onFetch = (id, message) => {
-    if (refuseTimelineJoin(server, id, message, subscriptions)) return;
+    if (refuseTimelineJoin(server, id, message, subscriptions) || refuseTimelineJoin(server, id, message, subscriptions, 'audio-timeline')) return;
     const request = message.fetch;
     if (request.fetchType !== 1) { joins.push({ id, message }); return; }
     const raw = message.parameters.get(0x21n)?.[0];
@@ -132,13 +132,19 @@ export async function fixture(draft: 18 | 22, live: boolean, indexed: readonly (
       { name: 'video', packaging: 'locmaf', locmafVersion: '0.3', role: 'video', isLive: live, buffers: options.buffers, codec: 'avc1.640028', width: 640, height: 360, bitrate: 500000, initRef: 'video-init' },
       ...(options.audio ? [{ name: 'audio', packaging: 'locmaf', locmafVersion: '0.3', role: 'audio', isLive: live,
         codec: 'mp4a.40.2', samplerate: 48000, channelConfig: '2', initRef: 'audio-init' }] : []),
-      { name: 'timeline', packaging: 'mediatimeline', isLive: live, mimeType: 'application/json', depends: options.audio ? ['video', 'audio'] : ['video'] },
+      { name: 'timeline', packaging: 'mediatimeline', isLive: live, mimeType: 'application/json', depends: options.audio && !options.audioTimeline ? ['video', 'audio'] : ['video'] },
+      // Audio's own index on a second timeline track, with the same entries.
+      ...(options.audioTimeline ? [{ name: 'audio-timeline', packaging: 'mediatimeline', isLive: live, mimeType: 'application/json', depends: ['audio'] }] : []),
     ] })));
     expect(subscriptions.find(sub => sub.name === 'video'), JSON.stringify({ subscriptions, errors }, (_key, value) => typeof value === 'bigint' ? value.toString() : value)).toBeDefined();
     await server.acceptSubscribe(subscriptions.find(sub => sub.name === 'video')!.id, 200n);
     await server.acceptSubscribe(subscriptions.find(sub => sub.name === 'timeline')!.id, 300n);
     if (options.audio) await server.acceptSubscribe(subscriptions.find(sub => sub.name === 'audio')!.id, 203n);
     await send(300n, enc.encode(JSON.stringify(live ? indexed : locations.slice(0, 2))));
+    if (options.audioTimeline) {
+      await server.acceptSubscribe(subscriptions.find(sub => sub.name === 'audio-timeline')!.id, 301n);
+      await send(301n, enc.encode(JSON.stringify(live ? indexed : locations.slice(0, 2))));
+    }
     expect(source.initialize).toHaveBeenCalledOnce(); player.play(); if (options.startPaused !== false) player.pause();
     async function accept(index: number, endObject: bigint, endOfTrack: 0 | 1) {
       const request = fetches[index]; if (!request) throw new Error(`FETCH ${index + 1} was not issued`);

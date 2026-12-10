@@ -23,6 +23,10 @@ export async function locSeekFixture(draft: 14 | 16 | 18 | 22, audio = false, co
   objectTransform?: MoqtPlayerConfig['objectTransform'];
   commandTransform?: MoqtPlayerConfig['commandTransform'];
   timeline?: readonly (readonly [number, readonly [number, number], number])[];
+  /** Audio's own index on a second timeline track; `timeline` then names video only. Empty: subscribed, nothing published yet. */
+  audioTimeline?: readonly (readonly [number, readonly [number, number], number])[];
+  /** Acknowledge a video-only output scope, which a video role replacement requires of its factory. */
+  scopedFrameOutput?: boolean;
 } = {}) {
   const { a, b } = createLoopback();
   if (options.autoNegotiation) Reflect.set(a, 'protocol', `moqt-${draft}`);
@@ -38,7 +42,7 @@ export async function locSeekFixture(draft: 14 | 16 | 18 | 22, audio = false, co
   let now = 100_000;
   let clockHook: (() => void) | undefined;
   server.onFetch = (id, message) => {
-    if (refuseTimelineJoin(server, id, message, requests)) return;
+    if (refuseTimelineJoin(server, id, message, requests) || refuseTimelineJoin(server, id, message, requests, 'audio-timeline')) return;
     if (message.fetch.fetchType !== 1) {
       if (message.fetch.fetchType !== 3) throw new Error('Expected standalone or absolute Joining FETCH');
       joins.push({ id, message }); return;
@@ -64,7 +68,7 @@ export async function locSeekFixture(draft: 14 | 16 | 18 | 22, audio = false, co
   // Catalog and timeline each publish exactly g0/o0 in this fixture.
   server.setLargestLocationProvider(id => {
     const name = requests.find(request => request.id === id)?.name;
-    return name === 'catalog' || name === 'timeline' ? { group: 0n, object: 0n } : published.get(name ?? '') ?? null;
+    return name === 'catalog' || name === 'timeline' || name === 'audio-timeline' ? { group: 0n, object: 0n } : published.get(name ?? '') ?? null;
   });
   server.onError = error => { errors.push(error.message); };
   const serverConnected = server.connect(b, draft < 18 ? { maxRequestId: varint(100n) } : {});
@@ -83,7 +87,7 @@ export async function locSeekFixture(draft: 14 | 16 | 18 | 22, audio = false, co
     ...(options.commandTransform ? { commandTransform: options.commandTransform } : {}),
     createVideoDecoder: () => decoder, createRenderer: () => renderer,
     createAudioDecoder: () => audioDecoder, createAudioOutput: () => audioOutput,
-    createFrameOutput: ({ clock, audio: needsAudio, video: needsVideo }) => {
+    createFrameOutput: ({ clock, audio: needsAudio, video: needsVideo, scope }) => {
       const freshDecoder: VideoDecoderLike = { ...decoder, configure: vi.fn(), decode: vi.fn(), reset: vi.fn(), destroy: vi.fn(), onFrame: null, onError: null };
       const draw = vi.fn(), frames: Array<{ timestamp: number; close: ReturnType<typeof vi.fn> }> = [];
       const freshRenderer: VideoRendererLike = options.producingOutput
@@ -121,7 +125,7 @@ export async function locSeekFixture(draft: 14 | 16 | 18 | 22, audio = false, co
       });
       if (needsAudio) audioOutputs.push({ decoder: freshAudio, output: freshOutput, frames: pcm, head });
       options.beforeFactoryReturn?.();
-      return { ...(needsVideo ? { videoDecoder: freshDecoder, renderer: freshRenderer } : {}), ...(needsAudio ? { audioDecoder: freshAudio, audioOutput: freshOutput } : {}) };
+      return { ...(scope && options.scopedFrameOutput ? { scope } : {}), ...(needsVideo ? { videoDecoder: freshDecoder, renderer: freshRenderer } : {}), ...(needsAudio ? { audioDecoder: freshAudio, audioOutput: freshOutput } : {}) };
     },
     ...options.playerConfig,
   });
@@ -156,12 +160,14 @@ export async function locSeekFixture(draft: 14 | 16 | 18 | 22, audio = false, co
       ...(options.shadowTimeline ? [{ name: 'timeline', namespace: 'live/show',
         packaging: 'mediatimeline', isLive: options.isLive ?? false, mimeType: 'application/json', depends: ['video', 'audio'] }] : []),
       { name: 'timeline', namespace: options.namespace, packaging: 'mediatimeline', isLive: options.isLive ?? false, mimeType: 'application/json',
-        depends: options.audioOnly ? ['audio'] : audio && coverAudio ? ['video', 'audio'] : options.alternative ? ['video', 'alternate-video'] : ['video'] },
+        depends: options.audioOnly ? ['audio'] : audio && coverAudio && !options.audioTimeline ? ['video', 'audio'] : options.alternative ? ['video', 'alternate-video'] : ['video'] },
+      ...(options.audioTimeline ? [{ name: 'audio-timeline', namespace: options.namespace, packaging: 'mediatimeline', isLive: options.isLive ?? false,
+        mimeType: 'application/json', depends: ['audio'] }] : []),
     ] })));
     await flush(256);
     let releaseTimelineAcceptance: (() => void) | undefined;
-    for (const [name, alias] of [['video', 200n], ['audio', 201n], ['timeline', 300n]] as const) {
-      if (name === 'audio' && !audio || name === 'video' && options.audioOnly) continue;
+    for (const [name, alias] of [['video', 200n], ['audio', 201n], ['timeline', 300n], ['audio-timeline', 301n]] as const) {
+      if (name === 'audio' && !audio || name === 'video' && options.audioOnly || name === 'audio-timeline' && !options.audioTimeline) continue;
       const request = requests.find(request => request.name === name)!; expect(request).toBeDefined();
       if (name === 'timeline' && options.timelineBeforeOk) {
         // Accept at the publisher, but hold its real response bytes so media
@@ -178,6 +184,13 @@ export async function locSeekFixture(draft: 14 | 16 | 18 | 22, audio = false, co
     await server.sendObject(timelineStream, 0n, enc.encode(JSON.stringify(entries)));
     let timelineObjectId = 0n;
     await flush(128);
+    const audioTimelineStream = options.audioTimeline ? await server.openSubgroup(301n, 0n, 0n, { publisherPriority: 128 }) : undefined;
+    if (audioTimelineStream !== undefined) streams.push(audioTimelineStream);
+    let audioTimelineObjectId = -1n;
+    const updateAudioTimeline = async (entries: readonly (readonly [number, readonly [number, number], number])[]) => {
+      await server.sendObject(audioTimelineStream!, ++audioTimelineObjectId, enc.encode(JSON.stringify(entries))); await flush(256);
+    };
+    if (options.audioTimeline?.length) await updateAudioTimeline(options.audioTimeline);
     if (options.timelineBeforeOk) {
       expect(player.seekable).toBe(false);
       releaseTimelineAcceptance!(); await flush(128);
@@ -209,6 +222,7 @@ export async function locSeekFixture(draft: 14 | 16 | 18 | 22, audio = false, co
       updateTimeline: async (entries: readonly (readonly [number, readonly [number, number], number])[]) => {
         await server.sendObject(timelineStream, ++timelineObjectId, enc.encode(JSON.stringify(entries))); await flush(256);
       },
+      updateAudioTimeline,
       holdTimelineUpdate: async (entries: readonly (readonly [number, readonly [number, number], number])[]) => {
         timelinePipe.faults.hold = true;
         await server.sendObject(timelineStream, ++timelineObjectId, enc.encode(JSON.stringify(entries)));

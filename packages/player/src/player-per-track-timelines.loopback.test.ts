@@ -6,6 +6,8 @@ import type { VideoDecoderLike } from './interfaces.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { timelinesFixture, video, audio, timeline } from '../test-support/per-track-timelines.js';
 import { flush } from '../../webtransport/src/testkit/loopback.js';
+import { MessageParam, decodeSubscriptionFilter } from '@openmoq/transport';
+import { fixture as mseFixture, init } from '../test-support/seek-live-mse.js';
 
 const entries = (end: number) => [[1000, [1, 0], 0], [end, [2, 0], 0]];
 /** Real renderer decisions over modeled decoder frames. */
@@ -34,8 +36,9 @@ describe.each([18, 22] as const)('per-track timelines draft %s', draft => {
       await f.send('video-index', entries(3000));
       expect(f.loaded).toEqual(['audio-index', 'video-index']); expect(f.player.duration).toBe(3000);
       expect(f.player.hasApplicableMediaTimeline).toBe(true); expect(f.durations).toEqual([3000]);
-      expect(f.player.seekable).toBe(false);
-      await expect(f.player.seek(2000)).rejects.toThrow('Cannot seek: audio track "audio" is not covered by the media timeline');
+      expect(f.player.seekable).toBe(true);
+      // Each role's own index admits the seek; this fixture has no frame output to prepare it with.
+      await expect(f.player.seek(2000)).rejects.toThrow('Frame-mode seek requires createFrameOutput');
       expect(f.errors).toEqual([]);
     } finally { await f.close(); }
   });
@@ -44,9 +47,55 @@ describe.each([18, 22] as const)('per-track timelines draft %s', draft => {
     const f = await timelinesFixture(draft, [video, audio, timeline('shared', ['video', 'audio']), timeline('audio-index', ['audio'])]);
     try {
       expect(f.requests.map(r => r.name)).toEqual(['catalog', 'video', 'audio', 'shared', 'audio-index']);
-      await f.send('shared', entries(3000)); await f.send('audio-index', entries(9000));
+      await f.send('shared', entries(3000)); expect(f.player.seekable).toBe(false);
+      await f.send('audio-index', entries(9000));
       expect(f.player.duration).toBe(3000); expect(f.durations).toEqual([3000]);
+      expect(f.player.seekable).toBe(true);
+    } finally { await f.close(); }
+  });
+
+  it('control: tracks played through MSE still need one shared index to seek', async () => {
+    const f = await mseFixture(draft, false, undefined, { audio: true, audioTimeline: true });
+    try {
+      expect(f.subscriptions.map(sub => sub.name)).toEqual(['catalog', 'video', 'audio', 'timeline', 'audio-timeline']);
+      expect(f.player.duration).toBe(6000); expect(f.player.seekable).toBe(false);
+      await expect(f.player.seek(5000)).rejects.toThrow('Cannot seek: audio track "audio" is not covered by the media timeline');
+      expect(f.fetches).toEqual([]); expect(f.errors).toEqual([]);
+    } finally { await f.destroy(); }
+  });
+
+  it('control: an MSE track the catalog stops declaring still needs the shared index to seek', async () => {
+    const f = await mseFixture(draft, false, undefined, { audio: true, audioTimeline: true });
+    try {
+      // A complete catalog in a new Group: the audio track is gone, both indexes stay.
+      const stream = await f.server.openSubgroup(100n, 1n, 0n, { publisherPriority: 128 }), index = { packaging: 'mediatimeline', isLive: false, mimeType: 'application/json' };
+      await f.server.sendObject(stream, 0n, new TextEncoder().encode(JSON.stringify({ version: '1',
+        initDataList: [{ id: 'video-init', type: 'inline', data: Buffer.from(init).toString('base64') }], tracks: [
+          { name: 'video', packaging: 'locmaf', locmafVersion: '0.3', role: 'video', isLive: false, codec: 'avc1.640028', width: 640, height: 360, bitrate: 500000, initRef: 'video-init' },
+          { ...index, name: 'timeline', depends: ['video'] }, { ...index, name: 'audio-timeline', depends: ['audio'] }] })));
+      await f.server.closeSubgroup(stream); await flush(512);
+      expect(f.player.selection.audio?.name, 'the audio output is still selected').toBe('audio');
       expect(f.player.seekable).toBe(false);
+      await expect(f.player.seek(5000)).rejects.toThrow('Cannot seek: audio track "audio" is not covered by the media timeline');
+      expect(f.fetches).toEqual([]); expect(f.errors).toEqual([]);
+    } finally { await f.destroy(); }
+  });
+
+  it('moves each subscription that is still pending to its own role\'s Location', async () => {
+    const f = await timelinesFixture(draft, [{ ...video, name: 'pending-video' }, { ...audio, name: 'pending-audio' },
+      timeline('video-index', ['pending-video']), timeline('audio-index', ['pending-audio'])],
+    { selection: { videoTrack: { name: 'pending-video' }, audioTrack: { name: 'pending-audio' } } });
+    const seeked = vi.fn(); f.player.on('seeked', seeked);
+    try {
+      await f.send('video-index', entries(3000)); await f.send('audio-index', [[1000, [5, 0], 0], [1900, [6, 3], 0], [9000, [7, 0], 0]]);
+      await f.player.seek(2000); await flush(256);
+      const filters = f.wire.mock.calls.flatMap(([message]) => message.type === 'REQUEST_UPDATE' ? [message] : []).map(message => {
+        const filter = message.parameters.get(MessageParam.SUBSCRIPTION_FILTER)?.[0];
+        return [f.requests.find(r => r.id === message.existingRequestId)?.name, filter instanceof Uint8Array && decodeSubscriptionFilter(filter, draft)];
+      });
+      expect(filters).toEqual([['pending-video', { type: 'AbsoluteStart', startGroup: 1n, startObject: 0n }],
+        ['pending-audio', { type: 'AbsoluteStart', startGroup: 6n, startObject: 3n }]]);
+      expect(seeked.mock.calls).toEqual([[{ type: 'seeked', actualTimeMs: 2000, groupId: 1, objectId: 0 }]]); expect(f.errors).toEqual([]);
     } finally { await f.close(); }
   });
 
