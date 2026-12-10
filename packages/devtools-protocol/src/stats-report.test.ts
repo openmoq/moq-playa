@@ -53,6 +53,12 @@ it('accepts the native video frame total beside dropped frames', () => {
   expect(projectObservation(observation([{ ...base, totalVideoFrames: 99.5 }])).fact).toEqual({ kind: 'stats_report', entries: [base], omitted: 1 });
 });
 
+it('accepts the startup join label on playback', () => {
+  const base = { id: 'playback', type: 'playback', timestamp: 1, state: 'playing', firstFrameRenderedMs: 420 };
+  expect(projectObservation(observation([{ ...base, startupJoin: 'next-group-fallback' }]))).toEqual(observation([{ ...base, startupJoin: 'next-group-fallback' }]));
+  expect(projectObservation(observation([{ ...base, startupJoin: 3 }])).fact).toEqual({ kind: 'stats_report', entries: [base], omitted: 1 });
+});
+
 const sent = { objectsSent: 1, payloadBytesSent: 2, subgroupStreamsOpened: 3, subgroupStreamsClosed: 4,
   subgroupStreamResetsSentByCode: { 2: 5 }, subgroupStreamResetsSentOverflow: 6,
   objectsRefusedByReason: { paused: 7 }, objectsRefusedOverflow: 8, datagramsSent: 9, lastObjectSentMs: 1700000000000 };

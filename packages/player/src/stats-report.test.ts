@@ -1,4 +1,5 @@
-import { MessageParam } from '@openmoq/transport';
+import { MessageParam, varint } from '@openmoq/transport';
+import { encodeLocHeaders, locWireProfileForDraft } from '@openmoq/loc';
 import { describe, expect, it, vi } from 'vitest';
 import { Player } from '../../playa/src/player.js';
 import { MoqtConnection } from '@openmoq/webtransport';
@@ -6,8 +7,10 @@ import { createLoopback, flush } from '../../webtransport/src/testkit/loopback.j
 import { MoqtPlayer } from './player.js';
 import { createStatsSource } from './media-diagnostics.js';
 import type { PlayerConnectionObservation } from './diagnostics.js';
+import type { MoqtPlayerConfig } from './config.js';
+import type { VideoDecoderLike, VideoRendererLike } from './interfaces.js';
 
-function fixture(known = false) {
+function fixture(known = false, config: Partial<MoqtPlayerConfig> = {}) {
   const { a, b } = createLoopback();
   const client = new MoqtConnection(18), server = new MoqtConnection(18, { role: 'server' });
   const requests: bigint[] = [];
@@ -15,7 +18,7 @@ function fixture(known = false) {
   const player = new MoqtPlayer({ url: 'https://relay.example/moq', namespace: 'live', draftVersion: 18,
     createConnection: () => client, createTransport: async () => { void server.connect(b); return a; },
     ...(known ? { knownTracks: { video: { name: 'video', codec: 'av01.0.08M.08' } } }
-      : { catalog: { tracks: [{ name: 'video', role: 'video', packaging: 'loc' as const, codec: 'av01.0.08M.08' }] } }), disableAudio: true });
+      : { catalog: { tracks: [{ name: 'video', role: 'video', packaging: 'loc' as const, codec: 'av01.0.08M.08' }] } }), disableAudio: true, ...config });
   return { player, client, server, requests, async close() { await player.destroy(); await server.close(); } };
 }
 
@@ -294,5 +297,52 @@ it('gathers submitted keyframes only when offered by the diagnostic snapshot', a
     read.mockReturnValue({ ...snapshot, playbackPaths: undefined, keyframesSubmitted: 0 });
     expect((await source.getStats()).get('video-playout')).toMatchObject({ keyframesSubmitted: 0 });
     read.mockRestore();
+  } finally { await h.close(); }
+});
+
+// Modeled decoder and renderer on a manual clock: one frame per chunk, presented when enqueued.
+function framePath() {
+  let now = 0, presented = 0;
+  const decoder: VideoDecoderLike = { configure() {}, flush: async () => {}, reset() {}, destroy() {}, queueDepth: 0, onFrame: null, onError: null,
+    decode: (chunk, time, input) => { decoder.onFrame?.({ timestamp: chunk.timestamp, close() {} }, time, null, input); } };
+  const renderer: VideoRendererLike = { flush() {}, destroy() {}, onFirstFrame: null, onFrameRendered: null, onStall: null,
+    enqueue: () => { if (presented++ === 0) renderer.onFirstFrame?.(); } };
+  return { config: { clock: { now: () => now }, createVideoDecoder: () => decoder, createRenderer: () => renderer },
+    async firstFrame(h: ReturnType<typeof fixture>) {
+      await h.server.acceptSubscribe(h.requests[0]!, 77n); await flush(100);
+      const stream = await h.server.openSubgroup(77n, 2n, 0n, { publisherPriority: 128, hasExtensions: true });
+      await h.server.sendObject(stream, 0n, Uint8Array.of(1), encodeLocHeaders({ captureTimestamp: 2_000_000n,
+        videoFrameMarking: { startOfFrame: true, endOfFrame: true, independent: true, discardable: false, baseLayerSync: false, temporalId: 0 },
+      }, { wireProfile: locWireProfileForDraft(18) })); await flush(100);
+      expect(presented).toBe(0);
+      expect(h.player.stats.ttffBreakdown?.startupJoin ?? null).toBeNull();
+      for (let i = 0; i < 100 && presented === 0; i++) { now += 20_000; h.player.tick(); await flush(8); }
+      expect(h.player.stats.timeToFirstFrameMs).not.toBeNull();
+    } };
+}
+it.each([
+  ['next-group for a known track subscribed at the next group', true, {}, 'next-group'],
+  ['nothing for a known track with an explicit Largest Object filter', true, { subscriptionFilter: { type: 'LargestObject' as const } }, null],
+  ['nothing for a catalog track that is not live', false, {}, null],
+] as const)('reports %s once its first frame is presented', async (_label, known, config, expected) => {
+  const frames = framePath(), h = fixture(known, { ...frames.config, ...config });
+  try {
+    await h.player.load(); await flush(100); h.player.play();
+    expect(h.requests).toHaveLength(1);
+    await frames.firstFrame(h);
+    expect(h.player.stats.ttffBreakdown?.startupJoin ?? null).toBe(expected);
+    const playback = (await createStatsSource(h.player).getStats()).get('playback');
+    if (expected) expect(playback).toMatchObject({ startupJoin: expected });
+    else expect(playback).not.toHaveProperty('startupJoin');
+  } finally { await h.close(); }
+});
+it('reports no startup join when the known track SUBSCRIBE is refused', async () => {
+  const h = fixture(true);
+  try {
+    await h.player.load(); await flush(100);
+    await h.server.rejectSubscribe(h.requests[0]!, varint(0x10n), 'refused'); await flush(100);
+    expect(h.player.stats.ttffBreakdown).toMatchObject({ loadCalledMs: 0, firstFrameRenderedMs: null });
+    expect(h.player.stats.ttffBreakdown?.startupJoin ?? null).toBeNull();
+    expect((await createStatsSource(h.player).getStats()).get('playback')).not.toHaveProperty('startupJoin');
   } finally { await h.close(); }
 });

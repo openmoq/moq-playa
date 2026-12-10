@@ -164,7 +164,7 @@ import { CommandDispatcher, type DispatcherOutputObserver } from './command-disp
 import { LiveCatchUp, type PlaybackRateOutput } from './live-catch-up.js';
 import { LocRateOutput } from './loc-rate-output.js';
 import { StatsAccumulator } from './stats.js';
-import type { PlayerStats, VideoEncodeObservation, VideoPresentationObservation } from './stats.js';
+import type { PlayerStats, TTFFBreakdown, VideoEncodeObservation, VideoPresentationObservation } from './stats.js';
 import type { CmafAssemblerLike, CmafSourceReceipt } from './interfaces.js';
 import { buildConnectUrl, buildSetupOptions, buildSubscribeOptions, invalidGoawayUriReason } from './player-connect.js';
 import { computePlaybackDelayUs,
@@ -1808,10 +1808,31 @@ export class MoqtPlayer {
   /** One initial retrieval and its completed/abandoned fence per issued owner. */
   private readonly warmMediaOwners = new Map<object, WarmMediaOwner>();
 
-  private recordDeliveredObject(obj: { kind: MoqtObject['kind']; trackAlias: bigint; groupId: bigint; objectId: bigint }, pipeline?: PlaybackPipeline): void {
+  /** The original live startup subscription whose join the stats report: the playback inputs it registered under,
+   * its accepted Largest Group, and the Group of the first independent Object playback admitted from it.
+   * Provisional until the first frame takes it. Unset only before that subscription registers, so no later
+   * subscription can hold or revive it. */
+  private startupJoin?: { readonly subscription: object; readonly requestId: bigint; readonly history: boolean;
+    readonly inputs: object | undefined; largest?: bigint | null; first?: bigint } | null;
+
+  /** The Group decoding started from, if that subscription is still active and playback was not reset since it registered. */
+  private takeStartupJoin(): NonNullable<TTFFBreakdown['startupJoin']> | null {
+    const join = this.startupJoin;
+    this.startupJoin = null;
+    if (!join || join.first === undefined || join.inputs !== this.subscriptionManager?.mediaInputGeneration
+        || this.activeSubscriptions.get(join.requestId) !== join.subscription) return null;
+    if (!join.history || join.largest === null) return 'next-group';
+    // Live delivery starts after Largest, so only history can supply an independent Object in its Group.
+    return join.largest === undefined ? null : join.first <= join.largest ? 'current-group' : 'next-group-fallback';
+  }
+
+  /** `independent`: decoding can start at this Object. The media-element gates admit video only from a sync Object (LOCMAF by its sync flag, CMAF by group position). */
+  private recordDeliveredObject(obj: { kind: MoqtObject['kind']; trackAlias: bigint; groupId: bigint; objectId: bigint }, pipeline?: PlaybackPipeline, independent = true): void {
     if (obj.kind !== 'data') return;
     const sub = this.deliverySubscriptions.get(BigInt(obj.trackAlias));
     if (!sub) return;
+    const join = this.startupJoin;
+    if (independent && join?.subscription === sub && join.first === undefined) join.first = BigInt(obj.groupId);
     if (pipeline) this.pipelineSubscriptions.set(pipeline, sub);
     const previous = this.deliveredLocations.get(sub);
     const location = { group: BigInt(obj.groupId), object: BigInt(obj.objectId) };
@@ -3605,7 +3626,8 @@ export class MoqtPlayer {
       this.discardMediaInput(input, 'track superseded'); return;
     }
     const pipeline = mediaType === 'video' ? this.videoPipeline : this.audioPipeline;
-    if (pipeline) this.recordDeliveredObject(frame, pipeline);
+    if (pipeline) this.recordDeliveredObject(frame, pipeline,
+      mediaType !== 'video' || this.independentFrameEntry({ obj: frame, headers, ...(samples ? { samples } : {}) }));
     if (this.roleTimeline.video?.state && pipeline && mediaType === 'video' && frame.kind === 'data') this.noteLiveFrame(_trackName, frame, headers, samples);
     if (!pipeline) this.discardMediaInput(input, 'not attached');
     else if (samples && frame.kind === 'data') pipeline.pushSampleObject(frame, samples, input, {
@@ -5342,7 +5364,7 @@ export class MoqtPlayer {
           this.discardMediaInput(input, deliveryState === PlayerState.PAUSED ? 'paused' : 'route retired'); return;
         }
       }
-      if (pipeline) this.recordDeliveredObject(obj, pipeline);
+      if (pipeline) this.recordDeliveredObject(obj, pipeline, mediaType !== 'video' || this.independentFrameEntry({ obj, headers }));
       if (pipeline && (mediaType === 'video' || mediaType === 'audio') && obj.kind === 'data'
           && !delivery?.backfill && !delivery?.fetched && headers.captureTimestamp !== undefined) {
         const record = this.livePlaybackRecord(), previous = record?.newest.get(mediaType);
@@ -5856,6 +5878,10 @@ export class MoqtPlayer {
               trackName: track.name, mediaType, trackAlias: null,
             });
             this.pendingMediaSubs.set(reqIdBigInt, { trackName: track.name, mediaType });
+            if (this.startupJoin === undefined && (mediaType === 'video' || !wantVideo)) {
+              this.startupJoin = knownTrackOptions.subscriptionFilter?.type !== 'NextGroupStart' ? null : { subscription: this.activeSubscriptions.get(reqIdBigInt)!,
+                requestId: reqIdBigInt, history: false, inputs: this.subscriptionManager?.mediaInputGeneration };
+            }
             // Authorization may delay this registration until after the catalog
             // arrives. Adopt the registered view before ABR can use its ladder.
             if (mediaType === 'video' && this.catalogSlots.catalogReceived && this._catalogState) {
@@ -13594,6 +13620,7 @@ export class MoqtPlayer {
         this.reconsiderMseTrackEnds();
         this._mediaSubsOk++;
         const subscription = this.activeSubscriptions.get(requestId);
+        if (subscription && this.startupJoin?.subscription === subscription) this.startupJoin.largest = largest && largest.group;
         const owner = subscription && this.warmMediaOwners.get(subscription);
         if (owner?.connection === conn && subscription?.trackAlias !== null && subscription?.trackAlias !== undefined) {
           owner.registration = this.subscriptionManager?.captureRoute(subscription.trackAlias) ?? null;
@@ -14268,7 +14295,7 @@ export class MoqtPlayer {
       onAttached: () => this.handleCmafMediaSourceAttached(),
       onFirstFrame: () => {
         if (!ownsCommands()) return;
-        this._stats.recordFirstFrameRendered();
+        this._stats.recordFirstFrameRendered(this.takeStartupJoin());
         this.fulfillCmafBootstrapDeadline('cmaf_first_frame');
         this.log.info('First frame rendered');
         this.emitter.emit('first_frame', { type: 'first_frame' });
@@ -15203,6 +15230,12 @@ export class MoqtPlayer {
             trackName: name, mediaType }, 0, 0, undefined, nsFields);
         }
         if (warmStart) warmOwner = this.armWarmMediaOwner(connAtSubscribe, reqIdBigInt, undefined, conn.draftVersion === 14);
+        // Only the original startup subscription can decide the reported join: video, or audio when no video
+        // is selected. A catalog replacement or any later subscription never creates or replaces the record.
+        if (this.startupJoin === undefined && !recovery && (mediaType === 'video' || !selected.video)) {
+          this.startupJoin = !warmStart && mediaOptions.subscriptionFilter?.type !== 'NextGroupStart' ? null
+            : { subscription, requestId: reqIdBigInt, history: warmStart, inputs: this.subscriptionManager?.mediaInputGeneration };
+        }
         if (!live() || this.activeSubscriptions.get(reqIdBigInt) !== subscription) throw new Error('Media subscription retired before emission');
         if (warmFill) this.registerMediaFetch(reqIdBigInt, {
           trackName: name, mediaType, subscriptionRequestId: reqIdBigInt, trackAlias: null, warmStart: true,
@@ -18727,7 +18760,7 @@ export class MoqtPlayer {
 
   /** Renderer lifecycle for both initial and adopted frame output. */
   private handleFirstFrameRendered(): void {
-    this._stats.recordFirstFrameRendered();
+    this._stats.recordFirstFrameRendered(this.takeStartupJoin());
     this.fulfillCmafBootstrapDeadline('cmaf_first_frame');
     this.log.info('First frame rendered');
     this.emitter.emitReported('first_frame', { type: 'first_frame' });

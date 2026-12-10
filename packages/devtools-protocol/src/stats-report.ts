@@ -60,7 +60,7 @@ const shapes: Record<string, Record<string, Reader<Data>>> = {
     ...fields(nonnegative, 'totalFreezesDuration totalPausesDuration') },
   'audio-playout': { runDryCount: integer, ...fields(nonnegative, 'runDrySilenceMs scheduledDurationMs') },
   'audio-context': { underrunEvents: integer, ...fields(nonnegative, 'underrunDuration totalDuration averageLatency minimumLatency maximumLatency') },
-  playback: { state: label,
+  playback: { ...fields(label, 'state startupJoin'),
     ...fields(integer, 'qualitySwitchCount qualitySwitchCountByReasonOverflow seeksStarted seeksLanded seeksFailed stallCount gapCount gapJumpCount recoveryActionCount decodeErrorCount reconnectCount'),
     ...fields(number, 'timeToFirstFrameMs totalStallDurationMs videoBufferDepth captureTimestampAgeMs avSkewMs avSkewEwmaMs renderCushionMs encodeToPresentationMs loadCalledMs transportConnectedMs setupCompleteMs catalogReceivedMs firstObjectReceivedMs decoderConfiguredMs firstFrameRenderedMs'),
     qualitySwitchCountByDirection: counts(), qualitySwitchCountByReason: counts() },

@@ -58,9 +58,10 @@ export interface VideoPresentationObservation extends Pick<VideoEncodeObservatio
 /**
  * Time-to-first-frame breakdown — each milestone relative to loadCalledMs.
  *
- * All values are wall-clock (Date.now()) milliseconds relative to when load() was called (0).
+ * All times are wall-clock (Date.now()) milliseconds relative to when load() was called (0).
  * A system clock step can skew these durations.
  * null means the stage has not been reached or its time is unknown.
+ * startupJoin is the one label: the group decoding started from, not a time.
  *
  * @see draft-jennings-moq-metrics-02 §4 (startup latency)
  */
@@ -81,7 +82,21 @@ export interface TTFFBreakdown {
   readonly decoderConfiguredMs: number | null;
   /** Time from load() to first video frame rendered to the display surface. */
   readonly firstFrameRenderedMs: number | null;
+  /** The group playback started decoding from, relative to the Largest Group accepted for the live startup
+   * subscription; a label, not a time. It is the group of the first independent Object playback admitted
+   * for the startup track:
+   * 'current-group': the Largest Group itself, which only history can supply (warmStartCurrentGroup).
+   * 'next-group-fallback': a later group, although history was requested.
+   * 'next-group': a later group with no history requested, or the first group of a track that had published nothing.
+   * Committed when firstFrameRenderedMs is set, and never changed. A decoded frame that the renderer drops
+   * before its first presentation is not tracked, nor is an admitted Object the decoder path then discards,
+   * so the first frame shown can come from a later group than the label.
+   * null until then; when that subscription was refused, replaced or handed over, or playback was reset
+   * (pause, seek, recovery), before the first frame; when it did not ask for the next group's start (another filter, or subscribe options without a filter); and for audio
+   * alone on the frame path, which has no first-frame moment. Video decides whenever video is selected. */
+  readonly startupJoin?: 'next-group' | 'current-group' | 'next-group-fallback' | null;
 }
+type StartupJoin = NonNullable<TTFFBreakdown['startupJoin']>;
 
 // ─── PlayerStats ─────────────────────────────────────────────────────
 
@@ -334,6 +349,7 @@ export class StatsAccumulator {
   private _firstObjectReceivedMs: number | null = null;
   private _decoderConfiguredMs: number | null = null;
   private _firstFrameRenderedMs: number | null = null;
+  private _startupJoin: StartupJoin | null = null;
 
   // ── Quality ─────────────────────────────────────────────────
   private _currentBitrate = 0;
@@ -418,9 +434,11 @@ export class StatsAccumulator {
     if (this._decoderConfiguredMs === null) this._decoderConfiguredMs = Date.now();
   }
 
-  /** Mark first video frame rendered. */
-  recordFirstFrameRendered(): void {
-    if (this._firstFrameRenderedMs === null) this._firstFrameRenderedMs = Date.now();
+  /** Mark first video frame rendered, and commit the join decided for the original startup subscription. */
+  recordFirstFrameRendered(startupJoin: StartupJoin | null = null): void {
+    if (this._firstFrameRenderedMs !== null) return;
+    this._firstFrameRenderedMs = Date.now();
+    this._startupJoin = startupJoin;
   }
 
   // ── Quality ─────────────────────────────────────────────────
@@ -675,6 +693,7 @@ export class StatsAccumulator {
           firstObjectReceivedMs: relativeMs(this._firstObjectReceivedMs),
           decoderConfiguredMs: relativeMs(this._decoderConfiguredMs),
           firstFrameRenderedMs: relativeMs(this._firstFrameRenderedMs),
+          startupJoin: this._startupJoin,
         }
       : null;
 

@@ -11,6 +11,7 @@ import { catToken } from '@openmoq/webtransport';
 import { MoqtConnection } from '@openmoq/webtransport';
 import { createLoopback, flush } from '../../webtransport/src/testkit/loopback.js';
 import { MoqtPlayer } from './player.js';
+import type { VideoDecoderLike, VideoRendererLike } from './interfaces.js';
 
 beforeEach(() => vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] }));
 afterEach(() => vi.useRealTimers());
@@ -518,5 +519,33 @@ it('releases the live renderer on public destruction and retains its final count
     await f.player.destroy();
     expect(strongReferences(f.player).has(renderer)).toBe(false);
     expect(f.player.stats.framesDropped).toBe(4);
+  } finally { await f.close(); }
+});
+
+it.each([[false, 'next-group'], [true, null]] as const)('reports the startup join only for the original subscription (catalog replaced before the first frame: %s)', async (replaced, expected) => {
+  // Modeled decoder and renderer on a manual clock: one frame per chunk, presented when enqueued.
+  let nowUs = 0, presented = 0;
+  const decoder: VideoDecoderLike = { configure() {}, flush: async () => {}, reset() {}, destroy() {}, queueDepth: 0, onFrame: null, onError: null,
+    decode: (chunk, time, input) => { decoder.onFrame?.({ timestamp: chunk.timestamp, close() {} }, time, null, input); } };
+  const renderer: VideoRendererLike = { flush() {}, destroy() {}, onFirstFrame: null, onFrameRendered: null, onStall: null,
+    enqueue: () => { if (presented++ === 0) renderer.onFirstFrame?.(); } };
+  const f = await fixture('draft-02', {}, { clock: { now: () => nowUs }, createVideoDecoder: () => decoder, createRenderer: () => renderer });
+  try {
+    let alias = 200n;
+    if (replaced) {
+      await f.update({ initData: 'BAUG' });
+      const requests = f.requests.filter(r => r.name === 'v');
+      expect(requests).toHaveLength(2);
+      alias = 201n; await f.server.acceptSubscribe(requests[1]!.id, alias); await flush(256);
+    }
+    const stream = await f.server.openSubgroup(alias, 5n, 0n, { publisherPriority: 128, hasExtensions: true });
+    await f.server.sendObject(stream, 0n, Uint8Array.of(0, 0, 0, 1, 0x65), encodeLocHeaders({ captureTimestamp: 5_000_000n,
+      videoFrameMarking: { startOfFrame: true, endOfFrame: true, independent: true, discardable: false, baseLayerSync: false, temporalId: 0 },
+    }, { wireProfile: locWireProfileForDraft(23) })); await flush(256);
+    expect(presented).toBe(0);
+    for (let i = 0; i < 100 && presented === 0; i++) { nowUs += 20_000; f.player.tick(); await flush(8); }
+    expect(f.player.stats.timeToFirstFrameMs).not.toBeNull();
+    expect(f.player.stats.ttffBreakdown?.startupJoin ?? null).toBe(expected);
+    expect(f.errors).toEqual([]);
   } finally { await f.close(); }
 });
