@@ -420,7 +420,7 @@ export function decodeFetchObjectHeader(
   pos += flagsBytes;
   validateFetchFlags(flags);
 
-  // End of Range markers (§10.4.4.2): only Group ID and Object ID follow the
+  // End of Range markers (draft-16 §10.4.4.2): only Group ID and Object ID follow the
   // flags. The field diagram leaves Object Payload Length unbracketed, but
   // moxygen, LibMoQ and red5-moq-relay all end the marker after the Object ID
   // (the LibMoQ vectors fetch_eor_*.bin).

@@ -280,9 +280,9 @@ export class SeekCmafInput {
 /**
  * Coverage is measured on emitted presentation time. Without a target, observe ends only.
  *
- * A media timeline lists times in whole milliseconds, rounded down, so the frame
- * listed at a seek target may start up to 1 ms after it. With `listedTarget` that
- * frame covers the target, and `coveredFromSeconds` says where its media begins.
+ * MSF draft-02 §7.1.1 floors explicit-entry media timestamps to integral
+ * milliseconds. With `listedTarget`, a sample starting less than 1 ms after
+ * the target (excluding exactly 1 ms) covers it; `coveredFromSeconds` gives its actual start.
  */
 export function seekChunkCoverage(bytes: Uint8Array, context: LocmafTrackContext, targetMs?: number, retainMinimum = false,
     listedTarget = false) {

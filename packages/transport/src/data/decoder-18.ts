@@ -498,6 +498,7 @@ export function decodeFetchObjectHeader18(
   if (rangeKind !== undefined) {
     const gd = readVi64(buf, pos); pos += gd.bytesRead;
     const od = readVi64(buf, pos); pos += od.bytesRead;
+    // EoR: draft-18 §11.4.4.2, draft-22 §11.4.1.2, draft-23 §11.4.2.
     // Drafts 18/22/23 use marker-only framing as an interoperability choice
     // under ambiguous prose and diagrams; peer encodings omit the length.
     // Drafts 18 and 22 carry absolute IDs; draft 23 delta-codes them.

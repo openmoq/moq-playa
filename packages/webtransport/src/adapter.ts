@@ -9737,8 +9737,8 @@ export class MoqtConnection {
               objectId: item.objectId as bigint,
               ...(item.publisherPriority !== undefined ? { priority: item.publisherPriority } : {}),
             };
-            // Only an Object ends the "first Object" rules: an End of Range
-            // ahead of it leaves nothing for it to inherit from.
+            // Draft-16 §§10.4.4.1–2: only an Object ends the "first Object"
+            // rules; a leading End of Range supplies no prior Object fields.
             isFirstObject = false;
           } else if (!('marker' in item)) {
             // FetchEndOfRange — emit as gap (End of Group / End of Track markers
