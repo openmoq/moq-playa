@@ -11,6 +11,7 @@ import { createControlCodec, varint, RequestError, PublishDoneCode18, type Contr
 import { MoqtConnection } from '@openmoq/webtransport';
 import { PlayerErrorCode, type PlayerError } from './errors.js';
 import { MoqtPlayer } from './player.js';
+import type { MoqtPlayerConfig } from './config.js';
 import { videoInit } from '../../locmaf/test-support/cmaf.js';
 import type { MediaSourceLike, AudioDecoderLike, AudioOutputLike } from './interfaces.js';
 import { connectedPair } from '../../webtransport/src/testkit/pair.js';
@@ -721,7 +722,7 @@ it('honors a positive media Retry Interval even on a new announcement', async ()
 });
 
 // Initial catalog wait uses the same accepted session watch.
-async function waiting(draft: 18 | 22 | 23, mode: 'accepted' | 'refused' | 'off' | 'pending' = 'accepted', holdWatch = false, bootstrap: 'subscribe' | 'auto' = 'subscribe', terminalTtlMs = 10_000) {
+async function waiting(draft: 18 | 22 | 23, mode: 'accepted' | 'refused' | 'off' | 'pending' = 'accepted', holdWatch = false, bootstrap: 'subscribe' | 'auto' = 'subscribe', terminalTtlMs = 10_000, config: Partial<MoqtPlayerConfig> = {}) {
   const pair = await connectedPair(draft, { clientOptions: { terminatedAliasTtlMs: terminalTtlMs } });
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
@@ -740,7 +741,7 @@ async function waiting(draft: 18 | 22 | 23, mode: 'accepted' | 'refused' | 'off'
     else if (mode !== 'pending') void pair.server.acceptSubscribeNamespace(id);
   };
   const player = new MoqtPlayer({ connection: pair.client as unknown as MoqtConnection, url: 'https://relay.invalid/moq', namespace: 'live',
-    catalogBootstrap: bootstrap, publisherWaitMs: mode === 'off' ? 0 : 20_000, disableAudio: true, autoQuality: false });
+    catalogBootstrap: bootstrap, publisherWaitMs: mode === 'off' ? 0 : 20_000, disableAudio: true, autoQuality: false, ...config });
   player.on('error', e => { if (e.error.severity === 'fatal') errors.push(e.error.message); });
   await player.load(); await flush(128);
   const catalogs = () => requests.filter(r => r.name === 'catalog');
@@ -1154,14 +1155,65 @@ describe.each([[18, 'subscribe'], [22, 'subscribe'], [18, 'auto'], [22, 'auto'],
   const payload = (name: string) => new TextEncoder().encode(JSON.stringify({ version: 1, tracks: [
     { name, role: 'video', packaging: 'loc', isLive: true, codec: 'avc1.640028', width: 10, height: 10, renderGroup: 1 },
   ] }));
-  async function ready() {
-    const f = await waiting(draft, 'accepted', false, mode, 20);
+  async function ready(config: Partial<MoqtPlayerConfig> = {}, ttl = 20) {
+    const f = await waiting(draft, 'accepted', false, mode, ttl, config);
     await f.server.acceptSubscribe(f.catalogs()[0]!.id, 50n); await flush(128);
     const stream = await f.server.openSubgroup(50n, 0n, 0n);
     await f.server.sendObject(stream, 0n, payload('video')); await f.server.closeSubgroup(stream); await flush(256);
     expect(f.player.availableVideoTracks[0]?.name).toBe('video');
     return f;
   }
+  it.each(['repeated', 'refused', 'storm', 'healthy', 'long-drain'] as const)('catalog recovery sequence: %s', async scenario => {
+    const ttl = scenario === 'long-drain' ? 200 : 20;
+    const f = await ready({ livenessTimeoutMs: 0,
+      ...(scenario === 'healthy' ? { livenessMaxRestarts: 1, livenessHealthyResetMs: 100 } : {}),
+      ...(scenario === 'long-drain' ? { livenessHealthyResetMs: 100 } : {}),
+    }, ttl);
+    const degraded = vi.fn(); f.player.on('error', e => { if (e.error.severity === 'degraded') degraded(e.error); });
+    const updated = vi.fn(); f.player.on('catalog_updated', updated);
+    const count = scenario === 'repeated' ? 3 : scenario === 'refused' ? 2 : 4;
+    try {
+      for (let n = 1; n <= count; n++) {
+        if (scenario === 'healthy') await f.advance(100);
+        await f.server.publishDone(f.catalogs()[n - 1]!.id, varint(PublishDoneCode18.GOING_AWAY), 'Publisher replaced');
+        await flush(256); await f.advance(ttl - 1);
+        expect(f.catalogs()).toHaveLength(n);
+        await f.advance(1);
+        if (n === 4 && scenario !== 'healthy') {
+          expect(f.catalogs()).toHaveLength(4);
+          expect(degraded).toHaveBeenCalledTimes(1);
+          break;
+        }
+        expect(f.catalogs()).toHaveLength(n + 1);
+        if (scenario === 'refused' && n === 2) {
+          await f.refuse(); expect(degraded).toHaveBeenCalledTimes(1); break;
+        }
+        const alias = BigInt(60 + n);
+        await f.server.acceptSubscribe(f.catalogs()[n]!.id, alias); await flush(128);
+        const stream = await f.server.openSubgroup(alias, BigInt(n), 0n);
+        await f.server.sendObject(stream, 0n, payload(`replacement${n}`));
+        await f.server.closeSubgroup(stream); await flush(256);
+        expect(updated).toHaveBeenCalledTimes(n);
+        expect(updated).toHaveBeenLastCalledWith(expect.objectContaining({ catalog: expect.objectContaining({
+          tracks: expect.arrayContaining([expect.objectContaining({ name: `replacement${n}` })]),
+        }) }));
+        expect(degraded).toHaveBeenCalledTimes(0);
+        if (draft >= 22 && mode === 'auto') {
+          // Inspect private fill ownership: wire success cannot reveal retained outgoing request IDs.
+          const fills = (f.player as unknown as { catalogSlots: { catalogFillRequests: Set<bigint> } }).catalogSlots.catalogFillRequests;
+          for (const old of f.catalogs().slice(0, -1)) expect(fills.has(old.id)).toBe(false);
+          expect(fills.has(f.catalogs()[n]!.id)).toBe(true);
+        }
+      }
+      const requests = f.catalogs().length;
+      const retained = f.player.availableVideoTracks[0]?.name;
+      await f.advance(30_000);
+      expect(f.catalogs()).toHaveLength(requests);
+      expect(f.player.availableVideoTracks[0]?.name).toBe(retained);
+      expect(degraded).toHaveBeenCalledTimes(['refused', 'storm', 'long-drain'].includes(scenario) ? 1 : 0);
+      expect(f.errors).toEqual([]);
+    } finally { await f.close(); }
+  });
   it.each([PublishDoneCode18.TRACK_ENDED, PublishDoneCode18.UNAUTHORIZED])('preserves catalog terminal status %s', async status => {
     const f = await ready();
     try {

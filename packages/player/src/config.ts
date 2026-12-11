@@ -592,6 +592,9 @@ export interface RecoveryConfig {
   /**
    * Maximum delivery-restart attempts per starvation incident before
    * escalating to a fatal MEDIA_STARVED error. Default: 3.
+   * Also bounds catalog feed recoveries with a counter separate from media tracks,
+   * even when livenessTimeoutMs is 0. Catalog exhaustion emits a degraded error
+   * and retains the catalog; it does not emit MEDIA_STARVED.
    */
   readonly livenessMaxRestarts?: number;
 
@@ -604,6 +607,10 @@ export interface RecoveryConfig {
   /**
    * Uninterrupted healthy delivery for this long resets the restart
    * budget. Default: 30_000.
+   * The separate catalog recovery budget resets after this much live uptime
+   * from adoption to PUBLISH_DONE receipt, excluding preparation and drain time,
+   * even when livenessTimeoutMs is 0. Exhaustion retains the catalog with a
+   * degraded error rather than MEDIA_STARVED.
    */
   readonly livenessHealthyResetMs?: number;
 }

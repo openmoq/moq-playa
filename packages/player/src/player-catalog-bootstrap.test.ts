@@ -1221,8 +1221,8 @@ describe('catalog bootstrap wiring — review-finding coverage', () => {
 
 describe('catalog bootstrap wiring — staged-recovery races', () => {
     /** Bring a player to READY, then trigger retriable DONE + drain → candidate. */
-    async function toCandidate(adapter: ReturnType<typeof createMockAdapter>) {
-        const loaded = await loadPlayer(adapter);
+    async function toCandidate(adapter: ReturnType<typeof createMockAdapter>, cfg?: Partial<MoqtPlayerConfig>) {
+        const loaded = await loadPlayer(adapter, cfg);
         await flush();
         ackCatalog(adapter);
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
@@ -1338,18 +1338,18 @@ describe('catalog bootstrap wiring — staged-recovery races', () => {
     /** Complete the candidate's prefix → adoption. */
     async function adoptCandidate(
         adapter: ReturnType<typeof createMockAdapter>,
-        candSubReqId: bigint, candFetchReqId: bigint, alias: bigint,
+        candSubReqId: bigint, candFetchReqId: bigint, alias: bigint, stream = 500n, group = 8n,
     ): Promise<void> {
         adapter._triggerMessage({
             type: 'SUBSCRIBE_OK', requestId: varint(candSubReqId), trackAlias: varint(alias),
             parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
-        await deliverFetchObject(adapter, candFetchReqId, 500n, 8n, 0n, enc(CATALOG));
+        await deliverFetchObject(adapter, candFetchReqId, stream, group, 0n, enc(CATALOG));
         adapter._triggerMessage({
             type: 'FETCH_OK', requestId: varint(candFetchReqId), endOfTrack: 0,
-            endLocation: { group: varint(8n), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
+            endLocation: { group: varint(group), object: varint(1n) }, parameters: new Map(), trackExtensions: new Map(),
         } as unknown as ControlMessage);
-        adapter._triggerStreamClosed(500n);
+        adapter._triggerStreamClosed(stream);
         await flush(); await flush();
     }
 
@@ -1397,34 +1397,145 @@ describe('catalog bootstrap wiring — staged-recovery races', () => {
         } finally { await player.destroy(); }
     });
 
-    it('the ADOPTED coordinator stays live — post-adoption deltas update state; a further retriable DONE degrades (one per generation)', async () => {
+    const catalogCalls = (adapter: ReturnType<typeof createMockAdapter>) =>
+        adapter.subscribe.mock.calls.filter((c: unknown[]) => new TextDecoder().decode(c[1] as Uint8Array) === 'catalog');
+    function endFeed(adapter: ReturnType<typeof createMockAdapter>, id: bigint) {
+        adapter._triggerMessage({ type: 'PUBLISH_DONE', requestId: varint(id), statusCode: varint(6n),
+            streamCount: varint(0n), errorReason: 'publisher replaced' } as ControlMessage);
+    }
+    async function drainFeed(adapter: ReturnType<typeof createMockAdapter>, id: bigint) {
+        catalogCalls(adapter).at(-1)![2].onDrained(id);
+        await flush(); await flush();
+    }
+
+    it('clears the old bootstrap FETCH when a refused recovery FETCH adopts live', async () => {
+        const adapter = createMockAdapter(18);
+        const { player, events, candSubReqId, candFetchReqId } = await toCandidate(adapter);
+        // Inspect private request ownership and coordinator life: retained public catalog data cannot expose stale routing.
+        const slots = (player as unknown as { catalogSlots: {
+            bootstrapFetch: { reqId: bigint } | null;
+            catalogRecovery: { fetch: unknown } | null;
+            catalogBootstrapCoord: { phase: string } | null;
+        } }).catalogSlots;
+        try {
+            expect(slots.bootstrapFetch?.reqId).toBe(3n);
+            ackCatalog(adapter, candSubReqId, 9n);
+            adapter._triggerMessage({ type: 'REQUEST_ERROR', requestId: varint(candFetchReqId),
+                errorCode: varint(0x10n), retryInterval: varint(0n), errorReason: 'refused',
+            } as unknown as ControlMessage);
+            await flush();
+            expect(slots.catalogRecovery).not.toBeNull();
+            expect(slots.catalogRecovery!.fetch).toBeNull();
+            adapter._triggerObject(700n, { kind: 'data', trackAlias: 9n, groupId: 8n,
+                subgroupId: 0n, objectId: 0n, publisherPriority: 128, payload: enc(CATALOG) } as MoqtObject);
+            adapter._triggerStreamClosed(700n);
+            await flush(); await flush();
+            expect(events).toEqual(['catalog_received', 'catalog_updated']);
+            expect(slots.catalogRecovery).toBeNull();
+            const adopted = slots.catalogBootstrapCoord;
+            expect(adopted?.phase).toBe('live');
+            expect.soft(slots.bootstrapFetch).toBeNull();
+            adapter._triggerGoawayNotice({ scope: 'request', requestId: 3n, newSessionUri: '' });
+            await flush();
+            expect(slots.catalogBootstrapCoord).toBe(adopted);
+            expect(adopted?.phase).toBe('live');
+        } finally { await player.destroy(); }
+    });
+
+    it('repeated adopted catalogs retain live deltas and stop at the restart budget', async () => {
         const adapter = createMockAdapter(16);
-        const { events, errors, candSubReqId, candFetchReqId } = await toCandidate(adapter);
-        await adoptCandidate(adapter, candSubReqId, candFetchReqId, 9n);
-        expect(events).toEqual(['catalog_received', 'catalog_updated']);   // adoption
+        const { player, events, errors, candSubReqId, candFetchReqId } = await toCandidate(adapter);
+        // Inspect private route ownership: public updates cannot reveal retained stream or alias entries.
+        const internals = player as unknown as { catalogSlots: { bootstrapFetchStreams: Map<bigint, unknown>;
+            catalogLiveStreams: Map<bigint, unknown> }; pendingAliasBinds: Set<bigint> };
+        let id = candSubReqId, fetch = candFetchReqId;
+        try {
+            for (let n = 1; n <= 3; n++) {
+                const alias = BigInt(8 + n), group = BigInt(8 * n);
+                await adoptCandidate(adapter, id, fetch, alias, BigInt(500 + n), group);
+                if (n !== 2) {
+                    const before = events.length;
+                    adapter._triggerObject(BigInt(600 + n), {
+                        kind: 'data', trackAlias: varint(alias), groupId: varint(group), subgroupId: varint(0n),
+                        objectId: varint(1n), publisherPriority: 128, extensions: undefined,
+                        payload: enc({ deltaUpdate: [{ op: 'add', tracks: [{ name: 'late', packaging: 'loc', renderGroup: 1, isLive: true, role: 'caption', codec: 'wvtt' }] }] }),
+                    } as unknown as MoqtObject);
+                    adapter._triggerStreamClosed(BigInt(600 + n));
+                    await flush();
+                    expect(events.length).toBe(before + 1);
+                }
+                expect(internals.catalogSlots.bootstrapFetchStreams.size).toBe(0);
+                expect(internals.catalogSlots.catalogLiveStreams.size).toBe(0);
+                expect(internals.pendingAliasBinds.has(id)).toBe(false);
+                expect(errors).toEqual([]);
+                if (n < 3) {
+                    endFeed(adapter, id); await drainFeed(adapter, id);
+                    expect(catalogCalls(adapter)).toHaveLength(n + 2);
+                    id = BigInt(adapter.joiningFetch.mock.calls[n + 1]![0].joiningRequestId);
+                    fetch = BigInt(await adapter.joiningFetch.mock.results[n + 1]!.value);
+                }
+            }
+            expect(catalogCalls(adapter)).toHaveLength(4);
+            endFeed(adapter, id); await drainFeed(adapter, id);
+            expect(errors).toEqual([expect.objectContaining({ severity: 'degraded' })]);
+            const before = [...events];
+            adapter._triggerObject(900n, { kind: 'data', trackAlias: 11n, groupId: 99n, subgroupId: 0n,
+                objectId: 0n, publisherPriority: 128, payload: enc(CATALOG) } as MoqtObject);
+            adapter._triggerStreamClosed(900n); await flush();
+            expect(events).toEqual(before);
+            expect(catalogCalls(adapter)).toHaveLength(4);
+        } finally { await player.destroy(); }
+    });
 
-        // Post-adoption LIVE DELTA on the candidate's alias must apply.
-        adapter._triggerObject(600n, {
-            kind: 'data', trackAlias: varint(9n), groupId: varint(8n), subgroupId: varint(0n),
-            objectId: varint(1n), publisherPriority: 128, extensions: undefined,
-            payload: enc({ deltaUpdate: [{ op: 'add', tracks: [{ name: 'late', packaging: 'loc', renderGroup: 1, isLive: true, role: 'caption', codec: 'wvtt' }] }] }),
-        } as unknown as MoqtObject);
-        await flush();
-        expect(events).toEqual(['catalog_received', 'catalog_updated', 'catalog_updated']);
+    it.each([14, 16] as const)('repeats AbsoluteStart catalog recovery on draft %i', async draft => {
+        const adapter = createMockAdapter(draft);
+        const { player, errors, events } = await loadPlayer(adapter, { draftVersion: draft, catalogBootstrap: 'subscribe' });
+        try {
+            for (let n = 0; n <= 3; n++) {
+                expect(catalogCalls(adapter)).toHaveLength(n + 1);
+                const call = catalogCalls(adapter)[n]!;
+                const index = adapter.subscribe.mock.calls.indexOf(call);
+                const id = BigInt(await adapter.subscribe.mock.results[index]!.value), alias = BigInt(n + 1);
+                expect(call[2].subscriptionFilter.type).toBe('AbsoluteStart');
+                ackCatalog(adapter, id, alias);
+                adapter._triggerObject(BigInt(700 + n), { kind: 'data', trackAlias: alias, groupId: BigInt(n),
+                    subgroupId: 0n, objectId: 0n, publisherPriority: 128, payload: enc(CATALOG) } as MoqtObject);
+                adapter._triggerStreamClosed(BigInt(700 + n)); await flush();
+                expect(events).toHaveLength(n + 1);
+                if (n < 3) { endFeed(adapter, id); await drainFeed(adapter, id); }
+            }
+            expect(errors).toEqual([]);
+            expect(adapter.joiningFetch).not.toHaveBeenCalled();
+        } finally { await player.destroy(); }
+    });
 
-        // A SECOND retriable DONE (on the adopted subscription) must not be
-        // inert: it reports degraded (one recovery per generation).
-        const candOpts = adapter.subscribe.mock.calls.find(
-            (c: unknown[]) => (c[2] as { onDrained?: unknown })?.onDrained !== undefined
-                && (c[2] as { subscriptionFilter?: { type?: string } })?.subscriptionFilter?.type === 'LargestObject'
-                && adapter.subscribe.mock.calls.indexOf(c) > 0)?.[2];
-        adapter._triggerMessage({
-            type: 'PUBLISH_DONE', requestId: varint(candSubReqId), statusCode: varint(0x6n),
-            streamCount: varint(0n), errorReason: 'again',
-        } as unknown as ControlMessage);
-        candOpts.onDrained(candSubReqId);
-        await flush();
-        expect(errors.length).toBeGreaterThan(0);   // NOT silently inert
+    it.each(['short', 'healthy', 'queued', 'ended-before-adoption'] as const)(
+        'measures catalog uptime at receipt: %s', async scenario => {
+        // Only performance is fake: the mock's asynchronous flush remains real.
+        vi.useFakeTimers({ toFake: ['performance'] });
+        const adapter = createMockAdapter(16);
+        const { player, errors, candSubReqId: id, candFetchReqId: fetch } = await toCandidate(adapter,
+            { livenessMaxRestarts: 1, livenessHealthyResetMs: 100 });
+        try {
+            vi.useRealTimers(); vi.useFakeTimers({ toFake: ['performance'] });
+            if (scenario === 'ended-before-adoption') { ackCatalog(adapter, id, 9n); endFeed(adapter, id); }
+            await adoptCandidate(adapter, id, fetch, 9n);
+            expect(performance.now()).toBe(0);
+            await vi.advanceTimersByTimeAsync(scenario === 'healthy' ? 100 : 99);
+            let release: (() => void) | undefined;
+            if (scenario === 'queued') {
+                // Hold private payload preparation: public events cannot separate DONE receipt from queued handling.
+                const inner = player as unknown as { catalogSlots: object; msfQueue(owner: object): import('./msf-payload.js').MsfPayloadQueue };
+                const pending = new Promise<Uint8Array>(resolve => { release = () => resolve(new Uint8Array()); });
+                inner.msfQueue(inner.catalogSlots).run(() => pending, () => {}, error => { throw error; }, () => true);
+            }
+            if (scenario !== 'ended-before-adoption') endFeed(adapter, id);
+            await vi.advanceTimersByTimeAsync(20);
+            release?.(); await flush();
+            await drainFeed(adapter, id);
+            expect(catalogCalls(adapter)).toHaveLength(scenario === 'healthy' ? 3 : 2);
+            expect(errors).toEqual(scenario === 'healthy' ? [] : [expect.objectContaining({ severity: 'degraded' })]);
+        } finally { await player.destroy(); vi.useRealTimers(); }
     });
 
     it('retired-alias traffic racing the candidate SUBSCRIBE_OK parks and replays ONLY into the candidate', async () => {
@@ -1723,8 +1834,8 @@ describe('catalog bootstrap wiring — staged-recovery races', () => {
 describe('catalog bootstrap wiring — candidate adoption and ownership tombstones', () => {
     const MALFORMED = new TextEncoder().encode('{not json');
 
-    async function toCandidate(adapter: ReturnType<typeof createMockAdapter>) {
-        const loaded = await loadPlayer(adapter);
+    async function toCandidate(adapter: ReturnType<typeof createMockAdapter>, cfg?: Partial<MoqtPlayerConfig>) {
+        const loaded = await loadPlayer(adapter, cfg);
         await flush();
         ackCatalog(adapter);
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
@@ -2075,7 +2186,7 @@ describe('catalog bootstrap wiring — terminal drain and shared parking budgets
     it('second retriable → drained (recovery declined) → late object is NOT applied', async () => {
         const adapter = createMockAdapter(16);
         // First retriable DONE → candidate → adopt (consumes the recovery budget).
-        const loaded = await loadPlayer(adapter);
+        const loaded = await loadPlayer(adapter, { livenessMaxRestarts: 1 });
         await flush();
         ackCatalog(adapter);
         await deliverFetchObject(adapter, 3n, 100n, 5n, 0n, enc(CATALOG));
@@ -2108,7 +2219,7 @@ describe('catalog bootstrap wiring — terminal drain and shared parking budgets
         expect(loaded.events).toEqual(['catalog_received', 'catalog_updated']);   // adopted
 
         // SECOND retriable DONE on the adopted feed: recovery is declined
-        // (one per generation) — the route must be retired, not left live.
+        // (restart budget exhausted) — the route must be retired, not left live.
         const candOpts = adapter.subscribe.mock.calls.find(
             (c: unknown[], i: number) => i > 0
                 && (c[2] as { onDrained?: unknown })?.onDrained !== undefined
