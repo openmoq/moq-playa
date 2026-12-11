@@ -102,6 +102,44 @@ describe('MSE output owned by a seek', () => {
     expect(f.failed).not.toHaveBeenCalled(); f.output.cancel();
   });
 
+  it.each(['before', 'after'] as const)('fails promptly when audio ends %s late video covers', async order => {
+    const f = fixture(['video', 'audio']);
+    const audio = f.append('audio', 5.000333); f.terminal(0); await audio;
+    if (order === 'before') f.output.end('audio');
+    expect(f.failed).not.toHaveBeenCalled();
+    const video = f.output.append('video', Uint8Array.of(1), 'video', 3n, 'video',
+      { endTimeSeconds: 6, coversTarget: true, coveredFromSeconds: 5.000333 });
+    const done = order === 'before' ? expect(video).rejects.toThrow('Seek audio FETCH ended before target coverage') : video;
+    f.terminal(1); await done;
+    if (order === 'after') {
+      expect(f.failed).not.toHaveBeenCalled(); f.output.end('audio');
+    }
+    expect(f.failed).toHaveBeenCalledExactlyOnceWith(new Error('Seek audio FETCH ended before target coverage'));
+    expect(f.resource.position).not.toHaveBeenCalled(); f.output.cancel();
+  });
+
+  it('rejects a short final sample under the conservative 1 ms overlap policy', async () => {
+    const f = fixture();
+    const work = f.output.append('video', Uint8Array.of(1), 'video', 3n, 'video',
+      { endTimeSeconds: 5.0008, coversTarget: true, coveredFromSeconds: 5.000333 });
+    f.terminal(0); await work; expect(f.failed).not.toHaveBeenCalled();
+    f.output.end('video');
+    expect(f.failed).toHaveBeenCalledExactlyOnceWith(new Error('Seek video FETCH ended before target coverage'));
+    expect(f.resource.position).not.toHaveBeenCalled(); f.output.cancel();
+  });
+
+  it('does not fail on EOF after native positioning has started', async () => {
+    const f = fixture();
+    const work = f.output.append('video', Uint8Array.of(1), 'video', 3n, 'video',
+      { endTimeSeconds: 5.002, coversTarget: true, coveredFromSeconds: 5.000333 });
+    f.terminal(0); await work;
+    expect(f.resource.position).toHaveBeenCalledExactlyOnceWith(5.000333);
+    f.output.end('video');
+    expect(f.failed).not.toHaveBeenCalled();
+    f.land(5.0005); await settle(); expect(f.adopted).toHaveBeenCalledOnce();
+    expect(f.failed).not.toHaveBeenCalled(); f.output.cancel();
+  });
+
   it('requires every selected role to append target coverage, rather than borrowing video readiness for audio', async () => {
     const f = fixture(['video', 'audio']);
     const video = f.append('video'); f.terminal(0); await video;

@@ -82,6 +82,39 @@ function fixture(audio = false, autoAccept = true, audioIndex = shared) {
 describe('owned historical MSE media', () => {
   // Audio's own entry: 4500 ms at [7,0]; video's stays 4000 ms at [3,0].
   const own = { location: { groupId: 7n, objectId: 0n }, mediaPts: 4500 };
+  it('positions a user seek using tolerant coverage from the indexed frame', async () => {
+    const f = fixture();
+    // The later Object begins 0.4 ms after the requested time.
+    f.options.targetMs = 5000.6;
+    f.startPages();
+    const first = { ...f.object('video'), payload: buildChunk({ trackId: 1, bmdt: 4000n,
+      samples: [{ duration: 1000, size: 4, flags: SYNC_FLAGS }], mdat: new Uint8Array(4) }) };
+    await f.receivers.get('video')!.onObject(first);
+    expect(f.resource.position).not.toHaveBeenCalled();
+    await f.receivers.get('video')!.onObject(f.object('video', 5001n, 1n));
+    expect(f.resource.position).toHaveBeenCalledExactlyOnceWith(5.001);
+    f.land(); await settle(); expect(f.failed).not.toHaveBeenCalled();
+  });
+
+  it('keeps role-replacement target coverage exact', async () => {
+    const f = fixture(); f.startPages();
+    await f.receivers.get('video')!.onObject(f.object('video'));
+    f.land(); await settle();
+    const onPageError = vi.fn(), ready = vi.fn();
+    const candidate = f.playback.prepareRole({ track: f.options.tracks[0]!,
+      location: { groupId: 4n, objectId: 0n }, mediaPts: 6000, timestampRounding: 'floor', targetMs: 5999.6,
+      placement: { sourceTimeUs: 6000000n, rebasedTimeUs: { numerator: 6000000n, denominator: 1n } },
+      onPageDrained: vi.fn(), onPageError, onError: vi.fn() });
+    void candidate.ready.then(ready, () => {});
+    const page = {}, receiver = candidate.beginPage(page); candidate.acceptPage(page, true);
+    await receiver.onObject(f.object('video', 6000n, 0n, 4));
+    expect(ready).not.toHaveBeenCalled();
+    receiver.onClosed('fin'); await settle();
+    expect(onPageError).toHaveBeenCalledWith(page, expect.objectContaining({ message: 'Seek video page ended before target coverage' }));
+    expect(ready).not.toHaveBeenCalled();
+    expect(f.resource.appendChunk).toHaveBeenCalledTimes(1);
+  });
+
   it('checks each role\'s first sample against its own entry when the roles are on different indexes', async () => {
     const f = fixture(true, true, own); f.startPages();
     await f.receivers.get('video')!.onObject(f.object('video'));

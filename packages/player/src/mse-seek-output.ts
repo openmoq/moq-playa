@@ -248,7 +248,8 @@ export class MseSeekOutput {
     if (state?.suspension) throw new Error('Seek media role is suspended');
     if (!state || state.ended) return;
     state.ended = true;
-    if (!state.covered) this.fail(new Error(`Seek ${role} FETCH ended before target coverage`));
+    if (!state.covered) { this.fail(new Error(`Seek ${role} FETCH ended before target coverage`)); return; }
+    this.failEndedBeforeTarget();
   }
 
   setPlaying(playing: boolean): void {
@@ -282,13 +283,33 @@ export class MseSeekOutput {
     }
   }
 
+  private targetTime(): number {
+    return Math.max(this.options.targetMs / 1000, ...[...this.roles.values()].map(state => state.coveredFromSeconds ?? 0));
+  }
+
+  private failEndedBeforeTarget(): boolean {
+    if (this.positioning) return false;
+    const time = this.targetTime();
+    if (time <= this.options.targetMs / 1000) return false;
+    for (const [role, state] of this.roles) {
+      if (state.ended && (state.appendedEndSeconds ?? 0) < time + 0.001) {
+        this.fail(new Error(`Seek ${role} FETCH ended before target coverage`));
+        return true;
+      }
+    }
+    return false;
+  }
+
   private maybePosition(): void {
     if (this.positioning || ![...this.roles.values()].every(state => state.covered)) return;
     const target = this.options.targetMs / 1000;
     // A role whose media begins just after the target has nothing buffered at it.
-    const time = Math.max(target, ...[...this.roles.values()].map(state => state.coveredFromSeconds ?? 0));
-    // Every role must then reach past that later time, or there is no buffered
-    // range to move the playhead into and the element ignores the request.
+    const time = this.targetTime();
+    if (this.failEndedBeforeTarget()) return;
+    // Conservatively require a margin of overlap past the adjusted time; this
+    // can reject a common interval shorter than 1 ms, even at EOF.
+    // Maximum appended end assumes continuous coverage near that time, not
+    // interval membership: a hole can cause a native-seek timeout or a browser-clamped landing.
     if (time > target && [...this.roles.values()].some(state => (state.appendedEndSeconds ?? 0) < time + 0.001)) return;
     this.positioning = true;
     let work: Promise<MediaSeekSample>;
