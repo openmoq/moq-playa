@@ -498,8 +498,8 @@ export function decodeFetchObjectHeader18(
   if (rangeKind !== undefined) {
     const gd = readVi64(buf, pos); pos += gd.bytesRead;
     const od = readVi64(buf, pos); pos += od.bytesRead;
-    // The marker ends after the Object ID in every draft, as moxygen, LibMoQ and
-    // red5-moq-relay encode it.
+    // Drafts 18/22/23 use marker-only framing as an interoperability choice
+    // under ambiguous prose and diagrams; peer encodings omit the length.
     // Drafts 18 and 22 carry absolute IDs; draft 23 delta-codes them.
     const { groupId, objectId } = isDraft23(version)
       ? decodeEndOfRange23(gd.value, od.value, prior, isFirstObject, groupOrder)

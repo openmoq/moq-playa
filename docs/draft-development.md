@@ -14,20 +14,22 @@ file separation alone does not prove compatibility.
 
 ## FETCH End-of-Range Framing
 
-Draft 22 Figure 28 includes Object Payload Length, while section 11.4.1.2's
-End-of-Range field omissions do not settle whether it is present. The same
-ambiguity exists in draft 18. [Working-group issue 1861](https://github.com/moq-wg/moq-transport/issues/1861)
+Draft 16 Figure 31, draft 18 Figure 27 and draft 22 Figure 29 include Object
+Payload Length, while their End-of-Range prose does not settle whether it is
+present. [Working-group issue 1861](https://github.com/moq-wg/moq-transport/issues/1861)
 records the question but does not supply a technical resolution.
 
-Draft 22 uses the marker-only form from the initial draft-21 implementation,
-without a payload-length field. That is an explicit interoperability choice, not
-a claim that the ambiguity has been resolved. Drafts 14/16/18 retain their
-existing zero-length field. Literal-byte tests cover both forms and a following
-object, so one draft's change cannot silently shift another draft's parser.
+Drafts 16, 18, 22 and 23 use marker-only End-of-Range framing, ending after
+Group ID and Object ID. This is an explicit interoperability choice under
+ambiguous prose and diagrams: moxygen, red5-moq-relay and LibMoQ omit the length.
+It deliberately replaces the earlier draft-16/18 zero-length preservation.
+Draft 14 has no such marker; its ordinary FETCH Objects retain Payload Length
+and use Object Status when that length is zero. Literal-byte tests pin the
+selected framing and the boundary before a following Object.
 
-Revisit the draft-22 choice when the text is clarified. Do not add a parser that
-guesses between both forms: the optional zero would be ambiguous with subsequent
-object bytes. Independent peer testing must cover this framing before a release;
+Revisit this choice when the text is clarified. Do not add a parser that guesses
+between both forms: the optional zero would be ambiguous with subsequent Object
+bytes. Independent peer testing must cover this framing before a release;
 same-implementation loopbacks cannot resolve a disagreement between drafts or peers.
 
 Draft 23 changes the End-of-Range IDs (absolute only as the first entry, then

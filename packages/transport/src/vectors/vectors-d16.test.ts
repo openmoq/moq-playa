@@ -11,8 +11,8 @@
  * draft-14 has distinct wire quirks and is intentionally NOT covered here (a d14
  * corpus would need its own separately-authored expectations).
  *
- * Three LibMoQ vectors currently DIVERGE from Playa's draft-16 codec (see
- * {@link KNOWN_DIVERGENCES}); they are documented + asserted-as-diverging rather
+ * One LibMoQ vector currently DIVERGES from Playa's draft-16 codec (see
+ * {@link KNOWN_DIVERGENCES}); it is documented + asserted-as-diverging rather
  * than silently skipped, so a future codec change that resolves the divergence
  * fails this test and prompts moving the vector into the passing set.
  */

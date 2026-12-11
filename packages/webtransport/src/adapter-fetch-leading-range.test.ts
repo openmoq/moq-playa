@@ -23,6 +23,26 @@ async function settle(): Promise<void> {
 }
 
 describe('FETCH response opening with an End of Range', () => {
+  it('rejects a first draft-16 Object that inherits Priority after a leading range', async () => {
+    const p = await connectedPair(16); connections.push(p.client, p.server);
+    const recv: MoqtObject[] = [];
+    p.client.onObject = (_sid, object) => recv.push(object);
+    let requestId = -1n;
+    p.server.onFetch = rid => { requestId = rid; };
+    await p.client.fetch(ns('live'), nm('vid'), {
+      startGroup: varint(0), startObject: varint(0), endGroup: varint(9), endObject: varint(0),
+    });
+    await settle();
+    const writer = (await p.b.createUnidirectionalStream()).getWriter();
+    await writer.write(encodeFetchHeader({ requestId }));
+    // Literal marker-only range, then Group 1 / Object 4 with no Priority field.
+    await writer.write(Uint8Array.of(0x40, 0x8c, 1, 3,
+      FetchFlags.GROUP_ID | FetchFlags.OBJECT_ID, 1, 4, 1, 0xaa));
+    await writer.close(); await settle();
+    expect(p.a.closeInfo).toMatchObject({ closeCode: 0x3, reason: expect.stringMatching(/First fetch object cannot inherit Priority/) });
+    expect(recv.filter(object => object.kind === 'data')).toEqual([]);
+  });
+
   it.each([[16, true], [16, false], [18, true], [18, false]] as const)(
     'draft-%s: nonExistent=%s is a gap and the Objects after it are delivered', async (draft, nonExistent) => {
       const p = await connectedPair(draft);
