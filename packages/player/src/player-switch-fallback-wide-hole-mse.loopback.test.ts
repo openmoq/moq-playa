@@ -101,6 +101,14 @@ function publisherOn(server: MoqtConnection, serverTransport: { uniOut: Array<{ 
     }
     await settle();
   }
+  /** End a group's open stream without sending the rest of it. */
+  async function endGroup(track: Track, group: bigint, how: 'fin' | 'reset') {
+    const key = `${track}:${group}`, stream = streams.get(key);
+    if (stream === undefined) throw new Error(`no open stream for ${key}`);
+    streams.delete(key);
+    await (how === 'fin' ? server.closeSubgroup(stream) : server.resetSubgroup(stream));
+    await settle();
+  }
   async function publishGroup(track: Track, group: bigint) { for (let o = 0n; o < OBJECTS_PER_GROUP; o++) await publish(track, group, o, { closeGroup: o === OBJECTS_PER_GROUP - 1n }); }
   async function serveRange(stream: bigint, track: Track, start: Loc, endExclusive: Loc) {
     for (const item of [...cache[track]]) {
@@ -152,7 +160,7 @@ function publisherOn(server: MoqtConnection, serverTransport: { uniOut: Array<{ 
     await server.acceptSubscribe(req.id, ALIAS[track], largest ? { parameters: new Map([[MessageParam.LARGEST_OBJECT, [legacy ?? largest]]]) } : undefined);
     subscribed.add(track); await settle(); return req;
   }
-  return { cache, fetches, served, resolved, largestOf, publish, publishGroup, answerFill, requestOf, accept,
+  return { cache, fetches, served, resolved, largestOf, publish, publishGroup, endGroup, answerFill, requestOf, accept,
     setMode(next: HistoryMode) { mode = next; },
     /** The subscriber dropped this track: stop sending it. */
     stop(track: Track) { subscribed.delete(track); },
@@ -183,6 +191,9 @@ async function fixture(draft: Draft, options: { targetCodec?: string; upperRung?
     return out;
   };
   const { a, b } = createLoopback();
+  // Let the publisher reset a subgroup stream, as a real WebTransport binding can.
+  (b as { createStreamError?: (code: number, cause?: unknown) => Error }).createStreamError = (code, cause) =>
+    Object.assign(new Error('loopback reset', { cause }), { streamErrorCode: code });
   const client = new MoqtConnection(draft), server = new MoqtConnection(draft, { role: 'server' });
   const wireErrors: Error[] = [];
   client.onError = server.onError = error => { wireErrors.push(error); };
@@ -738,21 +749,58 @@ describe.each([18, 22] as const)('gap recovery ownership, draft %s', draft => {
   });
 });
 
-// Ordinary audio delivery: receiving evidence may veto recovery, but does not
-// extend the append reorder window when an older group's tail is still open.
+// Audio delivery behind an older group's open stream: the successor waits for
+// that stream (a retransmitted tail lands after the next group's first object on
+// a long path), bounded by the receiving-group wait when the tail never comes.
 describe.each([18, 22] as const)('audio append hold behind an open older group, draft %s', draft => {
-  it('appends the successor after the ordinary 250 ms reorder window', async () => {
+  it('appends the successor after the receiving-group wait when the tail never arrives', async () => {
     const f = await fixture(draft, { controlledClock: true });
     try {
       f.player.play();
       for (const g of [1n, 2n, 3n]) { await f.pub.publishGroup('video', g); await f.pub.publishGroup('audio', g); }
       await f.pub.publish('audio', 4n, 0n); // Keep group 4's stream open.
       await f.pub.publishGroup('audio', 5n);
-      await f.advance(200);
+      await f.advance(1_900);
       expect(f.appended('audio')).not.toContain('5/0');
-      await f.advance(100);
+      await f.advance(200);
       expect(f.appended('audio')).toEqual(expect.arrayContaining(['5/0', '5/1', '5/2']));
       expect(f.video.seekCount).toBe(0);
+      expect(f.fatal).toEqual([]);
+    } finally { await f.destroy(); }
+  });
+
+  it('appends a late tail of the older group before the successor', async () => {
+    const f = await fixture(draft, { controlledClock: true });
+    try {
+      f.player.play();
+      for (const g of [1n, 2n, 3n]) { await f.pub.publishGroup('video', g); await f.pub.publishGroup('audio', g); }
+      await f.pub.publish('audio', 4n, 0n);
+      await f.pub.publishGroup('audio', 5n);
+      await f.advance(1_300);
+      expect(f.appended('audio')).not.toContain('5/0');
+      await f.pub.publish('audio', 4n, 1n); await f.pub.publish('audio', 4n, 2n, { closeGroup: true });
+      await f.advance(50);
+      const audio = f.appended('audio');
+      expect(audio).toEqual(expect.arrayContaining(['4/1', '4/2', '5/0']));
+      expect(audio.indexOf('4/2')).toBeLessThan(audio.indexOf('5/0'));
+      expect(f.fatal).toEqual([]);
+    } finally { await f.destroy(); }
+  });
+
+  it.each(['fin', 'reset'] as const)('appends the successor as soon as the older group\'s stream ends by %s without its tail', async how => {
+    const f = await fixture(draft, { controlledClock: true });
+    try {
+      f.player.play();
+      for (const g of [1n, 2n, 3n]) { await f.pub.publishGroup('video', g); await f.pub.publishGroup('audio', g); }
+      await f.pub.publish('audio', 4n, 0n);
+      await f.pub.publishGroup('audio', 5n);
+      await f.advance(500);
+      expect(f.appended('audio')).not.toContain('5/0');
+      await f.pub.endGroup('audio', 4n, how);
+      await f.advance(10);
+      const audio = f.appended('audio');
+      expect(audio).toEqual(expect.arrayContaining(['4/0', '5/0', '5/1', '5/2']));
+      expect(audio).not.toContain('4/1');
       expect(f.fatal).toEqual([]);
     } finally { await f.destroy(); }
   });
