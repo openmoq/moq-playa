@@ -102,7 +102,7 @@ function makeInit(trackId: number, defaultDur: number, handler: 'vide' | 'soun' 
     const mdia = box('mdia', cat(mdhd, hdlr));
     const tkhd = fullBox('tkhd', 0, 0, cat(
         u32(0), u32(0), u32(trackId), u32(0),
-        u32(0), u32(0), new Uint8Array(52),
+        u32(0), u32(0), new Uint8Array(56),
     ));
     const trak = box('trak', cat(tkhd, mdia));
     const moov = box('moov', cat(trak, mvex));
@@ -845,7 +845,7 @@ describe('MseMediaSource — timeline-owned append integration', () => {
         const initNoTrex = cat(
             box('ftyp', cat(fourcc('iso6'), u32(0), fourcc('iso6'))),
             box('moov', box('trak', cat(
-                fullBox('tkhd', 0, 0, cat(u32(0), u32(0), u32(1), u32(0), u32(0), u32(0), new Uint8Array(52))),
+                fullBox('tkhd', 0, 0, cat(u32(0), u32(0), u32(1), u32(0), u32(0), u32(0), new Uint8Array(56))),
                 box('mdia', fullBox('hdlr', 0, 0, cat(
                     u32(0), fourcc('vide'),
                     u32(0), u32(0), u32(0), new Uint8Array([0]),
@@ -887,7 +887,7 @@ describe('MseMediaSource — timeline-owned append integration', () => {
         const initNoTrex = cat(
             box('ftyp', cat(fourcc('iso6'), u32(0), fourcc('iso6'))),
             box('moov', box('trak', cat(
-                fullBox('tkhd', 0, 0, cat(u32(0), u32(0), u32(1), u32(0), u32(0), u32(0), new Uint8Array(52))),
+                fullBox('tkhd', 0, 0, cat(u32(0), u32(0), u32(1), u32(0), u32(0), u32(0), new Uint8Array(56))),
                 box('mdia', fullBox('hdlr', 0, 0, cat(
                     u32(0), fourcc('vide'),
                     u32(0), u32(0), u32(0), new Uint8Array([0]),
@@ -897,7 +897,7 @@ describe('MseMediaSource — timeline-owned append integration', () => {
         const initAudio = cat(
             box('ftyp', cat(fourcc('iso6'), u32(0), fourcc('iso6'))),
             box('moov', box('trak', cat(
-                fullBox('tkhd', 0, 0, cat(u32(0), u32(0), u32(1), u32(0), u32(0), u32(0), new Uint8Array(52))),
+                fullBox('tkhd', 0, 0, cat(u32(0), u32(0), u32(1), u32(0), u32(0), u32(0), new Uint8Array(56))),
                 box('mdia', fullBox('hdlr', 0, 0, cat(
                     u32(0), fourcc('soun'),
                     u32(0), u32(0), u32(0), new Uint8Array([0]),

@@ -3,9 +3,8 @@
  *
  * The box tree is walked by {@link ./iso-box.js} so every malformation is
  * reported with its draft section and byte offset; the fields of the located
- * mdhd, hdlr, trex, frma, schm and tenc boxes are read with
- * `@svta/cml-iso-bmff` readers. tkhd (track_ID only) stays hand-read: CML's
- * reader needs the whole box where LOCMAF needs one leading field.
+ * tkhd, mdhd, hdlr, trex, frma, schm and tenc boxes are read with
+ * `@svta/cml-iso-bmff` readers.
  *
  * @see draft-einarsson-moq-locmaf-01 section 4.1 (single trak), section 6
  *   step 3 (track_ID, mdhd.timescale, trex defaults, tenc defaults), section 13
@@ -19,6 +18,7 @@ import {
     readMdhd,
     readSchm,
     readTenc,
+    readTkhd,
     readTrex,
     type IsoBoxReadCursor,
 } from '@svta/cml-iso-bmff';
@@ -102,8 +102,8 @@ function readFields<T>(
  * entry is accepted with no protection information.
  *
  * @throws {LocmafFormatError} section 4.1 unless exactly one trak; section 6 for
- *   a missing or malformed moov, trak, tkhd, mdhd or matching trex; section 13
- *   for a malformed protection scheme box.
+ *   a missing moov, tkhd, mdia, mdhd, mvex or matching trex, or a malformed moov,
+ *   trak, tkhd, mdhd, hdlr or trex. Section 13 for a malformed protection scheme box.
  */
 export function parseLocmafTrackContext(init: Uint8Array, budget?: LocmafReadBudget): LocmafTrackContext {
     if (init.length < 8) {
@@ -130,12 +130,7 @@ export function parseLocmafTrackContext(init: Uint8Array, budget?: LocmafReadBud
     }
 
     const tkhd = need(findChild(init, trak.contentStart, trak.end, 'tkhd', SECTION, budget), 'tkhd', trak.start);
-    // track_ID is read at its fixed offset rather than through CML's readTkhd,
-    // which needs the whole 92-byte or 104-byte box: a Header whose tkhd stops after
-    // track_ID is still usable, and reconstruction needs nothing past it.
-    const tkhdV1 = init[tkhd.contentStart] === 1;
-    requireContent(tkhd, tkhdV1 ? 24 : 16);
-    const trackId = view.getUint32(tkhd.contentStart + (tkhdV1 ? 20 : 12));
+    const { trackId } = readFields(init, tkhd, readTkhd);
 
     const mdia = need(findChild(init, trak.contentStart, trak.end, 'mdia', SECTION, budget), 'mdia', trak.start);
     const mdiaChildren = childBoxes(init, mdia.contentStart, mdia.end, SECTION, budget);
@@ -192,12 +187,15 @@ export function parseLocmafTrackContext(init: Uint8Array, budget?: LocmafReadBud
     }
 
     const mvex = need(moovChildren.find((b) => b.type === 'mvex'), 'mvex', moov.start);
-    const trexBox = childBoxes(init, mvex.contentStart, mvex.end, SECTION, budget)
-        .find((b) => b.type === 'trex' && b.end - b.contentStart >= 24 && view.getUint32(b.contentStart + 4) === trackId);
-    if (trexBox === undefined) {
+    let trex: ReturnType<typeof readTrex> | undefined;
+    for (const child of childBoxes(init, mvex.contentStart, mvex.end, SECTION, budget)) {
+        if (child.type !== 'trex') continue;
+        const fields = readFields(init, child, readTrex);
+        if (fields.trackId === trackId) trex ??= fields;
+    }
+    if (trex === undefined) {
         throw new LocmafFormatError(SECTION, mvex.start, `no trex for track ${trackId}`);
     }
-    const trex = readFields(init, trexBox, readTrex);
     return {
         trackId,
         timescale,

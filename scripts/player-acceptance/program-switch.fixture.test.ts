@@ -19,7 +19,7 @@ function opusInit() {
   const fields = new Uint8Array(28), view = new DataView(fields.buffer);
   view.setUint16(6, 1); view.setUint16(16, 2); view.setUint32(24, 48000 << 16);
   return isoBox('moov', isoBox('trak',
-    fullBox('tkhd', 0, 7, new Uint8Array(8), u32(2), new Uint8Array(64)),
+    fullBox('tkhd', 0, 7, new Uint8Array(8), u32(2), new Uint8Array(68)),
     isoBox('mdia', fullBox('mdhd', 0, 0, new Uint8Array(8), u32(48000), new Uint8Array(8)),
       fullBox('hdlr', 0, 0, u32(0), ascii('soun'), new Uint8Array(12)),
       isoBox('minf', isoBox('stbl', fullBox('stsd', 0, 0, u32(1), isoBox('Opus', fields,

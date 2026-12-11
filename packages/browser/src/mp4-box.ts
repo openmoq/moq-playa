@@ -7,7 +7,7 @@
  *
  * Box structure and field parsing is delegated to `@svta/cml-iso-bmff`
  * version 2: boxes are located with its read cursor (`seekIsoBox`,
- * `iterateChildBoxes`) and their fields are read with the tfhd/tfdt/trun/trex/mdhd
+ * `iterateChildBoxes`) and their fields are read with the tfhd/tfdt/trun/trex/mdhd/hdlr/tkhd
  * readers. The cursor carries each box's byte range, and the
  * `readInt64AsBigInt` option keeps `tfdt.baseMediaDecodeTime` an exact
  * `bigint`. The two validators, `readSegmentTimeRanges` and
@@ -26,10 +26,6 @@
  *     (one moof, one traf, known versions and flags, exact box sizes, no
  *     `size == 0` or largesize header) are checks on the cursor positions and
  *     on the fields that CML returns.
- *   - The init segment filter reads hdlr.handler_type, tkhd.track_ID and
- *     trex.track_ID at their fixed offsets. CML's `readHdlr`, `readTkhd` and
- *     `readTrex` need the whole box, and a short box in a trak that is
- *     dropped must not stop the filter.
  *   - `trun` is read through a guard that caps `sample_count`. CML's `readTrun`
  *     already rejects a count whose sample records do not fit the box.
  *   - Sample resolution uses CML's `resolveTrunSamples` with Playa's policy
@@ -58,11 +54,13 @@ import {
   createIsoBoxWriteCursor,
   endIsoBox,
   iterateChildBoxes,
+  readHdlr,
   readInt64AsBigInt,
   readIsoBoxSize,
   readMdhd,
   readTfdt,
   readTfhd,
+  readTkhd,
   readTrex,
   readTrun,
   readTrunTotals,
@@ -81,6 +79,7 @@ import {
   type IsoBoxType,
   type ParsedIsoBox,
   type TrackFragmentBaseMediaDecodeTimeBox,
+  type TrackFragmentHeaderBox,
   type TrackRunBox,
   type TrackRunSample,
 } from '@svta/cml-iso-bmff';
@@ -255,7 +254,7 @@ interface TrafBoxes<T> {
   /** Offset of the first byte after the traf. */
   readonly end: number;
   /** The last tfhd, if any. */
-  readonly tfhd: Located<TfhdHeader> | undefined;
+  readonly tfhd: Located<TrackFragmentHeaderBox<bigint>> | undefined;
   /** The last tfdt, if any. */
   readonly tfdt: Located<TfdtBox> | undefined;
   readonly truns: readonly Located<T>[];
@@ -287,8 +286,7 @@ function readTrafs<T>(
     return {
       start: traf.start,
       end: traf.end,
-      tfhd: tfhd ? locate(tfhd, (cursor) => cursor.end - cursor.pos < 8
-        ? { flags: 0, defaults: {} } : readTfhdHeader(cursor)) : undefined,
+      tfhd: tfhd ? locate(tfhd, readTfhd) : undefined,
       tfdt: tfdt ? locate(tfdt, readTfdtChecked) : undefined,
       truns: seekIsoBoxes(traf, ['trun']).map((trun) => locate(trun, readTrunBox)),
     };
@@ -297,55 +295,29 @@ function readTrafs<T>(
 
 // ─── Init segment filtering ─────────────────────────────────────────
 
-/** Read a four-character code at the cursor's position and move past it. */
-function readFourCc(cursor: BoxCursor): string {
-  const code = readUint32(cursor);
-  return String.fromCharCode(code >>> 24, (code >>> 16) & 0xff, (code >>> 8) & 0xff, code & 0xff);
+function fieldsOrNull<B>(box: BoxCursor | null, reader: (cursor: BoxCursor) => B): B | null {
+  if (!box) return null;
+  try {
+    return reader(box);
+  } catch (error) {
+    rethrowUnlessRangeError(error);
+    return null;
+  }
 }
 
-/**
- * The handler_type of the first hdlr in a mdia of a trak, or null for a trak
- * with no hdlr or an hdlr too short for the field.
- *
- * The field is read at its fixed offset: version(1) + flags(3) +
- * pre_defined(4) + handler_type(4). CML's `readHdlr` also reads the
- * reserved fields and the name, so it rejects a short hdlr that has the
- * handler_type.
- */
+/** The handler_type, or null for a missing hdlr or one too short for its fields. */
 function trakHandlerType(trak: BoxCursor): string | null {
-  const hdlr = seekIsoBox(trak, ['mdia', 'hdlr']);
-  if (!hdlr || hdlr.end - hdlr.pos < 12) return null;
-  hdlr.pos += 8;
-  return readFourCc(hdlr);
+  return fieldsOrNull(seekIsoBox(trak, ['mdia', 'hdlr']), readHdlr)?.handlerType ?? null;
 }
 
-/**
- * The track_ID of the first tkhd in a trak, or null for a trak with no tkhd or
- * a tkhd too short for the field.
- *
- * The field is read at its fixed offset: version(1) + flags(3) +
- * creation_time and modification_time (4 bytes each for version 0, 8 for
- * version 1) + track_ID(4). CML's `readTkhd` needs the whole 92-byte or
- * 104-byte box.
- */
+/** The track_ID, or null for a missing tkhd or one too short for its fields. */
 function trakTrackId(trak: BoxCursor): number | null {
-  const tkhd = seekIsoBox(trak, ['tkhd']);
-  if (!tkhd || tkhd.pos === tkhd.end) return null;
-  const version = readUint8(tkhd);
-  const fields = 3 + (version === 1 ? 16 : 8);
-  if (tkhd.end - tkhd.pos < fields + 4) return null;
-  tkhd.pos += fields;
-  return readUint32(tkhd);
+  return fieldsOrNull(seekIsoBox(trak, ['tkhd']), readTkhd)?.trackId ?? null;
 }
 
-/**
- * The track_ID of a trex, or null for a trex too short for the field:
- * version(1) + flags(3) + track_ID(4).
- */
+/** The track_ID, or null for a trex too short for its fields. */
 function trexTrackId(trex: BoxCursor): number | null {
-  if (trex.end - trex.pos < 8) return null;
-  trex.pos += 4;
-  return readUint32(trex);
+  return fieldsOrNull(trex, readTrex)?.trackId ?? null;
 }
 
 /** Build a box from a type string and the parts of its body. Only tests call it. */
@@ -364,18 +336,16 @@ export function buildBox(type: string, children: Uint8Array[]): Uint8Array {
  *
  * The moov and its mvex are rebuilt with CML's writer: the other traks and
  * their trex boxes are dropped and every other child is copied unchanged. A
- * trak with no readable handler_type is dropped, and so is a trex with no
- * readable track_ID.
+ * trak with a missing hdlr or one too short for its fields is dropped, as is
+ * a trex too short for its fields.
  *
- * Returns the input unchanged when it has no moov, a single trak, or no trak
- * of the handler with a readable track_ID.
+ * Returns the input unchanged when it has no moov, a single trak, no matching
+ * handler, or a missing or short tkhd in the last matching trak.
  */
 export function filterInitSegment(initData: Uint8Array, keepHandler: 'vide' | 'soun'): Uint8Array {
   const moov = seekIsoBox(cursorOver(initData), ['moov']);
   if (!moov) return initData;
 
-  // The field reads check the size of each box first, so a short hdlr, tkhd
-  // or trex gives null and does not stop the filter.
   const traks = seekIsoBoxes(moov, ['trak']);
   const kept = traks.filter((trak) => trakHandlerType(trak) === keepHandler);
   let keepTrackId: number | null = null;
@@ -814,7 +784,7 @@ export function readSegmentTimeRanges(
     const bmd = traf.tfdt.box.baseMediaDecodeTime;
 
     // Resolve per-sample duration source for this moof's truns.
-    const tfhdDefault = traf.tfhd?.box.defaults.defaultSampleDuration;
+    const tfhdDefault = traf.tfhd?.box.defaultSampleDuration;
     const trexDefault = trex?.defaultSampleDuration;
 
     let totalDuration = 0n;
@@ -1052,44 +1022,6 @@ function readSingleBox<B>(box: Uint8Array, type: string, reader: (cursor: BoxCur
   }
 }
 
-/** The flags of a tfhd and its flags-gated defaults, with only the present keys set. */
-interface TfhdHeader {
-  readonly flags: number;
-  readonly defaults: TfhdDefaults;
-}
-
-/**
- * Read the flags and the flags-gated defaults of the tfhd at the cursor, as
- * the hand-written parser read them. A default whose field passes the end of
- * the box ends the read, and the defaults before it are kept. A tfhd with no
- * room for track_ID has no defaults. CML's `readTfhd` throws for both boxes.
- *
- * @throws RangeError for a tfhd too short for its version and flags.
- */
-function readTfhdHeader(tfhd: BoxCursor): TfhdHeader {
-  readUint8(tfhd); // version
-  const flags = readUint24(tfhd);
-  const defaults: { defaultSampleDuration?: number; defaultSampleSize?: number; defaultSampleFlags?: number } = {};
-  if (tfhd.end - tfhd.pos < 4) return { flags, defaults };
-  tfhd.pos += 4; // track_ID
-  if (flags & TFHD_FLAG_BASE_DATA_OFFSET) tfhd.pos += 8;
-  if (flags & TFHD_FLAG_SAMPLE_DESCRIPTION_INDEX) tfhd.pos += 4;
-  const fits = () => tfhd.end - tfhd.pos >= 4;
-  if (flags & TFHD_FLAG_DEFAULT_SAMPLE_DURATION) {
-    if (!fits()) return { flags, defaults };
-    defaults.defaultSampleDuration = readUint32(tfhd);
-  }
-  if (flags & TFHD_FLAG_DEFAULT_SAMPLE_SIZE) {
-    if (!fits()) return { flags, defaults };
-    defaults.defaultSampleSize = readUint32(tfhd);
-  }
-  if (flags & TFHD_FLAG_DEFAULT_SAMPLE_FLAGS) {
-    if (!fits()) return { flags, defaults };
-    defaults.defaultSampleFlags = readUint32(tfhd);
-  }
-  return { flags, defaults };
-}
-
 /**
  * Parse tfhd flags-gated default fields. Layout per §8.8.7:
  *   header(8) + version(1) + flags(3) + track_ID(4) +
@@ -1099,11 +1031,17 @@ function readTfhdHeader(tfhd: BoxCursor): TfhdHeader {
  *   [default_sample_size(4)         if 0x000010] +
  *   [default_sample_flags(4)        if 0x000020]
  *
- * A default whose field passes the end of the box is left out, with the
- * defaults after it. Returns `{}` for a tfhd with no room for track_ID.
+ * Returns `{}` for a tfhd too short for its fields.
  */
 export function parseTfhdDefaults(box: Uint8Array): TfhdDefaults {
-  return readSingleBox(box, 'tfhd', readTfhdHeader)?.defaults ?? {};
+  const tfhd = readSingleBox(box, 'tfhd', readTfhd);
+  if (!tfhd) return {};
+  const { defaultSampleDuration, defaultSampleSize, defaultSampleFlags } = tfhd;
+  return {
+    ...(defaultSampleDuration !== undefined && { defaultSampleDuration }),
+    ...(defaultSampleSize !== undefined && { defaultSampleSize }),
+    ...(defaultSampleFlags !== undefined && { defaultSampleFlags }),
+  };
 }
 
 /** One sample's metadata as resolved from trun + tfhd + trex. */
@@ -1245,7 +1183,7 @@ function hasBoundedHeaders(view: DataView, start: number, end: number): boolean 
  */
 function locateTrafBoxes(moof: Uint8Array, moofHeader: number): {
   trafOffset: number; trafSize: number; trafHeader: number;
-  tfhd: TfhdHeader;
+  tfhd: TrackFragmentHeaderBox<bigint>;
   trun: TrunBox; trunOffset: number; trunSize: number;
 } | null {
   if (moof.byteLength < 8) return null;
@@ -1267,7 +1205,7 @@ function locateTrafBoxes(moof: Uint8Array, moofHeader: number): {
   try {
     return {
       trafOffset: traf.start, trafSize: traf.end - traf.start, trafHeader: traf.pos - traf.start,
-      tfhd: readTfhdHeader(tfhdBox),
+      tfhd: readTfhd(tfhdBox),
       trun: readTrunGuarded(trunBox), trunOffset, trunSize: trunEnd - trunOffset,
     };
   } catch (error) {
@@ -1287,16 +1225,14 @@ const REWRITE_CONFIG = { writers: { trun: writeTrun } };
  *   - the segment has no moof/mdat,
  *   - the moof has multi-traf or multi-trun,
  *   - a box has size == 0, an invalid header, or overruns its parent,
- *   - the tfhd is too short for its version and flags, or the trun is
- *     malformed,
+ *   - the tfhd is too short for its fields, or the trun is malformed,
  *   - mdat is too small to contain the declared samples,
  *   - no samples would be dropped (caller can short-circuit on null).
  * Each of these is found before `shouldDrop` runs. The rebuilt segment must
  * also have the planned size, but no input is known to fail that check.
  *
- * The tfhd defaults that fit the box are used, the tfdt is not read, and the
- * extended duration of the last kept sample and the rebased `data_offset`
- * must fit their fields or the rewrite returns null.
+ * The tfdt is not read. The extended duration of the last kept sample and the rebased
+ * `data_offset` must fit their fields or the rewrite returns null.
  *
  * Pure: does not mutate the input.
  *
@@ -1343,7 +1279,7 @@ export function rewriteFragmentDropSamples(
   // out of scope for this rewriter.
   if ((traf.tfhd.flags & TFHD_FLAG_BASE_DATA_OFFSET) !== 0) return null;
 
-  const samples = resolveTrunSamples(traf.trun, traf.tfhd.defaults, trex);
+  const samples = resolveTrunSamples(traf.trun, traf.tfhd, trex);
 
   // Validate mdat is large enough for the declared samples
   let totalSampleBytes = 0;

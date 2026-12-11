@@ -157,7 +157,7 @@ function shortField(init: Uint8Array, type: string, contentBytes: number): Uint8
     const out = concat(init.subarray(0, at + newSize), init.subarray(at + oldSize));
     const view = new DataView(out.buffer);
     view.setUint32(at, newSize);
-    for (const parent of ['moov', 'trak', 'mdia', 'minf', 'stbl', 'stsd', 'encv', 'sinf', 'schi']) {
+    for (const parent of ['moov', 'mvex', 'trak', 'mdia', 'minf', 'stbl', 'stsd', 'encv', 'sinf', 'schi']) {
         const offset = indexOfFourcc(init, parent) - 4;
         if (offset >= 0 && offset < at && offset + original.getUint32(offset) >= at + oldSize) {
             view.setUint32(offset, original.getUint32(offset) - (oldSize - newSize));
@@ -168,6 +168,7 @@ function shortField(init: Uint8Array, type: string, contentBytes: number): Uint8
 
 describe('track field boundaries', () => {
     it.each([
+        ['tkhd', 0, 83, '6'], ['tkhd', 1, 95, '6'], ['trex', 0, 23, '6'],
         ['mdhd', 0, 23, '6'], ['mdhd', 1, 35, '6'], ['hdlr', 0, 19, '6'],
         ['frma', 0, 3, '13'], ['schm', 0, 8, '13'], ['schm', 0, 9, '13'],
         ['schm', 0, 10, '13'], ['schm', 0, 11, '13'],
@@ -177,6 +178,26 @@ describe('track field boundaries', () => {
         expect(() => parseLocmafTrackContext(shortField(init, type, length))).toThrow(LocmafFormatError);
         try { parseLocmafTrackContext(shortField(init, type, length)); } catch (error) {
             expect(error).toMatchObject({ section, offset: indexOfFourcc(init, type) - 4 });
+        }
+    });
+
+    it.each([
+        ['rejects a short', 'before', 2, 23], ['rejects a short', 'after', 2, 23],
+        ['accepts a full', 'before', 2, 24], ['keeps first match over a full', 'after', 1, 24],
+    ] as const)('%s sibling trex %s the matching trex (track %i, %i content bytes)', (_outcome, order, id, length) => {
+        const init = videoInit();
+        const moov = indexOfFourcc(init, 'moov') - 4;
+        const mvex = indexOfFourcc(init, 'mvex') - 4;
+        const matching = init.subarray(mvex + 8);
+        const sibling = isoBox('trex', u32(0), u32(id), u32(9), new Uint8Array(length - 12));
+        const children = order === 'before' ? [sibling, matching] : [matching, sibling];
+        const header = concat(init.subarray(0, moov),
+            isoBox('moov', init.subarray(moov + 8, mvex), isoBox('mvex', ...children)));
+        if (length === 24) {
+            expect(parseLocmafTrackContext(header).defaultSampleDescriptionIndex).toBe(1);
+        } else {
+            const offset = mvex + 8 + (order === 'after' ? matching.length : 0);
+            expect(() => parseLocmafTrackContext(header)).toThrow(expect.objectContaining({ section: '6', offset }));
         }
     });
 

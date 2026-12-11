@@ -31,9 +31,8 @@ parsing go through CML's read cursor. `seekIsoBox`, `seekIsoBoxes` and
 `readTrunTotals`, `readTrex` and `readMdhd` read their fields: trex defaults,
 mdhd timescale, tfdt lookup for read and in-place patch, segment time ranges,
 tfhd defaults, trun sample iteration, the rewriter's traf/tfhd/trun locator,
-and the first-sample presentation time. Init-segment filtering by handler and
-track_ID (`filterInitSegment`, mvex/trex filtering) locates its boxes with the
-cursor and reads three fields at fixed offsets (see below).
+and the first-sample presentation time. Init-segment filtering reads handler_type
+and track_ID with `readHdlr`, `readTkhd` and `readTrex`.
 The hand-written `boundedBoxes` walker is gone. Every nested box is found
 with CML's cursor, and only the tolerant top-level framing walk stays local
 (see below). A cursor bounded to one box has the box's byte range (`start`, `end`),
@@ -73,7 +72,7 @@ creates one object per sample. The function still bounds the whole declared
 sample table. `mp4-source-timing.test.ts` is unchanged, and
 `mp4-source-timing-layout.test.ts` adds the header forms.
 
-**Replaced in `packages/locmaf`.** `track-context.ts` reads the mdhd, hdlr,
+**Replaced in `packages/locmaf`.** `track-context.ts` reads the tkhd, mdhd, hdlr,
 trex, frma, schm and tenc fields of the CMAF Header with CML readers through a
 small `readFields` adapter. LOCMAF's own walker still finds every box and
 charges the read budget for it. The budget is also charged before the copy of
@@ -91,8 +90,7 @@ as a child with a size below 8 was in upstream's walk. With version 2.0.0
 the walk stopped at such a box with no error, and the function scored only
 the truns before it. The diagnostic detail is the message of the
 `RangeError`, so it names the cause (a truncated box, a short tfdt, an
-unsupported tfdt version). Duplicate tfhd and tfdt boxes use the last
-one, and a short tfhd keeps the default fields that fit, as before.
+unsupported tfdt version). Duplicate tfhd and tfdt boxes use the last one.
 
 **Lines at adoption.** mp4-box.ts 1423 → 1416 lines against upstream main; track-context.ts 198 → 232.
 
@@ -130,11 +128,6 @@ gzipped). The CML writers are 1.8 kB of that growth.
   an overrunning top-level moof to the buffer (corpus vector
   `bmff/box-overrun` pins it), while CML stops before any box that overruns
   its container.
-- *Three fields of the init segment filter*: hdlr.handler_type,
-  tkhd.track_ID and trex.track_ID are read at their fixed offsets through the
-  cursor. CML's `readHdlr`, `readTkhd` and `readTrex` need the whole box, and
-  a short box in a trak must not stop the filter: with the readers, one short
-  tkhd or hdlr sent the muxed moov to MSE.
 - *A tfdt version check*: CML's `readTfdt` reads every version other than 1
   as a 32-bit value; Playa rejects versions other than 0 and 1.
 - *A new trun guard* that caps `sample_count` at 100 000 for the sample iterator
@@ -181,24 +174,24 @@ gzipped). The CML writers are 1.8 kB of that growth.
   The function also charges the read budget with the exact output size before
   it allocates, so it needs the computed sizes in any case. The trials ran on
   the function before the read budget was added.
-- *tkhd track_ID* in `track-context.ts`: CML's `readTkhd` needs the whole
-  92-byte or 104-byte box; LOCMAF needs one leading field, and two synthetic fixtures
-  in the repo (and plausibly minimal real headers) stop 4 bytes short.
 - *`codecDescriptionFromInit`* (`frame.ts`): CML's `readAudioSampleEntry`
   does not handle the QuickTime v1/v2 sound description extensions (44/64
   fixed bytes).
 
-**Behaviour.** The documented contracts hold (the mp4-box tests, the BMFF
-corpus, the fuzz and regression suites pass unchanged). On valid input, `filterInitSegment` reads the track_ID of a version 1 tkhd at
+**Behaviour.** For boxes too short for their fields, the init filter drops
+traks with unreadable handlers and unreadable trex boxes (or returns the input
+when it cannot identify the kept track), the tfhd defaults reader returns
+`{}`, the rewriter returns null before `shouldDrop`, and LOCMAF reports a
+section 6 error at the offending tkhd or trex.
+On valid input, `filterInitSegment` reads the track_ID of a version 1 tkhd at
 byte 28 of the box, where upstream read byte 32, so a muxed init with a
 version 1 tkhd now keeps the right trex. In `readSegmentTimeRanges`, 1 to 7
 bytes after the last child of a moof or a traf are now `malformed-moof`.
 Upstream ignored them. CML also reads `size == 1` (largesize), a valid
 ISO BMFF form where Playa's walker stopped. Reading nested `size == 0`
 as extending to the parent end is a leniency: ISO/IEC 14496-12 section 4.2
-allows size 0 only for the last box in a file. A nested tfdt or trun too
-short for its fields produces `malformed-moof` and null; short tfhd defaults
-retain the tolerant read. `readMdhdTimescale` still rejects versions other
+allows size 0 only for the last box in a file. A nested tfhd, tfdt or trun too
+short for its fields produces `malformed-moof` and null. `readMdhdTimescale` still rejects versions other
 than 0/1 through an explicit check. `readFirstSamplePresentationTime`
 returns null for a fragment that has a `uuid` box below 24 bytes, because
 CML counts the 16 bytes of `usertype` as header and treats a shorter `uuid`
@@ -238,8 +231,6 @@ fragment that upstream did not rewrite from being rewritten:
 - The rebased `data_offset` and the extended duration of the last kept
   sample are written modulo 2^32. CML's writer throws for a value outside the
   field.
-- The tfhd defaults that fit the box are used. CML's `readTfhd` throws for a
-  tfhd that stops inside a default. `parseTfhdDefaults` has the same rule.
 - The tfdt is not read. Upstream's rewriter did not read it.
 
 A differential test compared the two rewriters on 120,000 generated
@@ -293,8 +284,6 @@ gave `readSegmentTimeRanges` its `malformed-moof` report back.
   is not merged yet.
 - `readAudioSampleEntry`: honour the QuickTime v1/v2 extension sizes before
   reading child boxes.
-- `readTkhd` (and the other header readers) cannot read only the leading
-  fields of a box that is cut short.
 
 ---
 

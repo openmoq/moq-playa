@@ -1420,16 +1420,40 @@ describe('filterInitSegment', () => {
         expect(filterInitSegment(init, 'vide')).toEqual(cat(ftyp, moov([videoV1, mvex([trex7])])));
     });
 
-    it('filters when a dropped trak has a tkhd too short for CML readTkhd', () => {
+    it('filters when a dropped trak has a tkhd too short for its fields', () => {
         const shortAudio = trak(fullBox('tkhd', 0, 3, cat(u32(0), u32(0), u32(2))), 'soun');
         const init = cat(ftyp, moov([video, shortAudio, mvex([trexVideo, trexAudio])]));
         expect(filterInitSegment(init, 'vide')).toEqual(cat(ftyp, moov([video, mvex([trexVideo])])));
     });
 
-    it('filters when the kept trak has a tkhd that stops after track_ID', () => {
-        const shortVideo = trak(fullBox('tkhd', 0, 3, cat(u32(0), u32(0), u32(1))), 'vide');
+    it.each([[0, 83], [1, 95]] as const)('returns the init unchanged for a kept tkhd v%i with %i content bytes', (version, length) => {
+        const shortVideo = trak(box('tkhd', tkhd(version, 1).subarray(8, 8 + length)), 'vide');
         const init = cat(ftyp, moov([shortVideo, audio, mvex([trexVideo, trexAudio])]));
-        expect(filterInitSegment(init, 'vide')).toEqual(cat(ftyp, moov([shortVideo, mvex([trexVideo])])));
+        expect(filterInitSegment(init, 'vide')).toBe(init);
+    });
+
+    it.each([['drops', 12], ['drops', 23], ['keeps', 24]] as const)('%s a sibling audio trak with %i hdlr content bytes', (_outcome, length) => {
+        const handler = box('hdlr', hdlr('soun').subarray(8, 8 + length));
+        const sibling = box('trak', cat(tkhd(0, 3), box('mdia', handler)));
+        const init = moov([video, sibling, audio, mvex([trexVideo, trexAudio])]);
+        const kept = length === 24 ? [sibling, audio] : [audio];
+        expect(filterInitSegment(init, 'soun')).toEqual(moov([...kept, mvex([trexAudio])]));
+    });
+
+    it.each([['returns the init unchanged for', 23], ['filters', 24]] as const)('%s the only video trak with %i hdlr content bytes', (_outcome, length) => {
+        const handler = box('hdlr', hdlr('vide').subarray(8, 8 + length));
+        const kept = box('trak', cat(tkhd(0, 1), box('mdia', handler)));
+        const init = moov([kept, audio, mvex([trexVideo, trexAudio])]);
+        const result = filterInitSegment(init, 'vide');
+        if (length < 24) expect(result).toBe(init);
+        else expect(result).toEqual(moov([kept, mvex([trexVideo])]));
+    });
+
+    it.each([['drops', 12], ['drops', 20], ['keeps', 24]] as const)('%s a matching trex with %i content bytes', (_outcome, length) => {
+        const first = box('trex', trexVideo.subarray(8, 8 + length));
+        const init = moov([video, audio, mvex([first, trexVideo, trexAudio])]);
+        const kept = length === 24 ? [first, trexVideo] : [trexVideo];
+        expect(filterInitSegment(init, 'vide')).toEqual(moov([video, mvex(kept)]));
     });
 
     it('drops a trak whose hdlr stops before handler_type', () => {
@@ -1508,18 +1532,14 @@ describe('rewriteFragmentDropSamples on unusual boxes', () => {
         expect(out).not.toBeNull();
     });
 
-    it('keeps the defaults of a tfhd that stops inside a later default', () => {
+    it('rejects a tfhd that ends before its declared size default', () => {
         // The flags announce a duration and a size default, and the box ends
         // after the duration.
         const shortTfhd = fullBox('tfhd', 0, 0x020018, cat(u32(1), u32(100)));
-        expect(parseTfhdDefaults(shortTfhd)).toEqual({ defaultSampleDuration: 100 });
-        const out = rewriteFragmentDropSamples(fragment([shortTfhd, tfdtV0(0), trunWithOffset(0)]), (s) => s.index === 0);
-        expect(out).not.toBeNull();
-        // The short tfhd has 20 bytes, so the trun is at 68 again. The kept
-        // samples take the duration default, and the last one absorbs the
-        // duration of the dropped sample.
-        const trun = out!.subarray(68, 68 + boxSize(out!, 68));
-        expect(iterateTrunSamples(trun, {})!.map((s) => s.duration)).toEqual([100, 200]);
+        const { calls, drop } = spyDrop();
+        expect(parseTfhdDefaults(shortTfhd)).toStrictEqual({});
+        expect(rewriteFragmentDropSamples(fragment([shortTfhd, tfdtV0(0), trunWithOffset(0)]), drop)).toBeNull();
+        expect(calls).toEqual([]);
     });
 
     for (const [name, child] of [
@@ -1583,23 +1603,30 @@ describe('rewriteFragmentDropSamples on unusual boxes', () => {
     });
 });
 
-describe('segment range field parity', () => {
-    it.each([0, 1, 2, 3, 4, 5, 6, 7])('scores explicit durations with %i tfhd content bytes', (length) => {
+describe('fragment timing fields', () => {
+    it.each([
+        ['rejects', 0], ['rejects', 1], ['rejects', 2], ['rejects', 3],
+        ['rejects', 4], ['rejects', 5], ['rejects', 6], ['rejects', 7],
+        ['scores', 8],
+    ] as const)('%s explicit durations with %i tfhd content bytes', (_outcome, length) => {
         const segment = moof([traf([
             box('tfhd', new Uint8Array(length)), tfdtV0(10),
             trunPerSampleDuration({ sampleDurations: [3] }),
         ])]);
-        expect(readSegmentTimeRanges(segment)).toEqual([{ startTime: 10n, endTime: 13n, sampleCount: 1 }]);
+        const { spy, calls } = makeSpy();
+        const ranges = readSegmentTimeRanges(segment, undefined, spy);
+        expect(ranges).toEqual(length === 8 ? [{ startTime: 10n, endTime: 13n, sampleCount: 1 }] : null);
+        expect(calls.map(call => call.kind)).toEqual(length === 8 ? [] : ['malformed-moof']);
     });
 
-    it.each([0, 1, 2, 3, 4, 5, 6, 7])('preserves rewriter header handling with %i tfhd content bytes', (length) => {
+    it.each([0, 1, 2, 3, 4, 5, 6, 7, 8])('checks the tfhd before visiting samples with %i tfhd content bytes', (length) => {
         const segment = cat(moof([traf([
             box('tfhd', new Uint8Array(length)), tfdtV0(10),
             trunPerSampleDuration({ sampleDurations: [3] }),
         ])]), mdat(0));
         let calls = 0;
         expect(rewriteFragmentDropSamples(segment, () => { calls++; return false; })).toBeNull();
-        expect(calls).toBe(length < 4 ? 0 : 1);
+        expect(calls).toBe(length < 8 ? 0 : 1);
     });
 
     it('uses the last duplicate tfhd defaults', () => {
@@ -1619,12 +1646,14 @@ describe('segment range field parity', () => {
         expect(readSegmentTimeRanges(segment)).toEqual([{ startTime: 20n, endTime: 21n, sampleCount: 1 }]);
     });
 
-    it('retains a duration before a truncated tfhd size default', () => {
+    it('reports a malformed moof for a truncated tfhd size default', () => {
         const segment = moof([traf([
             fullBox('tfhd', 0, 0x18, cat(u32(1), u32(3))),
             tfdtV0(10), trunNoPerSampleDuration(1),
         ])]);
-        expect(readSegmentTimeRanges(segment)).toEqual([{ startTime: 10n, endTime: 13n, sampleCount: 1 }]);
+        const { spy, calls } = makeSpy();
+        expect(readSegmentTimeRanges(segment, undefined, spy)).toBeNull();
+        expect(calls.map(call => call.kind)).toEqual(['malformed-moof']);
     });
 
     it.each([[2097152, false], [2097153, false], [2097154, false], [2097153, true]] as const)('sums %i maximum durations exactly (optional fields: %s)', (count, optional) => {
