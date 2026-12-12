@@ -1825,9 +1825,13 @@ export class MseMediaSource implements MediaSourceLike {
     // Same-group accepted transforms may complete out of order. FIN releases only
     // that stream, after its accepted async work. Without such evidence use
     // the ordinary 250ms policy, including fully received sparse groups.
-    // Audio receiving evidence gates hole recovery only, not ordinary append timing.
-    const receiving = mediaType === 'video' && entry.groupId !== undefined && this.currentReceivingGroups(mediaType)
-      .some(group => group.trackIdentity === entry.trackIdentity && group.groupId <= entry.groupId!);
+    // Audio waits only on an OLDER group's open stream: a group tail held back
+    // by a retransmission arrives after the next group's first object on a long
+    // path, and once that head commits the tail is a stale group. Its own
+    // group's stream never delays audio.
+    const receiving = entry.groupId !== undefined && this.currentReceivingGroups(mediaType)
+      .some(group => group.trackIdentity === entry.trackIdentity
+        && (mediaType === 'video' ? group.groupId <= entry.groupId! : group.groupId < entry.groupId!));
     const queue = mediaType === 'video' ? this.videoQueue : this.audioQueue;
     if (this.destroyed || generation !== this.bufferGen || !queue.includes(entry) || this.changingType[mediaType]) return true;
     const deadline = entry.waitStartedAt + (receiving
