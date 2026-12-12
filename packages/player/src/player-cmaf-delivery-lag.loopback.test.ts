@@ -14,7 +14,7 @@ const namespace = ['live', 'cmaf-trend'];
 const refs = { catalog: {namespace, name:'catalog'}, high: {namespace, name:'video-high'}, low: {namespace, name:'video-low'} };
 const scale = 90_000n, origin = 9_000_000n, step = 40_000;
 
-async function fixture(options: { startupPending?: boolean; bufferUs?: number; manual?: boolean; finite?: boolean; unknownTiming?: boolean; draft?:16|18|22; originTicks?:bigint } = {}) {
+async function fixture(options: { startupPending?: boolean; bufferUs?: number; videoAfterUs?: () => number | null; manual?: boolean; finite?: boolean; unknownTiming?: boolean; draft?:16|18|22; originTicks?:bigint } = {}) {
   const wire = audioPeer(options.draft ?? 18), errors: PlayerError[] = [], appends: Array<{name:string|undefined; dts:bigint}> = [];
   const published = new Map<string,{group:bigint;object:bigint}>();
   wire.server.setLargestLocationProvider(id => {
@@ -39,6 +39,7 @@ async function fixture(options: { startupPending?: boolean; bufferUs?: number; m
     onFirstFrame:null,onError:null,onStall:null,
   };
   if (options.startupPending !== undefined) source.isStartupPending = () => startupPending;
+  if (options.videoAfterUs) source.getVideoBufferedAfterPlayheadUs = options.videoAfterUs;
   const catalog = new TextEncoder().encode(JSON.stringify({version:'1',
     initDataList:[{id:'header',type:'inline',data:Buffer.from(init).toString('base64')}],
     tracks:[{name:refs.high.name,bitrate:600_000},{name:refs.low.name,bitrate:150_000}].map(track=>({
@@ -337,6 +338,44 @@ describe('startup adaptation with a modeled media source', () => {
       expect(f.lowerRequests()).toHaveLength(1);
       await f.commitLower();
       await selected;
+      expect(f.errors).toEqual([]);
+    } finally { await f.destroy(); }
+  });
+});
+
+describe('MSE stall emergency downshift with video buffered past the playhead', () => {
+  async function stalled(videoAfterUs: () => number | null) {
+    const f = await fixture({ bufferUs: 2_000_000, videoAfterUs });
+    await f.feed(40);
+    expect(f.lowerRequests()).toEqual([]);
+    const stalls: number[] = [];
+    f.player.on('stall', event => stalls.push(event.durationMs));
+    f.source.onStall!(1000);
+    await flush(128);
+    return { f, stalls };
+  }
+
+  it.each([2_500_000, 600_000, 500_000])('skips the downshift at a hole with %dµs of video beyond it, and still reports the stall', async videoAfterUs => {
+    const { f, stalls } = await stalled(() => videoAfterUs);
+    try {
+      expect(f.lowerRequests()).toEqual([]);
+      expect(stalls).toEqual([1000]);
+      expect(f.errors).toEqual([]);
+    } finally { await f.destroy(); }
+  });
+
+  const readings: ReadonlyArray<readonly [string, () => number | null]> = [
+    ['starved video', () => 100_000],
+    ['just under the threshold', () => 499_999],
+    ['an unknown reading', () => null],
+    ['a throwing reading', () => { throw new Error('detached'); }],
+  ];
+  it.each(readings)('keeps the downshift for %s', async (_name, reading) => {
+    const { f, stalls } = await stalled(reading);
+    try {
+      expect(f.lowerRequests()).toHaveLength(1);
+      expect(stalls).toEqual([1000]);
+      await f.commitLower();
       expect(f.errors).toEqual([]);
     } finally { await f.destroy(); }
   });

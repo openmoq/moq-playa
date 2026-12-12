@@ -879,6 +879,8 @@ describe.each([16, 18, 22] as const)('live downshift adoption, draft %s', draft 
     await f.pub.publish('nextVideo', 1n, 2n);
     f.pub.setMode('refuse');
     vi.spyOn(f.adapter, 'getBufferAheadUs').mockReturnValue(0);
+    // Starved video: nothing buffered past the playhead either, so a stall still downshifts.
+    vi.spyOn(f.adapter, 'getVideoBufferedAfterPlayheadUs').mockReturnValue(0);
     // The modeled element has started; the test controls only its later buffer depth.
     vi.spyOn(f.adapter, 'isStartupPending').mockReturnValue(false);
     f.player.setAutoQuality(true);
