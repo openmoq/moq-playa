@@ -1412,6 +1412,45 @@ describe('MseMediaSource — autoplay startup seek', () => {
     });
 });
 
+// ─── getVideoBufferedAfterPlayheadUs ─────────────────────────────────
+
+describe('getVideoBufferedAfterPlayheadUs', () => {
+    it('returns null without a video SourceBuffer', () => {
+        const adapter = new MseMediaSource(new MockVideoElement() as unknown as HTMLVideoElement);
+        expect(adapter.getVideoBufferedAfterPlayheadUs()).toBeNull();
+    });
+
+    it('sums video ranges after the playhead, including those beyond a hole', async () => {
+        const { adapter, video, vsb } = await makeReadyAdapter();
+        vsb.buffered = makeTimeRanges([[0, 4], [4.5, 6], [7, 7.25]]);
+        video.currentTime = 3;
+        // 1 s to the hole, 1.5 s beyond it, then 0.25 s.
+        expect(adapter.getVideoBufferedAfterPlayheadUs()).toBe(2_750_000);
+    });
+
+    it('reads the video SourceBuffer, not the element ranges cut by an audio hole', async () => {
+        const { adapter, video, vsb } = await makeReadyAdapter();
+        video.buffered = makeTimeRanges([[0, 3]]);
+        vsb.buffered = makeTimeRanges([[0, 5]]);
+        video.currentTime = 3;
+        expect(adapter.getVideoBufferedAfterPlayheadUs()).toBe(2_000_000);
+    });
+
+    it('returns 0 for starved video at the end of its buffer', async () => {
+        const { adapter, video, vsb } = await makeReadyAdapter();
+        vsb.buffered = makeTimeRanges([[0, 3]]);
+        video.currentTime = 3;
+        expect(adapter.getVideoBufferedAfterPlayheadUs()).toBe(0);
+    });
+
+    it('returns null when the ranges cannot be read', async () => {
+        const { adapter, video, vsb } = await makeReadyAdapter();
+        Object.defineProperty(vsb, 'buffered', { get() { throw new Error('removed'); } });
+        video.currentTime = 3;
+        expect(adapter.getVideoBufferedAfterPlayheadUs()).toBeNull();
+    });
+});
+
 // ─── getBufferAheadUs ────────────────────────────────────────────────
 
 describe('getBufferAheadUs', () => {
