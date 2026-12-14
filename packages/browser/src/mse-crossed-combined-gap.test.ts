@@ -185,6 +185,28 @@ it('queued accepted work vetoes recovery while neither SourceBuffer is updating,
  expect(native.videoBuffer.appendedPayloads).toHaveLength(before+1);expect(f.jumps).toHaveLength(1);
  }finally{await f.close();}
 });
+it('once a stall is detected, a queue head held only in the append wait no longer vetoes recovery',async()=>{
+ const f=await fixture(CT,6000);try{
+ const before=native.videoBuffer.appendedPayloads.length;
+ f.adapter.appendChunk('video',segment('video',132),'video',8n);await settle();
+ expect(native.videoBuffer.appendedPayloads).toHaveLength(before);  // held in the append wait
+ (f.adapter as any).handleWaiting();
+ await vi.advanceTimersByTimeAsync(4000);
+ expect(native.videoBuffer.appendedPayloads).toHaveLength(before);  // still held
+ expect(f.jumps).toHaveLength(1);expect(f.video.currentTime).toBeCloseTo(LAND,6);
+ }finally{await f.close();}
+});
+it('CONTROL: an append in flight still vetoes recovery during a detected stall',async()=>{
+ const f=await fixture();try{
+ native.videoBuffer.autoComplete=false;
+ f.adapter.appendChunk('video',segment('video',132),'video',8n);await settle();
+ await vi.advanceTimersByTimeAsync(300);   // past the ordinary append wait: now in flight
+ expect(native.videoBuffer.updating).toBe(true);
+ (f.adapter as any).handleWaiting();
+ await vi.advanceTimersByTimeAsync(6000);
+ expect(f.jumps).toHaveLength(0);expect(f.video.seekCount).toBe(0);
+ }finally{await f.close();}
+});
 it.each(['reset','withdraw-intent','pending-append','detach','evict'] as const)('native getter reentry cannot commit stale authority: %s',async mode=>{
  const f=await fixture();try{
  await vi.advanceTimersByTimeAsync(2000);expect(f.jumps).toHaveLength(0);

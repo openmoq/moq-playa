@@ -3421,6 +3421,25 @@ export class MseMediaSource implements MediaSourceLike {
   }
 
   /**
+   * Pending work that holds gap recovery. Once a stall is detected, a queue
+   * whose head is only waiting in the append-gap wait for an older group's
+   * late tail no longer counts: with late groups that wait repeats for every
+   * group, so the queue never empties while the playhead stays frozen.
+   */
+  private gapRecoveryHeldByNativeWork(): boolean {
+    if (!this.hasPendingNativeWork()) return false;
+    if (!this.stallDetected || this.inFlightOp.video !== null || this.inFlightOp.audio !== null
+        || this.videoBuffer?.updating === true || this.audioBuffer?.updating === true
+        || this.changingType.video || this.changingType.audio) return true;
+    const waiting = (mediaType: 'video' | 'audio') => {
+      const queue = mediaType === 'video' ? this.videoQueue : this.audioQueue;
+      const wait = this.appendGapWait[mediaType];
+      return queue.length === 0 || (wait !== null && wait.timer !== null && wait.entry === queue[0]);
+    };
+    return !(waiting('video') && waiting('audio'));
+  }
+
+  /**
    * Detect a playhead frozen at a buffered hole and, after a bounded wait,
    * seek just past it. Wider holes require switch recovery or player permission;
    * if one persists GAP_WIDE_HOLE_FATAL_MS it escalates exactly once via
@@ -3507,7 +3526,7 @@ export class MseMediaSource implements MediaSourceLike {
     // It holds this check without restarting the wait: live media appends
     // many times a second, so a check often finds an append in flight. If
     // that work fills or moves the hole, the next idle check sees it.
-    if (this.hasPendingNativeWork()) return;
+    if (this.gapRecoveryHeldByNativeWork()) return;
     const ct = v.currentTime;
     if (this.switchRecovery?.state === 'armed' && ct > this.switchRecovery.boundStart) this.switchRecovery = null;
     const quality = this.getVideoPlaybackQuality();
@@ -3711,7 +3730,7 @@ export class MseMediaSource implements MediaSourceLike {
         this.nativeRanges(buffer)?.some(([start, end]) => start <= landing && landing < end));
       // A reservation vetoes recovery only for a gap it could authorize; a
       // crossed gap never borrows it, so it cannot hold that gap's recovery.
-      if (receiving || !covered || (this.switchRecovery && !crossed) || this.hasPendingNativeWork()
+      if (receiving || !covered || (this.switchRecovery && !crossed) || this.gapRecoveryHeldByNativeWork()
           || this.destroyed || generation !== this.bufferGen || this.gapCandidate !== c
           || !this.playbackIntent || v.paused || v.seeking || v.error !== null
           || this.seekResource && !this.seekResource.released) return;
@@ -3792,7 +3811,7 @@ export class MseMediaSource implements MediaSourceLike {
           && Array.from(source!.sourceBuffers).includes(videoBuffer!)
           && Array.from(source!.sourceBuffers).includes(audioBuffer!)
           && v.currentTime === ct && !v.paused && !v.seeking && !v.ended && v.error === null
-          && !this.hasPendingNativeWork();
+          && !this.gapRecoveryHeldByNativeWork();
       } catch { /* A failed native read grants no positioning authority. */ }
       // Check adapter-owned identities AFTER the native getters: cancellation
       // followed by restoration must not resurrect the captured candidate c.
