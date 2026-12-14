@@ -102,6 +102,21 @@ const readers = {
   recording: object({
     kind: oneOf('recording'), recordingId: nullable(id), ownerAttachmentId: nullable(id), state: oneOf('recording', 'stopped'),
   }),
+  stall: object({
+    kind: oneOf('stall'), phase: oneOf('started', 'recovered'), durationMs: nonnegative, cause: nullable(text(64)),
+  }),
+  quality_switch: object({
+    kind: oneOf('quality_switch'), phase: oneOf('switching', 'switched', 'failed'),
+    fromTrackId: nullable(id), toTrackId: nullable(id), fromTrackName: text(), toTrackName: text(), reason: text(64),
+  }),
+  recovery_action: object({
+    kind: oneOf('recovery_action'), action: text(64), trigger: nullable(text(64)), rung: nullable(integer),
+    method: nullable(text(64)), byMs: nullable(nonnegative), mediaType: nullable(text(64)), trackName: nullable(text()),
+    attempt: nullable(integer), startGroup: nullable(uint64), reason: nullable(text(64)),
+  }),
+  gap_jump: object({
+    kind: oneOf('gap_jump'), fromSec: nonnegative, toSec: nonnegative, holeSec: nonnegative, waitedMs: nonnegative,
+  }),
 } as const;
 
 export type KnownFact = Value<(typeof readers)[keyof typeof readers]>;

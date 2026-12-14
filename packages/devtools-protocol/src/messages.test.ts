@@ -43,6 +43,12 @@ const facts = {
     offeredProtocols: ['moqt-22'], negotiatedProtocol: null, policy: 'strict' },
   recording: { kind: 'recording', recordingId: 'record-1', ownerAttachmentId: 'attachment-1', state: 'recording' },
   source_state: { kind: 'source_state', state: 'ended', reason: 'disposed' },
+  stall: { kind: 'stall', phase: 'started', durationMs: 120, cause: null },
+  quality_switch: { kind: 'quality_switch', phase: 'switched', fromTrackId: 'track-1', toTrackId: null,
+    fromTrackName: 'video-720p', toTrackName: 'video-360p', reason: 'abr' },
+  recovery_action: { kind: 'recovery_action', action: 'resubscribe', trigger: null, rung: null, method: null, byMs: null,
+    mediaType: null, trackName: null, attempt: null, startGroup: '18446744073709551615', reason: null },
+  gap_jump: { kind: 'gap_jump', fromSec: 10.2, toSec: 10.6, holeSec: 0.4, waitedMs: 300 },
 } as const satisfies { [K in KnownFact['kind']]: Extract<KnownFact, { kind: K }> };
 
 describe('command and evidence projections', () => {
@@ -55,6 +61,22 @@ describe('command and evidence projections', () => {
 
   it.each(Object.values(facts))('retains the $kind fact', fact => {
     const batch: Message = { ...batchFixture, events: [{ ...batchFixture.events[0], fact }] };
+    expect(decodeMessage(encodeMessage(batch))).toEqual({ ok: true, message: batch });
+  });
+
+  it.each([
+    { ...facts.stall, durationMs: -1 },
+    { ...facts.stall, cause: 'c'.repeat(65) },
+    { ...facts.quality_switch, phase: 'committed' },
+    { ...facts.recovery_action, startGroup: '-1' },
+    { ...facts.recovery_action, reason: 'r'.repeat(65) },
+    { ...facts.gap_jump, holeSec: -0.4 },
+  ])('rejects an invalid $kind fact', fact => {
+    expect(decodeMessage(JSON.stringify({ ...batchFixture, events: [{ ...batchFixture.events[0], fact }] })).ok).toBe(false);
+  });
+
+  it('accepts a stall cause other than media-gap', () => {
+    const batch: Message = { ...batchFixture, events: [{ ...batchFixture.events[0], fact: { ...facts.stall, cause: 'decoder-starved' } }] };
     expect(decodeMessage(encodeMessage(batch))).toEqual({ ok: true, message: batch });
   });
 
