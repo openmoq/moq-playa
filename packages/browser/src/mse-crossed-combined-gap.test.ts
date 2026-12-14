@@ -455,7 +455,7 @@ it.each([
     [[13.5, 22.98], [25.98, 82.5]], 25.98],
   ['behind fragmented audio', 23.34, [[13.0, 23.0], [27.0, 82.7]], [[13.5, 23.4], [24.0, 24.04], [26.01, 26.37], [27.0, 82.7]],
     [[13.5, 23.0], [27.0, 82.7]], 27.0],
-] as const)('a wide stranded gap (%s) escalates once and is recoverable', async (_label, ct, videoRanges, audioRanges, element, next) => {
+] as const)('a wide stranded gap (%s) escalates once, after 3 s, and is recoverable', async (_label, ct, videoRanges, audioRanges, element, next) => {
   const f = await fixture(ct);
   try {
     native.videoBuffer.buffered = makeTimeRanges(videoRanges.map(r => [...r]));
@@ -463,9 +463,10 @@ it.each([
     f.video.buffered = makeTimeRanges(element.map(r => [...r]));
     const escalations: string[] = []; let recovered: boolean | null = null;
     f.adapter.onError = e => { escalations.push(e.name); recovered = f.adapter.tryRecoverBufferedGap(e); };
-    await vi.advanceTimersByTimeAsync(9000);
-    expect(f.video.seekCount).toBe(0); expect(escalations).toEqual([]);
+    // Stranded: escalates after 3 s, not the edge path's 10 s.
     await vi.advanceTimersByTimeAsync(3000);
+    expect(f.video.seekCount).toBe(0); expect(escalations).toEqual([]);
+    await vi.advanceTimersByTimeAsync(2000);
     f.record(`stranded-wide-${ct}`);
     expect(escalations).toEqual(['MediaGapUnrecoverableError']); expect(recovered).toBe(true);
     expect(f.jumps).toHaveLength(1); expect(f.video.currentTime).toBeCloseTo(next + 0.01, 5);
@@ -502,5 +503,28 @@ it.each([
     shape(f);
     await vi.advanceTimersByTimeAsync(15000);
     expect(f.errors).toEqual([]); expect(f.video.seekCount).toBe(0); expect(f.jumps).toHaveLength(0);
+  } finally { await f.close(); }
+});
+
+// A measured failure: the jump landed on a 0.01 s fragment, the playhead
+// could not progress, and the landing watch ended playback with a fatal.
+it.each([['at the edge', EDGE], ['crossed', 11.1]] as const)('%s, a jump aims past a landing range too short to play', async (_label, ct) => {
+  const f = await fixture(ct);
+  try {
+    const ranges = makeTimeRanges([[1, 11], [11.5, 11.51], [12.5, 30]]);
+    f.video.buffered = ranges; native.videoBuffer.buffered = ranges; native.audioBuffer.buffered = ranges;
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(f.jumps).toHaveLength(1); expect(f.video.currentTime).toBeCloseTo(12.51, 6);
+    expect(f.jumps[0].holeSec).toBeCloseTo(1.5, 6);
+  } finally { await f.close(); }
+});
+
+it('CONTROL: a short final range is still the landing when nothing plays after it', async () => {
+  const f = await fixture(11.1);
+  try {
+    const ranges = makeTimeRanges([[1, 11], [11.5, 11.51]]);
+    f.video.buffered = ranges; native.videoBuffer.buffered = ranges; native.audioBuffer.buffered = ranges;
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(f.jumps).toHaveLength(1); expect(f.video.currentTime).toBeCloseTo(11.505, 6);
   } finally { await f.close(); }
 });
