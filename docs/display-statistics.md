@@ -56,6 +56,8 @@ not judged. Unmeasured members are absent rather than reported as zero, and
 
 These counters complement the player's `stallCount` and `totalStallDurationMs`:
 stalls are waiting episodes detected by the player's own thresholds and events.
+`totalStallDurationMs` sums only stalls that have ended; `currentStallDurationMs`
+reads how long a counted stall still in progress has lasted, and is 0 otherwise.
 Short freezes can occur without a stall. The duration units also differ.
 Some browsers suspend callbacks for off-screen elements, which cannot always
 be distinguished from starvation. Other browsers' `presentationTime` behavior

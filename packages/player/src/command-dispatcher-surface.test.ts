@@ -6,7 +6,7 @@ import { CommandDispatcher } from './command-dispatcher.js';
 it('preserves the dispatcher public members', () => {
   const expected = ['outputObserver', 'installVideoOutputAdmission', 'refreshVideoOutputs',
     'canObserveDecodedOutputs', 'supportsVideoOutputTiming', 'videoPresentation', 'updateVideoCodec',
-    'resampleQueuePressure', 'hasQueueProgressObserver', 'dispatch', 'flush', 'retireVideo',
+    'resampleQueuePressure', 'hasQueueProgressObserver', 'dispatch', 'getDetectedStallElapsedMs', 'flush', 'retireVideo',
     'setVideoReferenceGate', 'destroy'] as const;
   expectTypeOf<keyof CommandDispatcher>().toEqualTypeOf<(typeof expected)[number]>();
   const source = ts.createSourceFile('dispatcher.ts', readFileSync(new URL('./command-dispatcher.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true);
