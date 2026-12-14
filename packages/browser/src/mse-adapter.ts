@@ -3279,7 +3279,16 @@ export class MseMediaSource implements MediaSourceLike {
     const old = MseMediaSource.rangeAtOrBelow(ranges, this.video.currentTime);
     // Video already buffered ahead could absorb the target append without changing any range,
     // leaving nothing to attribute it by.
-    if (!old || ranges!.some(range => range[0] > old[1])) return null;
+    if (!old) return null;
+    if (ranges!.some(range => range[0] > old[1])) {
+      // A stranded playhead needs no attribution: the stranded-gap path lands on
+      // the first range both tracks play from, whichever rung supplied it. Refusing
+      // here would keep the rendition that left the fragments for as long as the
+      // playhead stays stranded. The handle authorizes no crossing.
+      if (!this.playheadStranded()) return null;
+      this.revokeSwitchRecovery();
+      return { activate: () => {}, revoke: () => {} };
+    }
     this.revokeSwitchRecovery();
     const handle: MediaSwitchRecovery = {
       activate: () => {
@@ -3292,6 +3301,25 @@ export class MseMediaSource implements MediaSourceLike {
       reservedEdge: old[1], state: 'reserved', afterSeq: 0, operation: null, before: null, playhead: 0, oldEdge: 0, boundStart: 0, timestampOffset: 0 };
     this.switchRecovery = record;
     return handle;
+  }
+
+  /**
+   * A detected stall with the playhead outside every element range and media
+   * buffered behind it: the shape the stranded-gap path recovers.
+   */
+  private playheadStranded(): boolean {
+    if (!this.stallDetected) return false;
+    try {
+      const v = this.video, ct = v.currentTime, tol = MseMediaSource.GAP_IDENTITY_TOLERANCE_SEC;
+      if (!Number.isFinite(ct) || v.ended || (v.readyState !== 1 && v.readyState !== 2)) return false;
+      const ranges = v.buffered;
+      let behind = false;
+      for (let i = 0; i < ranges.length; i++) {
+        if (ranges.start(i) - tol <= ct && ct <= ranges.end(i) + tol) return false;
+        if (ranges.end(i) < ct) behind = true;
+      }
+      return behind;
+    } catch { return false; }
   }
 
   /** Ends the outstanding reservation, or only `record` when given. Nothing is crossed afterwards. */

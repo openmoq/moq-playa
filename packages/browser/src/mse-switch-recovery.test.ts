@@ -173,6 +173,24 @@ describe('a reservation is not permission', () => {
     } finally { f.adapter.destroy(); }
   });
 
+  it('serves a stranded playhead with video ahead, without authorizing a crossing', async () => {
+    const f = await ready();
+    try {
+      f.ranges([[0, 3.5], [6, 9]]);
+      f.video.advancePlayback(4.2); f.video.readyState = 2;
+      expect(f.reserve(), 'no stall detected yet').toBeNull();
+      (f.adapter as any).handleWaiting(); await vi.advanceTimersByTimeAsync(1000);
+      const handle = f.reserve();
+      expect(handle, 'stranded past the old output').not.toBeNull();
+      handle!.activate();
+      expect((f.adapter as any).switchRecovery, 'no reservation is installed').toBeNull();
+      f.video.readyState = 4;
+      expect(f.reserve(), 'ready to play is not stranded').toBeNull();
+      f.video.readyState = 2; f.ranges([[0, 3.5], [6, 9]], [[0, 3.5]]); f.video.advancePlayback(3.4);
+      expect(f.reserve(), 'inside the old output is not stranded').toBeNull();
+    } finally { f.adapter.destroy(); }
+  });
+
   it('a second reservation replaces the first', async () => {
     const f = await ready();
     try {
