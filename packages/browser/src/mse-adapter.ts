@@ -3322,12 +3322,12 @@ export class MseMediaSource implements MediaSourceLike {
   private playheadStranded(): boolean {
     if (!this.stallDetected) return false;
     try {
-      const v = this.video, ct = v.currentTime, tol = MseMediaSource.GAP_IDENTITY_TOLERANCE_SEC;
+      const v = this.video, ct = v.currentTime;
       if (!Number.isFinite(ct) || v.ended || (v.readyState !== 1 && v.readyState !== 2)) return false;
       const ranges = v.buffered;
       let behind = false;
       for (let i = 0; i < ranges.length; i++) {
-        if (ranges.start(i) - tol <= ct && ct <= ranges.end(i) + tol) return false;
+        if (ranges.start(i) <= ct && ct <= ranges.end(i)) return false;
         if (ranges.end(i) < ct) behind = true;
       }
       return behind;
@@ -3701,7 +3701,9 @@ export class MseMediaSource implements MediaSourceLike {
         for (let i = 0; i < ranges.length; i++) {
           const start = ranges.start(i), end = ranges.end(i);
           if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end) return null;
-          if (start - tol <= ct && ct <= end + tol) return null;   // a range holds it: the shapes above own it
+          // A range holds it: the shapes above own it. Exactly as the containing-range
+          // scan; a margin here would leave a playhead just past an edge to no shape.
+          if (start <= ct && ct <= end) return null;
           if (end < ct) { behind = true; continue; }
           if (!behind || end - start < MseMediaSource.GAP_EDGE_WINDOW_SEC) continue;
           const duration = v.duration, landing = start + 0.01;

@@ -528,3 +528,20 @@ it('CONTROL: a short final range is still the landing when nothing plays after i
     expect(f.jumps).toHaveLength(1); expect(f.video.currentTime).toBeCloseTo(11.505, 6);
   } finally { await f.close(); }
 });
+
+// Measured: the playhead stopped 0.0001 s past the end of its range, with
+// audio fragments after the gap. The crossed shape declines (audio's next
+// range does not hold the landing), so the stranded shape must take it.
+it('a playhead stopped just past its range edge, with fragmented audio after the gap, is stranded', async () => {
+  const f = await fixture(21.994818);
+  try {
+    native.videoBuffer.buffered = makeTimeRanges([[12.994726, 21.994726], [23.994726, 25.794726], [25.994726, 31.5]]);
+    native.audioBuffer.buffered = makeTimeRanges([[11.39, 22.32], [23.0, 23.27], [24.0, 24.94], [26.0, 35.4]]);
+    f.video.buffered = makeTimeRanges([[12.994726, 21.994726], [24.0, 24.94], [26.0, 31.5]]);
+    const escalations: string[] = [];
+    f.adapter.onError = e => { escalations.push(e.name); f.adapter.tryRecoverBufferedGap(e); };
+    await vi.advanceTimersByTimeAsync(5000);   // 2.005 s from the playhead: wide, so it escalates after 3 s
+    expect(escalations).toEqual(['MediaGapUnrecoverableError']);
+    expect(f.jumps).toHaveLength(1); expect(f.video.currentTime).toBeCloseTo(24.01, 6);
+  } finally { await f.close(); }
+});
