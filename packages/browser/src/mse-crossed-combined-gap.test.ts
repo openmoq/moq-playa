@@ -121,7 +121,11 @@ for(const mode of ['no-future-audio','wide-gap','unrelated-video-island','unrela
   if(mode==='no-predecessor'){native.videoBuffer.buffered=makeTimeRanges([[12,131.499999]]);native.audioBuffer.buffered=makeTimeRanges([[NEXT,131.930666]]);f.video.buffered=makeTimeRanges([[NEXT,131.499999]]);}
   if(mode==='deep-gap')f.video.advancePlayback(11.8);
   if(mode==='high-readiness')f.video.readyState=4;
-  await vi.advanceTimersByTimeAsync(4000);f.record(mode);expect(f.video.seekCount).toBe(0);expect(f.jumps).toHaveLength(0);
+  await vi.advanceTimersByTimeAsync(4000);f.record(mode);
+  // A stranded playhead (no element range under it) now lands on the first
+  // shared range both tracks play from, after the same wait.
+  const stranded=mode==='unrelated-video-island'||mode==='unrelated-audio-island'||mode==='deep-gap';
+  expect(f.video.seekCount).toBe(stranded?1:0);expect(f.jumps).toHaveLength(stranded?1:0);
  }finally{await f.close();}
  });
 }
@@ -140,8 +144,9 @@ function shape(f: Awaited<ReturnType<typeof fixture>>, start=13, tail=30, ct=11.
 }
 it.each([
  ['exact two seconds',13,11.1,1], ['just over two seconds',13.000001,11.1,0],
- ['just below overshoot edge',12,11.499999,1], ['exact overshoot edge',12,11.5,0],
- ['beyond overshoot edge',12,11.500001,0],
+ ['just below overshoot edge',12,11.499999,1],
+ // Past the overshoot edge the playhead is stranded, and the same 0.5 s hole is jumped.
+ ['exact overshoot edge',12,11.5,1], ['beyond overshoot edge',12,11.500001,1],
 ] as const)('boundary: %s',async(_name,start,ct,count)=>{
  const f=await fixture();try{shape(f,start,30,ct);await vi.advanceTimersByTimeAsync(4000);
  expect(f.jumps).toHaveLength(count);expect(f.video.seekCount).toBe(count);
@@ -401,14 +406,79 @@ it.each(['both-track', 'audio-shortfall'] as const)('a crossed wide %s gap escal
   } finally { await f.close(); }
 });
 
-it('a crossed wide gap past the edge window stays ignored', async () => {
+// A playhead carried past the edge window, or stopped behind late fragments,
+// is stranded: no element range holds it and none of the shapes above match.
+// The width that counts is what the jump skips, from the playhead.
+it('a stranded gap past the edge window, narrow from the playhead, jumps after the wait', async () => {
   const f = await fixture(11.6);
   try {
     native.videoBuffer.buffered = makeTimeRanges([[1.5, END], [13.2, 131.499999]]);
     native.audioBuffer.buffered = makeTimeRanges([[1.045333, 11.013333], [13.221333, 131.930666]]);
     f.video.buffered = makeTimeRanges([[1.5, END], [13.221333, 131.499999]]);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(f.video.seekCount).toBe(0);
+    await vi.advanceTimersByTimeAsync(2000);
+    f.record('stranded-narrow');
+    expect(f.jumps).toHaveLength(1); expect(f.video.currentTime).toBeCloseTo(13.231333, 5);
+    expect(f.jumps[0].from).toBe(11.6); expect(f.jumps[0].holeSec).toBeCloseTo(13.221333 - 11.6, 5);
+    expect(f.errors).toEqual([]);
+  } finally { await f.close(); }
+});
+
+// Measured shapes from a long-path run that froze for good: audio carried the
+// playhead past the end of video, and late group tails left audio fragments
+// that are too short to play, between the playhead and the next shared range.
+it.each([
+  ['carried 0.6 s past video', 23.58, [[12.98, 22.98], [25.98, 82.5]], [[13.5, 23.64], [24.0, 24.24], [25.0, 25.02], [25.98, 82.5]],
+    [[13.5, 22.98], [25.98, 82.5]], 25.98],
+  ['behind fragmented audio', 23.34, [[13.0, 23.0], [27.0, 82.7]], [[13.5, 23.4], [24.0, 24.04], [26.01, 26.37], [27.0, 82.7]],
+    [[13.5, 23.0], [27.0, 82.7]], 27.0],
+] as const)('a wide stranded gap (%s) escalates once and is recoverable', async (_label, ct, videoRanges, audioRanges, element, next) => {
+  const f = await fixture(ct);
+  try {
+    native.videoBuffer.buffered = makeTimeRanges(videoRanges.map(r => [...r]));
+    native.audioBuffer.buffered = makeTimeRanges(audioRanges.map(r => [...r]));
+    f.video.buffered = makeTimeRanges(element.map(r => [...r]));
+    const escalations: string[] = []; let recovered: boolean | null = null;
+    f.adapter.onError = e => { escalations.push(e.name); recovered = f.adapter.tryRecoverBufferedGap(e); };
+    await vi.advanceTimersByTimeAsync(9000);
+    expect(f.video.seekCount).toBe(0); expect(escalations).toEqual([]);
+    await vi.advanceTimersByTimeAsync(3000);
+    f.record(`stranded-wide-${ct}`);
+    expect(escalations).toEqual(['MediaGapUnrecoverableError']); expect(recovered).toBe(true);
+    expect(f.jumps).toHaveLength(1); expect(f.video.currentTime).toBeCloseTo(next + 0.01, 5);
+  } finally { await f.close(); }
+});
+
+it('a stranded gap lands past a shared fragment too short to play', async () => {
+  const f = await fixture(11.6);
+  try {
+    native.videoBuffer.buffered = makeTimeRanges([[1.5, END], [12.0, 12.2], [12.5, 131.5]]);
+    native.audioBuffer.buffered = makeTimeRanges([[1.045333, 11.8], [12.0, 12.2], [12.5, 131.9]]);
+    f.video.buffered = makeTimeRanges([[1.5, END], [12.0, 12.2], [12.5, 131.5]]);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(f.jumps).toHaveLength(1); expect(f.video.currentTime).toBeCloseTo(12.51, 5);
+  } finally { await f.close(); }
+});
+
+it.each([
+  ['ready to play', (f: Awaited<ReturnType<typeof fixture>>) => { f.video.readyState = 4; }],
+  ['with nothing buffered behind it', (f: Awaited<ReturnType<typeof fixture>>) => {
+    native.videoBuffer.buffered = makeTimeRanges([[13.2, 131.5]]); native.audioBuffer.buffered = makeTimeRanges([[13.2, 131.9]]);
+    f.video.buffered = makeTimeRanges([[13.2, 131.5]]);
+  }],
+  ['with no playable range ahead', (f: Awaited<ReturnType<typeof fixture>>) => {
+    native.videoBuffer.buffered = makeTimeRanges([[1.5, END], [12.0, 12.2]]); native.audioBuffer.buffered = makeTimeRanges([[1.045333, 11.8], [12.0, 12.2]]);
+    f.video.buffered = makeTimeRanges([[1.5, END], [12.0, 12.2]]);
+  }],
+] as const)('CONTROL: a playhead outside every range is not stranded %s', async (_label, shape) => {
+  const f = await fixture(11.6);
+  try {
+    native.videoBuffer.buffered = makeTimeRanges([[1.5, END], [13.2, 131.499999]]);
+    native.audioBuffer.buffered = makeTimeRanges([[1.045333, 11.013333], [13.221333, 131.930666]]);
+    f.video.buffered = makeTimeRanges([[1.5, END], [13.221333, 131.499999]]);
+    shape(f);
     await vi.advanceTimersByTimeAsync(15000);
-    f.record('crossed-wide-deep');
     expect(f.errors).toEqual([]); expect(f.video.seekCount).toBe(0); expect(f.jumps).toHaveLength(0);
   } finally { await f.close(); }
 });

@@ -3627,6 +3627,46 @@ export class MseMediaSource implements MediaSourceLike {
         }
       } catch { /* Detached/evicted ranges cannot establish a recovery target. */ }
     }
+    // A playhead stopped with no element range under it, past the combined
+    // coverage behind it. Late fragments between it and the next playable
+    // range, or a carry of 0.5 s or more past the combined end, fail the
+    // crossed shape above. Land at the first combined range ahead long
+    // enough to play; the skipped width is measured from the playhead.
+    let stranded = false;
+    const readStrandedGap = () => {
+      try {
+        if (!source || source.readyState === 'closed' || !videoBuffer || !audioBuffer
+            || v.ended || (v.readyState !== 1 && v.readyState !== 2) || !Number.isFinite(ct)) return null;
+        const ranges = v.buffered;
+        let behind = false;
+        for (let i = 0; i < ranges.length; i++) {
+          const start = ranges.start(i), end = ranges.end(i);
+          if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end) return null;
+          if (start - tol <= ct && ct <= end + tol) return null;   // a range holds it: the shapes above own it
+          if (end < ct) { behind = true; continue; }
+          if (!behind || end - start < MseMediaSource.GAP_EDGE_WINDOW_SEC) continue;
+          const duration = v.duration, landing = start + 0.01;
+          if (!(duration === Infinity || Number.isFinite(duration) && landing < duration)) return null;
+          // Both native buffers, not only the element, must play on from the landing.
+          const plays = (sb: SourceBuffer) => {
+            const own = sb.buffered;
+            for (let j = 0; j < own.length; j++) {
+              if (own.start(j) <= landing && own.end(j) >= start + MseMediaSource.GAP_EDGE_WINDOW_SEC) return true;
+            }
+            return false;
+          };
+          return plays(videoBuffer) && plays(audioBuffer) ? { end: ct, start, tail: end } : null;
+        }
+        return null;
+      } catch { return null; } // Detached or unreadable coverage grants no authority.
+    };
+    if (curEnd === null) {
+      const gap = readStrandedGap();
+      if (gap) {
+        curEnd = gap.end; nextStart = gap.start; nextEnd = gap.tail;
+        crossed = true; stranded = true;
+      }
+    }
     const holeSec = curEnd !== null && nextStart !== null ? nextStart - curEnd : 0;
     const atHole = curEnd !== null && nextStart !== null
       && (kind === 'video' || curEnd - ct < MseMediaSource.GAP_EDGE_WINDOW_SEC)
@@ -3736,7 +3776,7 @@ export class MseMediaSource implements MediaSourceLike {
     if (crossed) {
       // Native getters may re-enter. Re-read coverage after reporting ranges,
       // then check attachment, accepted work and intent before committing.
-      const fresh = readCrossedGap();
+      const fresh = stranded ? readStrandedGap() : readCrossedGap();
       let nativeCurrent = false;
       try {
         // Quality may be unsupported: attachment ownership is an independent
