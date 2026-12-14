@@ -115,6 +115,27 @@ describe('MSE stall lifecycle', () => {
     vi.advanceTimersByTime(10_000);
     expect(recovered).toEqual([]);
   });
+
+  it('reads the elapsed time of a detected stall while it is still in progress', () => {
+    expect(adapter.getDetectedStallElapsedMs()).toBeNull();
+    waiting();
+    vi.advanceTimersByTime(THRESHOLD - 1);
+    expect(adapter.getDetectedStallElapsedMs()).toBeNull();      // not yet detected
+    vi.advanceTimersByTime(1);
+    expect(adapter.getDetectedStallElapsedMs()).toBe(THRESHOLD);
+    vi.advanceTimersByTime(65_000);
+    expect(adapter.getDetectedStallElapsedMs()).toBe(65_250);    // grows while frozen
+    playing();
+    expect(recovered).toEqual([65_250]);
+    expect(adapter.getDetectedStallElapsedMs()).toBeNull();
+  });
+
+  it('reads null once a detected stall is cancelled', () => {
+    waiting();
+    vi.advanceTimersByTime(THRESHOLD + 500);
+    adapter.cancelStallEpisode();
+    expect(adapter.getDetectedStallElapsedMs()).toBeNull();
+  });
 });
 
 describe('Canvas stall lifecycle', () => {

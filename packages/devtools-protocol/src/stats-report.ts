@@ -62,7 +62,7 @@ const shapes: Record<string, Record<string, Reader<Data>>> = {
   'audio-context': { underrunEvents: integer, ...fields(nonnegative, 'underrunDuration totalDuration averageLatency minimumLatency maximumLatency') },
   playback: { ...fields(label, 'state startupJoin'),
     ...fields(integer, 'qualitySwitchCount qualitySwitchCountByReasonOverflow seeksStarted seeksLanded seeksFailed stallCount gapCount gapJumpCount recoveryActionCount decodeErrorCount reconnectCount'),
-    ...fields(number, 'timeToFirstFrameMs totalStallDurationMs videoBufferDepth captureTimestampAgeMs avSkewMs avSkewEwmaMs renderCushionMs encodeToPresentationMs loadCalledMs transportConnectedMs setupCompleteMs catalogReceivedMs firstObjectReceivedMs decoderConfiguredMs firstFrameRenderedMs'),
+    ...fields(number, 'timeToFirstFrameMs totalStallDurationMs currentStallDurationMs videoBufferDepth captureTimestampAgeMs avSkewMs avSkewEwmaMs renderCushionMs encodeToPresentationMs loadCalledMs transportConnectedMs setupCompleteMs catalogReceivedMs firstObjectReceivedMs decoderConfiguredMs firstFrameRenderedMs'),
     qualitySwitchCountByDirection: counts(), qualitySwitchCountByReason: counts() },
 };
 const required: Record<string, Record<string, Reader<Data>>> = {

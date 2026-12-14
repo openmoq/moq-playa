@@ -372,6 +372,31 @@ describe('CommandDispatcher', () => {
     expect(onStall).toHaveBeenCalledWith(750);
   });
 
+  it('reads the elapsed time of an admitted renderer stall until it recovers or is flushed', () => {
+    let now = 10_000;
+    const renderer = createMockRenderer();
+    const dispatcher = new CommandDispatcher({ renderer, nowMs: () => now, onStall: vi.fn(), onStallRecovered: vi.fn() });
+    expect(dispatcher.getDetectedStallElapsedMs()).toBeNull();
+
+    renderer._triggerStall(750);
+    expect(dispatcher.getDetectedStallElapsedMs()).toBe(750);
+    now += 64_250;
+    expect(dispatcher.getDetectedStallElapsedMs()).toBe(65_000);
+    renderer.onStallRecovered?.(65_000);
+    expect(dispatcher.getDetectedStallElapsedMs()).toBeNull();
+
+    renderer._triggerStall(500);
+    expect(dispatcher.flush()).toBe(500);
+    expect(dispatcher.getDetectedStallElapsedMs()).toBeNull();
+  });
+
+  it('reads no renderer stall that the player declined to count', () => {
+    const renderer = createMockRenderer();
+    const dispatcher = new CommandDispatcher({ renderer, nowMs: () => 1_000, onStall: () => false });
+    renderer._triggerStall(750);
+    expect(dispatcher.getDetectedStallElapsedMs()).toBeNull();
+  });
+
   // ─── Graceful degradation ──────────────────────────────────────
 
   it('handles video-only mode — no audio adapter', () => {
