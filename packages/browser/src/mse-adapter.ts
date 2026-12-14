@@ -3749,10 +3749,16 @@ export class MseMediaSource implements MediaSourceLike {
     // only — the 10ms identity tolerance must never widen the policy.
     const wide = holeSec > MseMediaSource.GAP_JUMP_MAX_HOLE_SEC + 1e-9;
     if (recovery) {
-      const receiving = (['video', 'audio'] as const).some(role => this.currentReceivingGroups(role).some(group => {
-        const floor = c.floors.get(`${role}:${group.trackIdentity}`);
-        return floor === undefined || group.groupId <= floor;
-      }));
+      // A new rendition of a role that already had committed media when the hole
+      // armed, such as a live switch target, starts at its live edge, past the
+      // hole, so it cannot fill it.
+      const receiving = (['video', 'audio'] as const).some(role => {
+        const replaced = [...c.floors.keys()].some(key => key.startsWith(`${role}:`));
+        return this.currentReceivingGroups(role).some(group => {
+          const floor = c.floors.get(`${role}:${group.trackIdentity}`);
+          return floor === undefined ? !replaced : group.groupId <= floor;
+        });
+      });
       const landing = nextStart! + Math.min(0.01, ((nextEnd ?? nextStart!) - nextStart!) / 2);
       const covered = [this.videoBuffer, ...(this.audioBuffer ? [this.audioBuffer] : [])].every(buffer =>
         this.nativeRanges(buffer)?.some(([start, end]) => start <= landing && landing < end));
