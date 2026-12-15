@@ -305,6 +305,9 @@ class MockVideoElement extends MockEventTarget {
             this.fire('seeked');
         });
     }
+    advancePlayback(seconds: number): void {
+        this._currentTime += seconds;
+    }
     readyState = 4;
     error: { code: number; message: string } | null = null;
     buffered = makeTimeRanges([]);
@@ -3825,6 +3828,257 @@ describe('buffered-hole gap-jump', () => {
             expect(errors).toHaveLength(0);
             adapter.destroy();
         }
+    });
+
+    describe('pending landing', () => {
+        const ranges: [number, number][] = [[20, 30.25], [31, 31.083], [32, 32.25], [33, 36]];
+
+        function jump(buffered = ranges, ct = 30.24) {
+            const h = gapSetup({ ranges: buffered, ct });
+            const { video, check } = h;
+            video.modelSeekLifecycle = true;
+            video.autoFireSeeked = false;
+            // Ownership, transferred evidence and rate-limit history have no public counters.
+            const state = h.adapter as unknown as {
+                gapLanding: { awaitingSeeking: boolean } | null;
+                gapStallFromLanding: boolean;
+                lastGapJumpAtMs: number;
+                handleWaiting(): void;
+                handleTimeUpdate(): void;
+            };
+            check(0);
+            check(2_100);
+            expect(video.seekCount).toBe(1);
+            expect(video.currentTime).toBeCloseTo(buffered[1]![0] + 0.01, 5);
+            expect(video.seeking).toBe(true);
+            video.fire('seeking');
+            expect(state.gapLanding).not.toBeNull();
+            return { ...h, state };
+        }
+
+        function settle(video: MockVideoElement) {
+            video.seeking = false;
+            video.fire('seeked');
+            video.advancePlayback(0.1);
+        }
+
+        it('moves past a short range only after the jump spacing elapses', () => {
+            const { video, check, errors, stalls } = jump();
+            check(3_100);
+            check(6_100);
+            expect(video.seekCount).toBe(1);
+            check(7_100);
+            expect(video.seekCount).toBe(2);
+            expect(video.currentTime).toBeCloseTo(32.01, 5);
+            video.fire('seeking');
+            settle(video);
+            video.buffered = makeTimeRanges([[32, 46]]);
+            for (let t = 8_000; t <= 20_000; t += 1_000) {
+                video.advancePlayback(1);
+                check(t);
+            }
+            expect(errors).toEqual([]);
+            expect(video.seekCount).toBe(2);
+            expect(stalls.map(s => s.cause)).toEqual(['media-gap', 'media-gap']);
+        });
+
+        it('gives each successive landing its own deadline', () => {
+            const { video, check, errors } = jump([[20, 30.25], [31, 31.083], [32, 32.075], [33, 36]]);
+            check(3_100);
+            check(7_100);
+            expect(video.currentTime).toBeCloseTo(32.01, 5);
+            video.fire('seeking');
+            check(8_100);
+            check(12_100);
+            expect(errors).toEqual([]);
+            expect(video.seekCount).toBe(3);
+            expect(video.currentTime).toBeCloseTo(33.01, 5);
+            video.fire('seeking');
+            settle(video);
+            check(13_100);
+            check(23_100);
+            expect(errors).toEqual([]);
+        });
+
+        it.each([
+            { kind: 'long range', buffered: [[5, 19.27], [19.78, 25], [25.5, 30]], ct: 19.25 },
+            { kind: 'wide hole ahead', buffered: [[20, 30.25], [31, 31.083], [33.5, 36]], ct: 30.24 },
+        ] satisfies { kind: string; buffered: [number, number][]; ct: number }[])(
+            'fails once at the landing deadline with a $kind', ({ buffered, ct }) => {
+                const { video, check, errors } = jump(buffered, ct);
+                for (let t = 3_100; t < 12_100; t += 1_000) check(t);
+                expect(errors).toEqual([]);
+                check(12_100);
+                expect(errors.map(e => e.name)).toEqual(['MediaGapUnrecoverableError']);
+                check(13_100);
+                check(14_000);
+                expect(errors).toHaveLength(1);
+                expect(video.seekCount).toBe(1);
+            });
+
+        it.each([30.24, 32.24])('retires the landing for a user seek to %s', target => {
+            const { video, state, check, errors } = jump();
+            if (target > video.currentTime) check(3_100);
+            video.currentTime = target;
+            video.fire('seeking');
+            for (let t = 4_100; t <= 14_100; t += 1_000) check(t);
+            expect(state.gapLanding).toBeNull();
+            expect(video.seekCount).toBe(2);
+            expect(errors).toEqual([]);
+        });
+
+        it('clears the landing and jump history when a player seek begins', () => {
+            const { adapter, video, state, check, errors } = jump();
+            expect(state.lastGapJumpAtMs).toBe(2_100);
+            video.removeAttribute = name => { if (name === 'src') video.src = ''; };
+            adapter.beginSeek({});
+            expect(state.gapLanding).toBeNull();
+            expect(state.lastGapJumpAtMs).toBe(Number.NEGATIVE_INFINITY);
+            for (let t = 3_100; t <= 14_100; t += 1_000) check(t);
+            expect(video.seekCount).toBe(1);
+            expect(errors).toEqual([]);
+            adapter.destroy();
+        });
+
+        it.each(['event before the check', 'event after the check', 'assignment during the quality read'])(
+            'respects a nearby user seek (%s)', order => {
+                const { adapter, video, state, check, errors } = jump();
+                expect.soft(state.gapLanding?.awaitingSeeking).toBe(false);
+                check(3_100);
+                check(6_100);
+                let readBuffered = false;
+                if (order === 'assignment during the quality read') {
+                    const ranges = video.buffered;
+                    Object.defineProperty(video, 'buffered', { get() {
+                        readBuffered = true;
+                        return ranges;
+                    } });
+                    vi.spyOn(adapter, 'getVideoPlaybackQuality').mockImplementationOnce(() => {
+                        video.currentTime = 31.04;
+                        return null;
+                    });
+                } else {
+                    video.currentTime = 31.04;
+                    if (order === 'event before the check') video.fire('seeking');
+                }
+                check(7_100);
+                expect(readBuffered).toBe(false);
+                expect(video.seekCount).toBe(2);
+                expect(video.currentTime).toBe(31.04);
+                if (order !== 'event before the check') video.fire('seeking');
+                expect.soft(state.gapLanding).toBeNull();
+                for (let t = 8_100; t <= 14_100; t += 1_000) check(t);
+                expect(video.seekCount).toBe(2);
+                expect(errors).toEqual([]);
+            });
+
+        it('discards transferred waiting evidence when the next jump commits', () => {
+            const { video, adapter, state, check, stalls } = jump();
+            state.handleWaiting();
+            check(3_100);
+            check(4_100);
+            expect(state.gapStallFromLanding).toBe(true);
+            check(7_100);
+            expect(video.seekCount).toBe(2);
+            expect(state.gapStallFromLanding).toBe(false);
+            video.fire('seeking');
+            settle(video);
+            adapter.setPlaybackIntent(false);
+            adapter.setPlaybackIntent(true);
+            state.handleTimeUpdate();
+            expect(stalls.map(s => s.cause)).toEqual(['media-gap', 'media-gap']);
+        });
+
+        it('preserves a user seek during the buffered read', () => {
+            const { video, check } = jump();
+            check(3_100);
+            check(6_100);
+            const ranges = video.buffered;
+            let requested = false;
+            Object.defineProperty(video, 'buffered', { configurable: true, get() {
+                if (!requested) {
+                    requested = true;
+                    video.currentTime = 31.04;
+                }
+                return ranges;
+            } });
+            check(7_100);
+            void video.buffered; // Trigger the same request if the check skipped the read.
+            expect(requested).toBe(true);
+            expect(video.seekCount).toBe(2);
+            video.seeking = false; // The seek settles before its queued event is delivered.
+            check(8_100);
+            video.fire('seeking');
+            expect(video.seekCount).toBe(2);
+            expect(video.currentTime).toBe(31.04);
+        });
+
+        it('bounds a second landing with no successor', () => {
+            const { video, check, errors } = jump([[20, 30.25], [31, 31.083], [32, 36]]);
+            check(3_100);
+            check(7_100);
+            expect(video.seekCount).toBe(2);
+            video.fire('seeking');
+            check(12_100);
+            check(17_099);
+            expect(errors).toEqual([]);
+            check(17_100);
+            expect(errors.map(e => e.name)).toEqual(['MediaGapUnrecoverableError']);
+        });
+
+        it('retries from the position reported after a rounded seek', () => {
+            const { video, check, errors } = gapSetup({
+                ranges: [[20, 31.25], [32, 32.083], [33, 36]], ct: 31.24,
+            });
+            video.modelSeekLifecycle = true;
+            video.autoFireSeeked = false;
+            const time = Object.getOwnPropertyDescriptor(MockVideoElement.prototype, 'currentTime')!;
+            Object.defineProperty(video, 'currentTime', {
+                get: time.get!,
+                set(value: number) {
+                    time.set!.call(video, value === 32.01 ? 32.009999 : value);
+                },
+            });
+            check(0);
+            check(2_100);
+            expect(video.currentTime).toBe(32.009999);
+            expect(video.seeking).toBe(true);
+            video.fire('seeking');
+            check(3_100);
+            check(7_100);
+            expect(video.seekCount).toBe(2);
+            expect(video.currentTime).toBeCloseTo(33.01, 5);
+            video.fire('seeking');
+            expect(errors).toEqual([]);
+        });
+
+        it('preserves a user seek during the final native work check', async () => {
+            const { adapter, video, check } = gapSetup({ ranges, ct: 30.24 });
+            adapter.initialize({ video: { codec: 'avc1.42c01e', initData: makeInit(1, 100) } });
+            currentMs.open();
+            await flush();
+            video.modelSeekLifecycle = true;
+            video.autoFireSeeked = false;
+            check(0);
+            check(2_100);
+            expect(video.seekCount).toBe(1);
+            video.fire('seeking');
+            check(3_100);
+            check(6_100);
+            let reads = 0;
+            Object.defineProperty(currentMs.videoBuffer, 'updating', { configurable: true, get() {
+                if (++reads === 2) video.currentTime = 31.04;
+                return false;
+            } });
+            check(7_100);
+            if (reads < 2) video.currentTime = 31.04; // Same request if the check stopped early.
+            expect(video.seekCount).toBe(2);
+            video.seeking = false;
+            check(8_100);
+            video.fire('seeking');
+            expect(video.seekCount).toBe(2);
+            expect(video.currentTime).toBe(31.04);
+        });
     });
 
     it("the adapter's own unsettled landing seek keeps the landing watched (bounded fatal still fires)", () => {

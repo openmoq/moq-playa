@@ -918,6 +918,7 @@ export class MseMediaSource implements MediaSourceLike {
    *  single seek-generated `waiting` timestamp so the frozen span can still
    *  report as a stall after the suppression episode ends. */
   private gapLanding: {
+    reported: number; awaitingSeeking: boolean;
     to: number; jumpedAtMs: number; waitingAtMs: number | null; spent: boolean;
   } | null = null;
   /** True while stallStartTime holds evidence TRANSFERRED from the landing
@@ -3410,6 +3411,15 @@ export class MseMediaSource implements MediaSourceLike {
       || this.changingType.video || this.changingType.audio;
   }
 
+  // Only the exact position reported by the jump permits another hole check.
+  // A nearby user seek can change currentTime before its seeking event arrives.
+  private isPendingGapSeek(): boolean {
+    const landing = this.gapLanding;
+    return landing !== null && !landing.spent && this.video.seeking
+      && (this.seekResource === null || this.seekResource.released)
+      && this.video.currentTime === landing.reported;
+  }
+
   /**
    * Detect a playhead frozen at a buffered hole and, after a bounded wait,
    * seek just past it. Wider holes require switch recovery or player permission;
@@ -3487,7 +3497,7 @@ export class MseMediaSource implements MediaSourceLike {
 
     if (this.destroyed || !this.playTriggered || this.gapJumpMs <= 0) return;
     const v = this.video;
-    if (v.paused || v.seeking || v.error !== null || !this.playbackIntent) {
+    if (v.paused || (v.seeking && !this.isPendingGapSeek()) || v.error !== null || !this.playbackIntent) {
       this.disarmGap();
       return;
     }
@@ -3501,7 +3511,8 @@ export class MseMediaSource implements MediaSourceLike {
     const ct = v.currentTime;
     if (this.switchRecovery?.state === 'armed' && ct > this.switchRecovery.boundStart) this.switchRecovery = null;
     const quality = this.getVideoPlaybackQuality();
-    if (this.destroyed || generation !== this.bufferGen || !this.playTriggered || !this.playbackIntent || v.paused || v.seeking) return;
+    if (this.destroyed || generation !== this.bufferGen || !this.playTriggered || !this.playbackIntent
+        || v.paused || (v.seeking && !this.isPendingGapSeek())) return;
     const qualityMoved = quality !== null && this.gapLastQuality !== null
       && (quality.totalVideoFrames !== this.gapLastQuality.totalVideoFrames
         || quality.droppedVideoFrames !== this.gapLastQuality.droppedVideoFrames);
@@ -3755,6 +3766,18 @@ export class MseMediaSource implements MediaSourceLike {
       }
     }
 
+    // Range and native work reads may re-enter. Check ownership after both.
+    if (!crossed) {
+      const pendingWork = this.hasPendingNativeWork();
+      if (this.destroyed || generation !== this.bufferGen || !this.playTriggered
+          || !this.playbackIntent || this.gapCandidate !== c || v.paused || v.error !== null
+          || v.currentTime !== ct || (v.seeking && !this.isPendingGapSeek())) {
+        if (this.gapCandidate === c) this.disarmGap();
+        return;
+      }
+      if (pendingWork) return;
+    }
+
     // Commit first…
     if (wide) this.switchRecovery = null; // one crossing
     this.gapCandidate = null;
@@ -3764,12 +3787,16 @@ export class MseMediaSource implements MediaSourceLike {
     // The jump reports its own `media-gap` stall below; retire the ordinary
     // episode wholesale rather than leaving its timer armed.
     this.cancelStallEpisode();
+    this.gapStallFromLanding = false;
     this.gapStallEpisode = true;
     this.gapEpisodeTicks = 0;
-    this.gapLanding = { to, jumpedAtMs: nowMs, waitingAtMs: null, spent: false };
+    const landing = { to, jumpedAtMs: nowMs, waitingAtMs: null, spent: false,
+      reported: Number.NaN, awaitingSeeking: true };
+    this.gapLanding = landing;
 
     // …seek…
     v.currentTime = to;
+    landing.reported = v.currentTime;
     this.noteSelfSeek();
 
     // …publish last (no adapter work after these).
@@ -4290,6 +4317,11 @@ export class MseMediaSource implements MediaSourceLike {
     this.resumeEdge = null;
     if (this.wedgeSeekTarget !== null
         && Math.abs(this.video.currentTime - this.wedgeSeekTarget) <= MseMediaSource.GAP_MOVE_TOLERANCE_SEC) return;
+    const landing = this.gapLanding;
+    if (landing !== null) {
+      if (landing.awaitingSeeking) landing.awaitingSeeking = false;
+      else if (this.video.currentTime !== landing.reported) this.retireGapLanding();
+    }
     this.revokeSwitchRecovery();
     this.handleWatchdogSeeked();
     this.wedgeLastTime = null;
