@@ -540,8 +540,53 @@ it('a playhead stopped just past its range edge, with fragmented audio after the
     f.video.buffered = makeTimeRanges([[12.994726, 21.994726], [24.0, 24.94], [26.0, 31.5]]);
     const escalations: string[] = [];
     f.adapter.onError = e => { escalations.push(e.name); f.adapter.tryRecoverBufferedGap(e); };
-    await vi.advanceTimersByTimeAsync(5000);   // 2.005 s from the playhead: wide, so it escalates after 3 s
+    await vi.advanceTimersByTimeAsync(5000);   // wide from the playhead, so it escalates after 3 s
     expect(escalations).toEqual(['MediaGapUnrecoverableError']);
-    expect(f.jumps).toHaveLength(1); expect(f.video.currentTime).toBeCloseTo(24.01, 6);
+    // [24, 24.94] is followed by a hole in audio, so it lands at the live edge.
+    expect(f.jumps).toHaveLength(1); expect(f.video.currentTime).toBeCloseTo(26.01, 6);
+  } finally { await f.close(); }
+});
+
+// Measured from a CMAF long-path run that froze for good after recovering:
+// the jump landed on a 0.6 s video fragment followed by a 0.4 s video-only
+// hole. Audio carried the clock across it, video never resumed, and the
+// playhead stopped inside media both tracks had buffered. It must land on
+// the continuous range after the hole instead.
+it('a stranded jump passes over a landing both tracks do not play on from for 2 s', async () => {
+  const f = await fixture(23.56);
+  try {
+    native.videoBuffer.buffered = makeTimeRanges([[13, 22.967], [26, 26.8], [27, 27.1], [33, 33.6], [34, 35.767]]);
+    native.audioBuffer.buffered = makeTimeRanges([[13.461, 23.616], [24, 24.512], [25.003, 25.067], [26.005, 26.347],
+      [27.008, 27.883], [29.013, 29.035], [30.016, 30.613], [31.019, 32.171], [33.003, 39.275]]);
+    f.video.buffered = makeTimeRanges([[13.461, 22.967], [26.005, 26.347], [27.008, 27.1], [33.003, 33.6], [34, 35.767]]);
+    const escalations: string[] = []; let recovered: boolean | null = null;
+    f.adapter.onError = e => { escalations.push(e.name); recovered = f.adapter.tryRecoverBufferedGap(e); };
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(escalations).toEqual(['MediaGapUnrecoverableError']); expect(recovered).toBe(true);
+    expect(f.jumps).toHaveLength(1); expect(f.video.currentTime).toBeCloseTo(34.01, 6);
+  } finally { await f.close(); }
+});
+
+it('a stranded jump lands on a range that plays on for 2 s, ahead of a later one', async () => {
+  const f = await fixture(11.6);
+  try {
+    native.videoBuffer.buffered = makeTimeRanges([[1.5, END], [12.0, 12.6], [12.9, 15.0], [16.0, 131.5]]);
+    native.audioBuffer.buffered = makeTimeRanges([[1.045333, 11.8], [12.0, 131.9]]);
+    f.video.buffered = makeTimeRanges([[1.5, END], [12.0, 12.6], [12.9, 15.0], [16.0, 131.5]]);
+    const escalations: string[] = [];
+    f.adapter.onError = e => { escalations.push(e.name); f.adapter.tryRecoverBufferedGap(e); };
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(f.jumps).toHaveLength(1); expect(f.video.currentTime).toBeCloseTo(12.91, 6);
+  } finally { await f.close(); }
+});
+
+it('CONTROL: a stranded playhead waits while only fragments shorter than 2 s lie ahead of a short live edge', async () => {
+  const f = await fixture(11.6);
+  try {
+    native.videoBuffer.buffered = makeTimeRanges([[1.5, END], [12.0, 12.8], [13.0, 13.3]]);
+    native.audioBuffer.buffered = makeTimeRanges([[1.045333, 11.8], [12.0, 13.3]]);
+    f.video.buffered = makeTimeRanges([[1.5, END], [12.0, 12.8], [13.0, 13.3]]);
+    await vi.advanceTimersByTimeAsync(15000);
+    expect(f.errors).toEqual([]); expect(f.video.seekCount).toBe(0); expect(f.jumps).toHaveLength(0);
   } finally { await f.close(); }
 });

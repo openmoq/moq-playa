@@ -891,6 +891,13 @@ export class MseMediaSource implements MediaSourceLike {
   private static readonly GAP_WIDE_HOLE_FATAL_MS = 10_000;
   /** Escalation delay for a wide hole the playhead is stranded in. */
   private static readonly STRANDED_WIDE_ESCALATION_MS = 3_000;
+  /**
+   * A stranded jump lands only where both SourceBuffers play on for this long,
+   * unless the landing range is the last one (the live edge, still growing).
+   * A shorter fragment followed by a video-only hole lets audio carry the clock
+   * past video that never resumes, stopping inside buffered media.
+   */
+  private static readonly STRANDED_LANDING_MIN_SEC = 2.0;
   /** Playhead must be this close to its range's end to count as "at the hole". */
   private static readonly GAP_EDGE_WINDOW_SEC = 0.5;
   /** Playhead movement below this is "stuck" (gap detection only). */
@@ -3307,10 +3314,10 @@ export class MseMediaSource implements MediaSourceLike {
 
   /**
    * Both native buffers, not only the element, hold `start` (its landing) and
-   * play on from it for at least GAP_EDGE_WINDOW_SEC.
+   * play on from it for at least `minSec` (GAP_EDGE_WINDOW_SEC by default).
    */
-  private buffersPlayFrom(start: number): boolean {
-    const landing = start + 0.01, until = start + MseMediaSource.GAP_EDGE_WINDOW_SEC;
+  private buffersPlayFrom(start: number, minSec: number = MseMediaSource.GAP_EDGE_WINDOW_SEC): boolean {
+    const landing = start + 0.01, until = start + minSec;
     return [this.videoBuffer, ...(this.audioBuffer ? [this.audioBuffer] : [])].every(buffer =>
       this.nativeRanges(buffer)?.some(([s, e]) => s <= landing && e >= until) ?? false);
   }
@@ -3689,8 +3696,9 @@ export class MseMediaSource implements MediaSourceLike {
     // A playhead stopped with no element range under it, past the combined
     // coverage behind it. Late fragments between it and the next playable
     // range, or a carry of 0.5 s or more past the combined end, fail the
-    // crossed shape above. Land at the first combined range ahead long
-    // enough to play; the skipped width is measured from the playhead.
+    // crossed shape above. Land at the first combined range ahead that both
+    // tracks play on from for STRANDED_LANDING_MIN_SEC, or at the live edge;
+    // the skipped width is measured from the playhead.
     let stranded = false;
     const readStrandedGap = () => {
       try {
@@ -3708,7 +3716,12 @@ export class MseMediaSource implements MediaSourceLike {
           if (!behind || end - start < MseMediaSource.GAP_EDGE_WINDOW_SEC) continue;
           const duration = v.duration, landing = start + 0.01;
           if (!(duration === Infinity || Number.isFinite(duration) && landing < duration)) return null;
-          return this.buffersPlayFrom(start) ? { end: ct, start, tail: end } : null;
+          // Short of the live edge, pass over a landing both tracks don't play
+          // on from for STRANDED_LANDING_MIN_SEC; a later range may.
+          const edge = i === ranges.length - 1;
+          if (this.buffersPlayFrom(start, edge ? MseMediaSource.GAP_EDGE_WINDOW_SEC : MseMediaSource.STRANDED_LANDING_MIN_SEC)) {
+            return { end: ct, start, tail: end };
+          }
         }
         return null;
       } catch { return null; } // Detached or unreadable coverage grants no authority.
