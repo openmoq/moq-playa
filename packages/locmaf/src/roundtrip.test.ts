@@ -136,14 +136,16 @@ describe('LOCMAF round trip', () => {
     /**
      * Independent conformance check: this fragment is ALREADY canonical per the
      * draft (single traf and trun, data offset set, default-base-is-moof, tfdt
-     * v1, mfhd sequence 0, no styp), so reconstruction must reproduce it exactly.
+     * v1, trun v1 for video without an edit list, mfhd sequence carried, no
+     * styp), so reconstruction must reproduce it exactly.
      */
-    it('reproduces an already-canonical fragment byte for byte', () => {
+    it.each([[0], [7], [0xffffffff]])('reproduces an already-canonical fragment byte for byte (mfhd sequence %i)', (sequenceNumber) => {
         const context = parseLocmafTrackContext(videoInit());
         const sizes = [700, 450, 620];
         const source = buildChunk({
             bmdt: 90000,
-            sequenceNumber: 0,
+            sequenceNumber,
+            trunVersion: 1,
             tfhd: { duration: 3000, flags: NON_SYNC_FLAGS },
             trun: { size: true },
             samples: sizes.map((size) => ({ duration: 3000, size, flags: NON_SYNC_FLAGS })),

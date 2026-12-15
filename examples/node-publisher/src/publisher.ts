@@ -11,13 +11,13 @@ import { publicationState } from '../../shared/publication-state.js';
  * demo); the smoke uses 0 (as fast as possible).
  */
 import { buildCatalog, CATALOG_TRACK_NAME } from '@openmoq/msf';
-import { LOCMAF_VERSION } from '@openmoq/locmaf';
 import type { MoqtConnection } from '@openmoq/webtransport';
 import type { LoadedFixture, LoadedTrack } from './fixture.js';
-import { TrackObjectSource, type MediaPackaging } from './track-packager.js';
+import { PUBLISHED_LOCMAF_VERSION, TrackObjectSource, type MediaPackaging } from './track-packager.js';
 import { analyzeCmafTimeline, firstFragmentBmd, type CmafTimeline } from './cmaf-loop-rebase.js';
 
 export type { MediaPackaging } from './track-packager.js';
+export { PUBLISHED_LOCMAF_VERSION } from './track-packager.js';
 
 /**
  * Catalog wire shape to emit:
@@ -135,7 +135,7 @@ export function buildFixtureCatalog(
   const common = (t: LoadedTrack) => ({
     name: t.meta.name,
     ...(packaging === 'locmaf'
-      ? { packaging: 'locmaf' as const, locmafVersion: LOCMAF_VERSION }
+      ? { packaging: 'locmaf' as const, locmafVersion: PUBLISHED_LOCMAF_VERSION }
       : { packaging: t.meta.packaging }),
     isLive: true as const,
     role: t.meta.role,

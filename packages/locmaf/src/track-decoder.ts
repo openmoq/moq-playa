@@ -19,7 +19,7 @@ import { isSyncSampleFlags, type LocmafEffectiveSamples } from './effective.js';
 import { LocmafFormatError } from './errors.js';
 import { LocmafGroupState } from './group-state.js';
 import type { GenBox } from './model.js';
-import { LocmafReconstructor } from './reconstruct.js';
+import { LocmafReconstructor, type LocmafReconstructorOptions } from './reconstruct.js';
 import { parseLocmafTrackContext, type LocmafTrackContext } from './track-context.js';
 
 /** Outcome of {@link LocmafTrackDecoder.push}. */
@@ -57,16 +57,18 @@ export const MAX_TRACKED_GROUPS = 8;
 export class LocmafTrackDecoder {
     /** Constants from the CMAF Header. */
     readonly context: LocmafTrackContext;
-    private readonly reconstructor = new LocmafReconstructor();
+    private readonly reconstructor: LocmafReconstructor;
     /** In-group reference per MOQT group, in first-seen order. */
     private readonly states = new Map<bigint, LocmafGroupState>();
 
     /**
      * @param init the track's CMAF Header (ftyp + moov with exactly one trak).
+     * @param options the packaging version to reconstruct; defaults to the latest.
      * @throws {LocmafFormatError} when the CMAF Header cannot seed reconstruction.
      */
-    constructor(init: Uint8Array) {
+    constructor(init: Uint8Array, options: LocmafReconstructorOptions = {}) {
         this.context = parseLocmafTrackContext(init);
+        this.reconstructor = new LocmafReconstructor(options);
     }
 
     /**

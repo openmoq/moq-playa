@@ -38,6 +38,8 @@ export interface LocmafEffectiveSamples {
     readonly compositionTimeOffsets: readonly number[];
     /** CENC auxiliary information, or null when the chunk carries none. */
     readonly cenc: LocmafCencSamples | null;
+    /** mfhd.sequence_number: field 18 of a full chunk, or derived through field 20 (sections 10.1, 12.3); 0 when absent. */
+    readonly sequenceNumber: number;
 }
 
 /** Sum of the effective durations: the BMDT increment for the next chunk (section 12.2). */

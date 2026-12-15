@@ -1,17 +1,30 @@
 /**
  * LOCMAF element types and header field IDs.
  *
- * @see draft-einarsson-moq-locmaf-01 section 7.1 (Table 3), section 10 (Table 4)
+ * @see draft-einarsson-moq-locmaf-02 section 7.1, section 10 (Table 3)
  * @module
  */
 
 /**
  * The LOCMAF packaging version this package implements, as signalled by the
- * catalog `locmafVersion` field.
+ * catalog `packagingMetadata` `version` key (draft-02), or by the
+ * `locmafVersion` field of draft-01 catalogs.
  *
- * @see section 5
+ * @see draft-einarsson-moq-locmaf-02 section 5
  */
-export const LOCMAF_VERSION = '0.3';
+export const LOCMAF_VERSION = '0.4';
+
+/**
+ * Packaging versions this package reconstructs. 0.4 differs from 0.3 only in
+ * the mfhd sequence number (fields 18 and 20, which 0.3 receivers skip) and the
+ * canonical trun version of a video track without an edit list.
+ *
+ * @see draft-einarsson-moq-locmaf-02 Appendix A.1
+ */
+export const LOCMAF_VERSIONS = ['0.3', '0.4'] as const;
+
+/** A packaging version this package reconstructs. */
+export type LocmafVersion = (typeof LOCMAF_VERSIONS)[number];
 
 /**
  * Top-level element types. An element type not listed here is not
@@ -69,6 +82,10 @@ export const LocmafFieldId = {
     SENC_BYTES_OF_PROTECTED_DATA: 15,
     /** senc per_sample_IV_size. */
     SENC_PER_SAMPLE_IV_SIZE: 16,
+    /** mfhd sequence_number of a full chunk; full headers only (section 10.1). */
+    MFHD_SEQUENCE_NUMBER: 18,
+    /** Signed zigzag change to the sequence-number step; delta headers only (section 12.3). */
+    MFHD_SEQUENCE_NUMBER_STEP: 20,
     /** Delta-only deletion marker, plain vi64 field IDs (section 10.4). */
     DELTA_DELETED_LOCMAF_IDS: 27,
 } as const;
@@ -88,7 +105,8 @@ export type LocmafFieldKind = 'scalar' | 'list' | 'signed-list' | 'bytes' | 'del
 const KINDS: ReadonlyMap<number, LocmafFieldKind> = new Map<number, LocmafFieldKind>([
     [1, 'list'], [2, 'scalar'], [3, 'list'], [4, 'scalar'], [5, 'signed-list'], [6, 'scalar'],
     [7, 'list'], [8, 'scalar'], [9, 'bytes'], [10, 'scalar'], [11, 'list'], [12, 'scalar'],
-    [13, 'list'], [14, 'scalar'], [15, 'list'], [16, 'scalar'], [27, 'deletion-list'],
+    [13, 'list'], [14, 'scalar'], [15, 'list'], [16, 'scalar'], [18, 'scalar'], [20, 'scalar'],
+    [27, 'deletion-list'],
 ]);
 
 /** The kind of a known field ID, or `undefined` for an ID this document does not define. */
@@ -96,7 +114,7 @@ export function fieldKind(id: number): LocmafFieldKind | undefined {
     return KINDS.get(id);
 }
 
-/** Whether the field ID is defined in Table 4. */
+/** Whether the field ID is defined in Table 3. */
 export function isKnownField(id: number): boolean {
     return KINDS.has(id);
 }

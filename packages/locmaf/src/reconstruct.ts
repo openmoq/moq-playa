@@ -2,7 +2,7 @@
  * Canonical CMAF reconstruction of LOCMAF Objects. Stateless; the in-group
  * state is passed in.
  *
- * @see draft-einarsson-moq-locmaf-01 sections 3, 9.3, 9.4, 11.2, 12, 15, 18
+ * @see draft-einarsson-moq-locmaf-02 sections 3, 9.3, 9.4, 10.1, 11.2, 12, 15, 18
  * @module
  */
 
@@ -16,7 +16,7 @@ import {
     type LocmafEffectiveSamples,
 } from './effective.js';
 import { LocmafFormatError } from './errors.js';
-import { LocmafFieldId as F, isCencField, isKnownField } from './fields.js';
+import { LOCMAF_VERSION, LocmafFieldId as F, isCencField, isKnownField, type LocmafVersion } from './fields.js';
 import type { LocmafGroupState } from './group-state.js';
 import type { GenBox, LocmafHeader, LocmafObject } from './model.js';
 import type { LocmafTrackContext } from './track-context.js';
@@ -56,7 +56,32 @@ export type LocmafSampleReconstruction =
         readonly mdat: Uint8Array; readonly genBoxes: readonly GenBox[] }
     | { readonly kind: 'raw'; readonly bytes: Uint8Array };
 
+/** Options of a {@link LocmafReconstructor}. */
+export interface LocmafReconstructorOptions {
+    /**
+     * Packaging version whose canonical form to reconstruct (default
+     * {@link LOCMAF_VERSION}). It only decides the trun version of a video
+     * track without an edit list (section 15.6); both versions decode the same.
+     */
+    readonly version?: LocmafVersion;
+}
+
+/**
+ * Whether every chunk of the track gets trun version 1 (section 15.6): from
+ * 0.4, a video track without an EditListBox. Otherwise only a chunk with a
+ * negative composition time offset does.
+ */
+export function trackTrunVersionOne(context: LocmafTrackContext, version: LocmafVersion = LOCMAF_VERSION): boolean {
+    return version !== '0.3' && context.handlerType === 'vide' && !context.hasEditList;
+}
+
 export class LocmafReconstructor {
+    private readonly version: LocmafVersion;
+
+    constructor(options: LocmafReconstructorOptions = {}) {
+        this.version = options.version ?? LOCMAF_VERSION;
+    }
+
     /**
      * Reconstruct one Object against the group state and update the state.
      *
@@ -71,9 +96,9 @@ export class LocmafReconstructor {
             return this.readRaw(object, state, objectId);
         }
         try {
-            const { represented, effective } = this.prepareChunk(object, state, context, objectId, budget);
-            const bytes = buildCanonicalChunk(object.genBoxes, effective, object.mdat, context, budget);
-            state.anchor(represented, effective, objectId, budget);
+            const { represented, effective, step } = this.prepareChunk(object, state, context, objectId, budget);
+            const bytes = buildCanonicalChunk(object.genBoxes, effective, object.mdat, context, budget, this.version);
+            state.anchor(represented, effective, objectId, budget, step);
             return { kind: 'chunk', bytes, effective };
         } catch (e) {
             if (e instanceof LocmafFormatError || e instanceof LocmafReadLimitError) state.clear();
@@ -89,8 +114,8 @@ export class LocmafReconstructor {
     reconstructSamples(object: LocmafObject, state: LocmafGroupState, context: LocmafTrackContext, objectId: bigint, budget?: LocmafReadBudget): LocmafSampleReconstruction {
         if (object.kind === 'rawBoxes') return this.readRaw(object, state, objectId);
         try {
-            const { represented, effective } = this.prepareChunk(object, state, context, objectId, budget);
-            state.anchor(represented, effective, objectId, budget);
+            const { represented, effective, step } = this.prepareChunk(object, state, context, objectId, budget);
+            state.anchor(represented, effective, objectId, budget, step);
             return { kind: 'chunk', effective, mdat: object.mdat, genBoxes: object.genBoxes };
         } catch (e) {
             if (e instanceof LocmafFormatError || e instanceof LocmafReadLimitError) state.clear();
@@ -107,7 +132,7 @@ export class LocmafReconstructor {
     private prepareChunk(
         object: Extract<LocmafObject, { kind: 'moof' }>, state: LocmafGroupState,
         context: LocmafTrackContext, objectId: bigint, budget?: LocmafReadBudget,
-    ): { represented: LocmafHeader; effective: LocmafEffectiveSamples } {
+    ): { represented: LocmafHeader; effective: LocmafEffectiveSamples; step: number } {
         validateChunkCarriers(object.genBoxes, object.mdat);
         const header = object.header;
         if (!header.full) {
@@ -122,8 +147,9 @@ export class LocmafReconstructor {
         }
         try {
             const represented = header.full ? header.copy(true, budget) : this.applyDelta(header, state, budget);
-            const effective = this.effectiveValues(represented, object.mdat.length, state, context, header.full, budget);
-            return { represented, effective };
+            const { sequenceNumber, step } = sequenceOf(header, state);
+            const effective = this.effectiveValues(represented, object.mdat.length, state, context, header.full, budget, sequenceNumber);
+            return { represented, effective, step };
         } catch (e) {
             if (e instanceof LocmafFormatError || e instanceof LocmafReadLimitError) state.clear();
             throw e;
@@ -134,8 +160,8 @@ export class LocmafReconstructor {
      * Apply a delta header to the group reference (sections 12.1 to 12.3):
      * deletions first, then trunSampleCount (it fixes every list length), then
      * scalar zigzag deltas, element-wise list deltas, and raw-bytes overwrite.
-     * Returns the chunk's represented fields in full form, without field 10
-     * (a delta chunk's BMDT is derived).
+     * Returns the chunk's represented fields in full form, without fields 10
+     * and 18 (a delta chunk's BMDT and sequence number are derived).
      */
     applyDelta(delta: LocmafHeader, state: LocmafGroupState, budget?: LocmafReadBudget): LocmafHeader {
         const result = state.copyReference(budget);
@@ -236,6 +262,7 @@ export class LocmafReconstructor {
         }
 
         result.delete(F.TFDT_BASE_MEDIA_DECODE_TIME);
+        result.delete(F.MFHD_SEQUENCE_NUMBER);
         return result;
     }
 
@@ -250,6 +277,7 @@ export class LocmafReconstructor {
         context: LocmafTrackContext,
         full: boolean,
         budget?: LocmafReadBudget,
+        sequenceNumber = 0,
     ): LocmafEffectiveSamples {
         if (!context.isProtected) {
             const cenc = r.ids(budget).find(isCencField);
@@ -310,11 +338,11 @@ export class LocmafReconstructor {
         let compositionTimeOffsets: number[];
         if (r.has(F.TRUN_SAMPLE_COMPOSITION_TIME_OFFSETS)) {
             const encoded = requireLength(r, F.TRUN_SAMPLE_COMPOSITION_TIME_OFFSETS, n);
-            const anyNegative = encoded.some((c) => zigzagDecode(c) < 0n);
+            const signedTrun = trackTrunVersionOne(context, this.version) || encoded.some((c) => zigzagDecode(c) < 0n);
             budget?.claimEntries(n);
             compositionTimeOffsets = encoded.map((value) => {
                 const c = zigzagDecode(value);
-                if (c < I32_MIN || c > (anyNegative ? I32_MAX : U32_MAX)) {
+                if (c < I32_MIN || c > (signedTrun ? I32_MAX : U32_MAX)) {
                     throw new LocmafFormatError('18', 0, `composition time offset ${c} does not fit the trun field`);
                 }
                 return Number(c);
@@ -325,8 +353,38 @@ export class LocmafReconstructor {
         }
 
         const cenc = context.isProtected ? cencValues(r, n, sizes, context, budget) : null;
-        return { baseMediaDecodeTime: bmdt, sampleDescriptionIndex, durations, sizes, flags, compositionTimeOffsets, cenc };
+        return { baseMediaDecodeTime: bmdt, sampleDescriptionIndex, durations, sizes, flags, compositionTimeOffsets, cenc, sequenceNumber };
     }
+}
+
+/**
+ * The chunk's mfhd sequence number and the step it leaves (sections 10.1,
+ * 12.3). A full header carries the number absolutely in field 18 (0 when
+ * absent) and resets the step to 0. A delta header changes the step by field
+ * 20's signed value, after field 27 naming field 20 resets it, and the number is
+ * (previous + step) mod 2^32. A receiver without these fields reconstructs 0,
+ * so a stream that carries neither keeps every sequence number at 0.
+ */
+function sequenceOf(header: LocmafHeader, state: LocmafGroupState): { sequenceNumber: number; step: number } {
+    if (header.full) {
+        const value = header.has(F.MFHD_SEQUENCE_NUMBER) ? header.scalar(F.MFHD_SEQUENCE_NUMBER) : 0n;
+        if (value > U32_MAX) {
+            throw new LocmafFormatError('10.1', 0, `mfhdSequenceNumber ${value} exceeds 0xFFFFFFFF`);
+        }
+        return { sequenceNumber: Number(value), step: 0 };
+    }
+    let step = BigInt(state.sequenceStep);
+    if (header.has(F.DELTA_DELETED_LOCMAF_IDS) && header.list(F.DELTA_DELETED_LOCMAF_IDS).includes(BigInt(F.MFHD_SEQUENCE_NUMBER_STEP))) {
+        step = 0n;
+    }
+    if (header.has(F.MFHD_SEQUENCE_NUMBER_STEP)) {
+        step += zigzagDecode(header.scalar(F.MFHD_SEQUENCE_NUMBER_STEP));
+        if (step < I32_MIN || step > I32_MAX) {
+            throw new LocmafFormatError('12.3', 0, `mfhdSequenceNumberStep yields step ${step} outside the signed 32-bit range`);
+        }
+    }
+    const previous = BigInt(state.lastEffective?.sequenceNumber ?? 0);
+    return { sequenceNumber: Number(BigInt.asUintN(32, previous + step)), step: Number(step) };
 }
 
 function requireLength(r: LocmafHeader, id: number, n: number): readonly bigint[] {
@@ -474,7 +532,9 @@ function validateChunkCarriers(genBoxes: readonly GenBox[], mdat: Uint8Array): v
 /**
  * Build the canonical chunk (sections 15.2 to 15.8): each genBox wrapped
  * verbatim, then moof { mfhd, traf { tfhd, tfdt, trun [, saiz, saio, senc] } },
- * then mdat. Presence decisions follow the effective values only.
+ * then mdat. Presence decisions follow the effective values; the trun
+ * version also follows the track and the packaging version (section 15.6),
+ * and version 0.3 writes mfhd sequence_number 0.
  *
  * @throws {LocmafFormatError} when a box would not fit its size fields.
  */
@@ -484,6 +544,7 @@ export function buildCanonicalChunk(
     mdat: Uint8Array,
     context: LocmafTrackContext,
     budget?: LocmafReadBudget,
+    version: LocmafVersion = LOCMAF_VERSION,
 ): Uint8Array {
     const n = e.durations.length;
     if (e.sizes.length !== n || e.flags.length !== n || e.compositionTimeOffsets.length !== n) {
@@ -506,7 +567,10 @@ export function buildCanonicalChunk(
     const trunDuration = n > 0 && !uniformDuration;
     const trunSize = n > 0 && !uniformSize;
     const trunCto = e.compositionTimeOffsets.some((c) => c !== 0);
-    const trunVersion = e.compositionTimeOffsets.some((c) => c < 0) ? 1 : 0;
+    const trunVersion = trackTrunVersionOne(context, version) || e.compositionTimeOffsets.some((c) => c < 0) ? 1 : 0;
+    if (trunVersion === 1 && e.compositionTimeOffsets.some((c) => c > 0x7fffffff)) {
+        throw new LocmafFormatError('15.6', 0, 'composition time offset does not fit a version 1 trun');
+    }
     let trFlags = 0x000001;
     if (firstFlags) trFlags |= 0x000004;
     if (trunDuration) trFlags |= 0x000100;
@@ -562,7 +626,7 @@ export function buildCanonicalChunk(
     w.u32(16);
     w.fourcc('mfhd');
     w.u32(0);
-    w.u32(0); // sequence_number = 0 (15.3)
+    w.u32(version === '0.3' ? 0 : e.sequenceNumber >>> 0); // sequence_number (15.3); always 0 in 0.3
 
     w.u32(trafSize);
     w.fourcc('traf');

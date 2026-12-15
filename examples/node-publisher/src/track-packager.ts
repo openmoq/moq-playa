@@ -26,6 +26,13 @@ import {
 import type { LoadedTrack } from './fixture.js';
 import { analyzeLoopSpan, rebaseTfdtCopy } from './cmaf-loop-rebase.js';
 
+/**
+ * The LOCMAF version this example publishes: 0.3, signalled with the draft-01
+ * `locmafVersion` field. Version 0.4 is signalled in packagingMetadata
+ * (draft-einarsson-moq-locmaf-02 section 5), which this example does not emit.
+ */
+export const PUBLISHED_LOCMAF_VERSION = '0.3';
+
 /** Media Object packaging for a publish run. */
 export type MediaPackaging = 'cmaf' | 'locmaf';
 
@@ -33,7 +40,8 @@ export class TrackObjectSource {
   /** Loop span in the track's timescale, or null when the chunks are not parseable CMAF. */
   readonly spanTicks: bigint | null;
   private readonly context: LocmafTrackContext | null;
-  private readonly encoder = new LocmafEncoder();
+  // Version 0.3 matches the catalog's draft-01 locmafVersion signal (publisher.ts).
+  private readonly encoder = new LocmafEncoder({ version: PUBLISHED_LOCMAF_VERSION });
 
   /**
    * @throws {Error} in `locmaf` mode when the track's init is not a CMAF Header

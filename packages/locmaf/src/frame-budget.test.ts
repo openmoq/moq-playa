@@ -4,10 +4,10 @@ import { LocmafReadBudget, LocmafReadLimitError } from './read-budget.js';
 import type { LocmafEffectiveSamples } from './effective.js';
 
 const clear: LocmafEffectiveSamples = { baseMediaDecodeTime: 0n, sampleDescriptionIndex: 1,
-  durations: [1000, 1000], sizes: [1, 1], flags: [0x02000000, 0x01010000], compositionTimeOffsets: [0, 0], cenc: null };
+  durations: [1000, 1000], sizes: [1, 1], flags: [0x02000000, 0x01010000], compositionTimeOffsets: [0, 0], cenc: null, sequenceNumber: 0 };
 const protectedSamples: LocmafEffectiveSamples = { baseMediaDecodeTime: 0n, sampleDescriptionIndex: 1,
   durations: [1000], sizes: [2], flags: [0x02000000], compositionTimeOffsets: [0],
-  cenc: { perSampleIvSize: 8, ivs: new Uint8Array(8), subsampleCounts: [2], clearBytes: [0, 0], protectedBytes: [1, 1] } };
+  cenc: { perSampleIvSize: 8, ivs: new Uint8Array(8), subsampleCounts: [2], clearBytes: [0, 0], protectedBytes: [1, 1] }, sequenceNumber: 0 };
 const budget = (maxEntries: number) => new LocmafReadBudget({ maxEntries, maxSamples: 2, maxBytes: 1 });
 const read = (effective: LocmafEffectiveSamples, mdat: Uint8Array, allowance: LocmafReadBudget) =>
   sliceFrames(effective, mdat, allowance);

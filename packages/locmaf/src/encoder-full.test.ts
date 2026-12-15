@@ -27,7 +27,9 @@ describe('LocmafEncoder, full headers', () => {
         const object = moof(encoder.encode(chunk, new LocmafGroupState(), video, true, 0n));
         const h = object.header;
         expect(h.full).toBe(true);
-        expect(h.ids()).toEqual([F.TFHD_DEFAULT_SAMPLE_DURATION, F.TFHD_DEFAULT_SAMPLE_FLAGS, F.TFDT_BASE_MEDIA_DECODE_TIME, F.TRUN_SAMPLE_COUNT]);
+        // buildChunk writes mfhd sequence_number 1, carried in field 18 from 0.4.
+        expect(h.ids()).toEqual([F.TFHD_DEFAULT_SAMPLE_DURATION, F.TFHD_DEFAULT_SAMPLE_FLAGS, F.TFDT_BASE_MEDIA_DECODE_TIME, F.TRUN_SAMPLE_COUNT, F.MFHD_SEQUENCE_NUMBER]);
+        expect(h.scalar(F.MFHD_SEQUENCE_NUMBER)).toBe(1n);
         expect(h.scalar(F.TRUN_SAMPLE_COUNT)).toBe(1n);
         expect(h.scalar(F.TFDT_BASE_MEDIA_DECODE_TIME)).toBe(9000n);
         expect(h.scalar(F.TFHD_DEFAULT_SAMPLE_DURATION)).toBe(3000n);

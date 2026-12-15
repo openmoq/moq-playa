@@ -42,6 +42,8 @@ export interface LocmafTrackContext {
     readonly defaultSampleFlags: number;
     /** hdlr.handler_type, e.g. `vide` or `soun` (empty without hdlr). */
     readonly handlerType: string;
+    /** The trak carries an EditListBox (edts with elst); decides the canonical trun version (section 15.6). */
+    readonly hasEditList: boolean;
     /** Type of the first sample entry, e.g. `avc1` or `encv`, or null when stsd has none. */
     readonly sampleEntryType: string | null;
     /** Sample entry type, or the frma original format for encv/enca; null without a sample entry. */
@@ -132,6 +134,9 @@ export function parseLocmafTrackContext(init: Uint8Array, budget?: LocmafReadBud
     const tkhd = need(findChild(init, trak.contentStart, trak.end, 'tkhd', SECTION, budget), 'tkhd', trak.start);
     const { trackId } = readFields(init, tkhd, readTkhd);
 
+    const edts = findChild(init, trak.contentStart, trak.end, 'edts', SECTION, budget);
+    const hasEditList = edts !== undefined && findChild(init, edts.contentStart, edts.end, 'elst', SECTION, budget) !== undefined;
+
     const mdia = need(findChild(init, trak.contentStart, trak.end, 'mdia', SECTION, budget), 'mdia', trak.start);
     const mdiaChildren = childBoxes(init, mdia.contentStart, mdia.end, SECTION, budget);
     const mdhd = need(mdiaChildren.find((b) => b.type === 'mdhd'), 'mdhd', mdia.start);
@@ -204,6 +209,7 @@ export function parseLocmafTrackContext(init: Uint8Array, budget?: LocmafReadBud
         defaultSampleSize: trex.defaultSampleSize,
         defaultSampleFlags: trex.defaultSampleFlags,
         handlerType,
+        hasEditList,
         sampleEntryType: entry?.type ?? null,
         codecFourcc,
         isProtected,

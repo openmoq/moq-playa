@@ -19,7 +19,7 @@ function header() {
 function effective(cenc: LocmafEffectiveSamples['cenc'] = null): LocmafEffectiveSamples {
     return Object.freeze({ baseMediaDecodeTime: 9000n, sampleDescriptionIndex: 1,
         durations: Object.freeze([3000, 3000]), sizes: Object.freeze([4, 4]),
-        flags: Object.freeze([SYNC_FLAGS, SYNC_FLAGS]), compositionTimeOffsets: Object.freeze([0, -100]), cenc });
+        flags: Object.freeze([SYNC_FLAGS, SYNC_FLAGS]), compositionTimeOffsets: Object.freeze([0, -100]), cenc, sequenceNumber: 0 });
 }
 function anchored(cenc: LocmafEffectiveSamples['cenc'] = null) {
     const state = new LocmafGroupState(), represented = header(), values = effective(cenc);

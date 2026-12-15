@@ -4,7 +4,7 @@
  * `@openmoq/locmaf` output against the recorded canonical chunks and effective
  * values.
  *
- * @see draft-einarsson-moq-locmaf-01 section 15 (canonical reconstruction)
+ * @see draft-einarsson-moq-locmaf-02 section 15 (canonical reconstruction)
  * @module
  */
 
@@ -42,8 +42,9 @@ export interface LocmafCorpus {
     readonly cases: readonly LocmafCorpusCase[];
 }
 
-export function locmafVectorsDir(): string {
-    return join(vectorsRoot(), 'locmaf');
+/** A corpus directory under the vectors root: `locmaf` (version 0.3) or `locmaf-0.4`. */
+export function locmafVectorsDir(name: 'locmaf' | 'locmaf-0.4' = 'locmaf'): string {
+    return join(vectorsRoot(), name);
 }
 
 export function sha256Hex(bytes: Uint8Array): string {
@@ -147,6 +148,7 @@ export function effectiveProjection(e: LocmafEffectiveSamples, genBoxes: readonl
     if (genBoxes.length > 0) out['genBoxes'] = genBoxes.map((b) => ({ name: b.type, payload: toHex(b.payload) }));
     out['mdatLength'] = mdat.length;
     out['mdatSha256'] = sha256Hex(mdat);
+    if (e.sequenceNumber !== 0) out['sequenceNumber'] = e.sequenceNumber;
     return out;
 }
 
