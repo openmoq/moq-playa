@@ -191,6 +191,29 @@ describe('a reservation is not permission', () => {
     } finally { f.adapter.destroy(); }
   });
 
+  it('serves a playhead stalled on a fragment too short to play, with video ahead', async () => {
+    const f = await ready();
+    try {
+      // Measured shape: a jump landed on a 0.1 s fragment of the old rendition and
+      // the playhead stopped 0.01 s short of its end, with more such fragments ahead.
+      const fragments: [number, number][] = [[0, 3], [5, 5.1], [6, 6.07], [7, 7.1]];
+      f.ranges(fragments, fragments);
+      f.video.advancePlayback(5.09); f.video.readyState = 2;
+      expect(f.reserve(), 'no stall detected yet').toBeNull();
+      (f.adapter as any).handleWaiting(); await vi.advanceTimersByTimeAsync(1000);
+      const handle = f.reserve();
+      expect(handle, 'stalled on a 0.1 s fragment').not.toBeNull();
+      handle!.activate();
+      expect((f.adapter as any).switchRecovery, 'no reservation is installed').toBeNull();
+      f.video.readyState = 4;
+      expect(f.reserve(), 'ready to play').toBeNull();
+      f.video.readyState = 2;
+      const playable: [number, number][] = [[0, 3], [5, 5.5], [6, 6.07]];
+      f.ranges(playable, playable);
+      expect(f.reserve(), 'a fragment of 0.5 s or more is playable').toBeNull();
+    } finally { f.adapter.destroy(); }
+  });
+
   it('a second reservation replaces the first', async () => {
     const f = await ready();
     try {

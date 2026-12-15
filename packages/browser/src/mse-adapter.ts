@@ -3293,8 +3293,11 @@ export class MseMediaSource implements MediaSourceLike {
       // A stranded playhead needs no attribution: the stranded-gap path lands on
       // the first range both tracks play from, whichever rung supplied it. Refusing
       // here would keep the rendition that left the fragments for as long as the
-      // playhead stays stranded. The handle authorizes no crossing.
-      if (!this.playheadStranded()) return null;
+      // playhead stays stranded. The same holds for a playhead stalled on a
+      // fragment too short to play: the jumps that leave it land past such
+      // fragments, so only a new rendition supplies a landing. The handle
+      // authorizes no crossing.
+      if (!this.playheadStranded() && !this.playheadOnUnplayableFragment()) return null;
       this.revokeSwitchRecovery();
       return { activate: () => {}, revoke: () => {} };
     }
@@ -3338,6 +3341,27 @@ export class MseMediaSource implements MediaSourceLike {
         if (ranges.end(i) < ct) behind = true;
       }
       return behind;
+    } catch { return false; }
+  }
+
+  /**
+   * A detected stall with the playhead inside an element range shorter than
+   * GAP_EDGE_WINDOW_SEC: a fragment too short to play, which gap jumps already
+   * pass over as a landing. Seen after the old rendition leaves only the heads of
+   * late groups: each jump lands on the next such fragment, and the playhead
+   * stops just short of its end, inside it rather than stranded past it.
+   */
+  private playheadOnUnplayableFragment(): boolean {
+    if (!this.stallDetected) return false;
+    try {
+      const v = this.video, ct = v.currentTime;
+      if (!Number.isFinite(ct) || v.ended || (v.readyState !== 1 && v.readyState !== 2)) return false;
+      const ranges = v.buffered;
+      for (let i = 0; i < ranges.length; i++) {
+        const start = ranges.start(i), end = ranges.end(i);
+        if (start <= ct && ct <= end) return end - start < MseMediaSource.GAP_EDGE_WINDOW_SEC;
+      }
+      return false;
     } catch { return false; }
   }
 
