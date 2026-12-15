@@ -846,6 +846,8 @@ export class MseMediaSource implements MediaSourceLike {
   /** Rung-1 deadline for an advancing video stall: the second consecutive
    * frameless post-hole sample (one check interval, less timer jitter). */
   private static readonly WEDGE_ADVANCING_FROZEN_MS = 900;
+  /** Coverage ahead, in the element and both SourceBuffers, for a stop inside buffered media to count. */
+  private static readonly WEDGE_STOPPED_INSIDE_MIN_SEC = 1;
   /** Timer jitter allowed when a wait is timed by the one-second checks. */
   private static readonly CHECK_JITTER_MS = 100;
   /** Delay before retrying a due rung that native work held off. */
@@ -4028,8 +4030,12 @@ export class MseMediaSource implements MediaSourceLike {
         this.clearVideoHoleEvidence(); this.handleWatchdogSeeked();
       }
     }
+    // A decoder stopped inside media both tracks hold: readyState 2 with no
+    // hole under the playhead and frames flat. No witnessed crossing is
+    // needed; the native coverage itself shows nothing is missing.
+    const stoppedInside = !postHole && !wideHole && this.decoderStoppedInside(ct, aheadSec, qualitySampled);
     if (v.paused || (v.seeking && !ownSeek) || !this.playbackIntent || (wideHole && (!postHole || (v.readyState ?? 0) < 2))
-        || ((v.readyState ?? 0) < 3 && !postHole) || aheadSec < MseMediaSource.GAP_EDGE_WINDOW_SEC
+        || ((v.readyState ?? 0) < 3 && !postHole && !stoppedInside) || aheadSec < MseMediaSource.GAP_EDGE_WINDOW_SEC
         || forwardSec <= minAheadSec) {
       this.wedgeFrozenSinceMs = null;
       return;
@@ -4052,6 +4058,28 @@ export class MseMediaSource implements MediaSourceLike {
     if (wideHole && nowMs - this.lastGapJumpAtMs < (this.wedgeRung === 0
         ? MseMediaSource.GAP_JUMP_MIN_INTERVAL_MS : MseMediaSource.GAP_WIDE_HOLE_FATAL_MS)) return;
     this.fireWedgeRung(nowMs, ct, quality!, hole, wideHole, aheadSec, ownSeek, generation);
+  }
+
+  /**
+   * The playhead is stopped at readyState 2 inside media both SourceBuffers
+   * hold for WEDGE_STOPPED_INSIDE_MIN_SEC ahead, with video frames flat since
+   * the previous sample. A video decoder that stopped after a splice or a
+   * crossed video-only hole leaves this shape; data is not what is missing.
+   * A hidden document is excluded: browsers may stop decoding background video.
+   */
+  private decoderStoppedInside(ct: number, aheadSec: number, framesSampled: boolean): boolean {
+    const v = this.video, min = MseMediaSource.WEDGE_STOPPED_INSIDE_MIN_SEC;
+    if (v.readyState !== 2 || !this.stallDetected || !framesSampled || !this.firstFrameFired || this.isDocumentHidden()
+        || v.ended || v.error !== null || aheadSec < min || !this.videoBuffer) return false;
+    try {
+      return [this.videoBuffer, ...(this.audioBuffer ? [this.audioBuffer] : [])].every(buffer => {
+        const ranges = buffer.buffered;
+        for (let i = 0; i < ranges.length; i++) {
+          if (ranges.start(i) <= ct && ranges.end(i) >= ct + min) return true;
+        }
+        return false;
+      });
+    } catch { return false; } // Detached or unreadable coverage grants no authority.
   }
 
   /** An advancing stall's first rung fires on its second frameless sample,
