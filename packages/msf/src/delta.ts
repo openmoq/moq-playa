@@ -10,6 +10,7 @@ import type { CatalogNamespaceContext } from './track-identity.js';
 import type { CatalogDelta, CatalogState, CatalogTrack, RemoveTrackRef } from './types.js';
 import { assertFiniteCatalogDelta, assertFiniteCatalogNumbers } from './catalog-validate.js';
 import { validateLocmafVersion } from './catalog-msf00.js';
+import { parsePackagingMetadata } from './catalog-msf02.js';
 
 /** Fields allowed in a removeTracks entry per §5.1.4. */
 const REMOVE_TRACK_ALLOWED_FIELDS = new Set<string>(['name', 'namespace']);
@@ -366,6 +367,9 @@ function parseTrackFromRaw(
         ...(typeof obj['trackDuration'] === 'number' ? { trackDuration: obj['trackDuration'] } : {}),
         ...(typeof obj['eventType'] === 'string' ? { eventType: obj['eventType'] } : {}),
         ...(typeof obj['locmafVersion'] === 'string' ? { locmafVersion: obj['locmafVersion'] } : {}),
+        // draft-einarsson-moq-locmaf-02 §5: a locmaf track's version key.
+        ...(obj['packaging'] === 'locmaf' && 'packagingMetadata' in obj
+            ? { packagingMetadata: parsePackagingMetadata(obj['packagingMetadata'], 'locmaf') } : {}),
         ...(typeof obj['parentName'] === 'string' ? { parentName: obj['parentName'] } : {}),
     };
 
@@ -427,6 +431,7 @@ function cloneTrack(
     if (overrides.trackDuration !== undefined) result['trackDuration'] = overrides.trackDuration;
     if (overrides.eventType !== undefined) result['eventType'] = overrides.eventType;
     if (overrides.locmafVersion !== undefined) result['locmafVersion'] = overrides.locmafVersion;
+    if (overrides.packagingMetadata !== undefined) result['packagingMetadata'] = overrides.packagingMetadata;
 
     // Resolve the clone's own namespace. With an override this is the declared
     // text; with none the parent's inherited identity carries over, and only a

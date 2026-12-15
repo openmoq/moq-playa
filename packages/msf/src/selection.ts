@@ -18,7 +18,8 @@ import { SUPPORTED_LOCMAF_VERSIONS, SUPPORTED_PACKAGINGS } from './types.js';
  * packaging version.
  *
  * Returns false for a packaging not in {@link SUPPORTED_PACKAGINGS}, and for a
- * `locmaf` track whose `locmafVersion` is not in
+ * `locmaf` track whose version (`locmafVersion`, projected from the
+ * packagingMetadata `version` key or the draft-01 field) is missing or not in
  * {@link SUPPORTED_LOCMAF_VERSIONS}. Such a track MUST NOT be subscribed, but
  * the catalog remains valid and an alternative packaging of the same source MAY
  * be selected instead. Codec capability is a separate, runtime concern.
@@ -26,14 +27,26 @@ import { SUPPORTED_LOCMAF_VERSIONS, SUPPORTED_PACKAGINGS } from './types.js';
  * The `msfDraft` option is accepted for compatibility and no longer changes the
  * result: an unknown packaging is refused in every catalog draft.
  * @see draft-ietf-moq-msf-02 §5.2.4
- * @see draft-einarsson-moq-locmaf-01 §5
+ * @see draft-einarsson-moq-locmaf-02 §5
  */
 export function isTrackPackagingSupported(track: CatalogTrack): boolean;
 export function isTrackPackagingSupported(track: CatalogTrack, options: { readonly msfDraft?: 'draft-02' }): boolean;
 export function isTrackPackagingSupported(track: CatalogTrack, _options?: { readonly msfDraft?: 'draft-02' }): boolean {
     if (!SUPPORTED_PACKAGINGS.includes(track.packaging)) return false;
     if (track.packaging !== 'locmaf') return true;
-    return track.locmafVersion !== undefined && SUPPORTED_LOCMAF_VERSIONS.includes(track.locmafVersion);
+    const version = locmafVersionOf(track);
+    return version !== undefined && SUPPORTED_LOCMAF_VERSIONS.includes(version);
+}
+
+/**
+ * The LOCMAF version a locmaf track signals: its packagingMetadata `version`
+ * key (draft-einarsson-moq-locmaf-02 §5), else the draft-01 `locmafVersion`
+ * field, which 0.3 publishers still send. Undefined for any other packaging, or
+ * when the track signals neither.
+ */
+export function locmafVersionOf(track: Pick<CatalogTrack, 'packaging' | 'packagingMetadata' | 'locmafVersion'>): string | undefined {
+    if (track.packaging !== 'locmaf') return undefined;
+    return track.packagingMetadata?.['version'] ?? track.locmafVersion;
 }
 
 /**

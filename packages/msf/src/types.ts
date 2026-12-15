@@ -211,13 +211,16 @@ export interface CatalogTrack {
     /** @see draft-ietf-moq-cmsf-00 §3.5.2.2 — max SAP type at object start */
     readonly maxObjSapStartingType?: number;
 
-    // ─── LOCMAF extension (draft-einarsson-moq-locmaf-01 §5) ─────
+    // ─── LOCMAF extension (draft-einarsson-moq-locmaf-01/02 §5) ──
 
     /**
-     * LOCMAF packaging version of the track. MUST be present iff
-     * packaging="locmaf". A receiver MUST NOT subscribe to a version it does
-     * not support — see {@link SUPPORTED_LOCMAF_VERSIONS}.
+     * The draft-01 `locmafVersion` field, as sent. It MUST NOT appear on any
+     * packaging but locmaf. A draft-02 track signals its version in
+     * packagingMetadata instead; `locmafVersionOf()` resolves the two. A
+     * receiver MUST NOT subscribe to a locmaf track whose version is missing
+     * or unsupported — see {@link SUPPORTED_LOCMAF_VERSIONS}.
      * @see draft-einarsson-moq-locmaf-01 §5
+     * @see draft-einarsson-moq-locmaf-02 §5
      */
     readonly locmafVersion?: string;
 
@@ -229,7 +232,10 @@ export interface CatalogTrack {
     readonly accessibleWindowTime?: number;
     /** MSF-02 §5.2.46: positive integral objects per keyframe interval. */
     readonly keyframeSpacing?: number;
-    /** MSF-02 §5.2.5: recognized packaging parameters; LOC defaults streamMapping to group. */
+    /**
+     * MSF-02 §5.2.5: recognized packaging parameters; LOC defaults streamMapping
+     * to group. Read for a locmaf track in every catalog draft (its `version`).
+     */
     readonly packagingMetadata?: Readonly<Record<string, string>>;
     /** MSF-02 §5.2.38: signaling only; encrypted playback is unsupported. */
     readonly encryptionScheme?: string;
@@ -460,17 +466,18 @@ export interface SapTimelineEntry {
 export const MSF_VERSION = 1;
 
 /**
- * LOCMAF packaging version specified by draft-einarsson-moq-locmaf-01.
- * @see draft-einarsson-moq-locmaf-01 §5
+ * LOCMAF packaging version specified by draft-einarsson-moq-locmaf-02.
+ * @see draft-einarsson-moq-locmaf-02 §5
  */
-export const LOCMAF_VERSION = '0.3';
+export const LOCMAF_VERSION = '0.4';
 
 /**
- * locmafVersion values this implementation can consume. A locmaf track whose
- * locmafVersion is not listed MUST NOT be subscribed (the catalog still parses).
- * @see draft-einarsson-moq-locmaf-01 §5
+ * LOCMAF versions this implementation can consume: 0.4 (draft-02) and 0.3
+ * (draft-01). A locmaf track whose version is missing or not listed MUST NOT be
+ * subscribed (the catalog still parses).
+ * @see draft-einarsson-moq-locmaf-02 §5
  */
-export const SUPPORTED_LOCMAF_VERSIONS: readonly string[] = [LOCMAF_VERSION];
+export const SUPPORTED_LOCMAF_VERSIONS: readonly string[] = ['0.3', LOCMAF_VERSION];
 
 /**
  * Packaging values this implementation consumes. A track declaring any other

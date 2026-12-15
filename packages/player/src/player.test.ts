@@ -8957,7 +8957,7 @@ describe('MoqtPlayer', () => {
       {
         packaging: 'locmaf',
         locmafVersion: '99.0',
-        message: 'unsupported locmafVersion "99.0" (LOCMAF §5)',
+        message: 'unsupported LOCMAF version "99.0" (LOCMAF §5)',
       },
     ])('selectVideoTrack() reports the unsupported $packaging reason', async ({ packaging, locmafVersion, message }) => {
       // Exercise public selection with a parsed catalog and the transport double.

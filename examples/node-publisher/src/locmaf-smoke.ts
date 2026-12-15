@@ -23,7 +23,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isTrackPackagingSupported, parseCatalogAuto } from '@openmoq/msf';
+import { isTrackPackagingSupported, locmafVersionOf, parseCatalogAuto } from '@openmoq/msf';
 import { LocmafTrackDecoder } from '@openmoq/locmaf';
 import { connectClient, subscribeCollect } from './client.js';
 import { publishFixture } from './publisher.js';
@@ -120,7 +120,7 @@ async function main(): Promise<number> {
       const ct = catalog.tracks.find((c) => c.name === t.meta.name);
       if (!ct) throw new Error(`catalog is missing track ${t.meta.name}`);
       if (ct.packaging !== 'locmaf') throw new Error(`${t.meta.name}: packaging ${ct.packaging}, want locmaf`);
-      if (!isTrackPackagingSupported(ct)) throw new Error(`${t.meta.name}: unsupported locmafVersion ${ct.locmafVersion}`);
+      if (!isTrackPackagingSupported(ct)) throw new Error(`${t.meta.name}: unsupported LOCMAF version ${locmafVersionOf(ct) ?? '(none)'}`);
       const entry = catalog.initDataList?.find((e) => e.id === ct.initRef);
       const b64 = entry?.data ?? ct.initData;
       if (b64 === undefined) throw new Error(`${t.meta.name}: no CMAF Header in the catalog`);
