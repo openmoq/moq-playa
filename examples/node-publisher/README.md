@@ -147,17 +147,28 @@ for CMSF-01 (MSF-01 section 7.1.1). `--timeline-window-ms N` sets the window
 `--group-per-chunk` sends each chunk as its own group (Object 0 with END_OF_GROUP):
 iteration `i`, chunk `k` is group `(startLoop + i) × chunks + k`. With 1 s chunks a
 subscriber starts at the live edge without waiting for the next loop, and a seek
-fetches one small group. The relay must cache the whole window, for example
-`RELAY_HISTORY_GROUPS=600` for 10 minutes of 1 s groups.
+fetches one small group.
 
 Both flags need `--pace-media` and CMAF packaging. The timeline indexes video only,
-so Playa reports the stream unseekable while an audio track is selected.
+so Playa reports the stream unseekable while an audio track is selected. Publish a
+video-only fixture: the example below prepares 1 s chunks and keeps only `video-360`.
+
+The relay's history limits apply to each track, and it must keep every group a
+viewer can seek to. Playa keeps every timeline entry it has received for the
+session, so size the cache for the session, not for the 60 s window. With 1 s
+groups of one Object each, `RELAY_HISTORY_GROUPS=600` keeps 10 minutes: 600 Objects
+per track, under `RELAY_HISTORY_OBJECTS=2048`. A 360p chunk at 800 kbit/s is about
+100 KB, so 600 of them take about 60 MB, under `RELAY_HISTORY_BYTES=134217728`
+(128 MiB). With 500 ms chunks the same limits keep only 5 minutes.
 
 ```bash
+pnpm --filter @moqt/example-node-publisher prepare-fixture /path/to/source.mp4 fixtures/live-seek 120 1000
+node -e 'const fs = require("fs"), f = "examples/node-publisher/fixtures/live-seek/manifest.json", m = JSON.parse(fs.readFileSync(f));
+  m.tracks = m.tracks.filter((t) => t.name === "video-360"); fs.writeFileSync(f, JSON.stringify(m, null, 2));'
 RELAY_HISTORY_GROUPS=600 RELAY_HISTORY_OBJECTS=2048 RELAY_HISTORY_BYTES=134217728 \
   PORT=4433 pnpm --filter @moqt/example-node-relay relay-server                      # terminal 1
 pnpm --filter @moqt/example-node-publisher publish-fixture --loop --pace-media --timeline \
-  --timeline-window-ms 60000 --group-per-chunk https://127.0.0.1:4433/moq fixtures/test-pattern
+  --timeline-window-ms 60000 --group-per-chunk https://127.0.0.1:4433/moq fixtures/live-seek
 ```
 
 ## 4. Browser Playa playback
