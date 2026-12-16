@@ -8647,6 +8647,43 @@ describe('MoqtPlayer', () => {
       await player.destroy();
     });
 
+    it('seekableStart is undefined without timeline entries', async () => {
+      const adapter = createMockAdapter();
+      const player = await loadVodPlayer(adapter);
+      await sendVodCatalog(adapter, VOD_CATALOG_FULL_COVERAGE_JSON);
+      expect(player.seekableStart).toBeUndefined();
+      await player.destroy();
+    });
+
+    it('seekableStart is the oldest timeline entry once loaded', async () => {
+      const adapter = createMockAdapter();
+      const player = await loadVodPlayer(adapter);
+      await sendVodCatalog(adapter, VOD_CATALOG_FULL_COVERAGE_JSON);
+      const timelineReqId = await (adapter.subscribe as any).mock.results[3]?.value;
+      adapter._triggerObject(10n, { publisherPriority: 128,
+        kind: 'data', trackAlias: timelineReqId, groupId: varint(1), subgroupId: varint(0), objectId: varint(0),
+        payload: new TextEncoder().encode(JSON.stringify([[4000, [2, 0], 0], [2000, [1, 0], 0], [6000, [3, 0], 0]])),
+      } as MoqtObject);
+      await new Promise(r => setTimeout(r, 10));
+      expect(player.seekableStart).toBe(2000);
+      await player.destroy();
+    });
+
+    it('seekableStart is undefined whenever seekable is false', async () => {
+      const adapter = createMockAdapter();
+      const player = await loadVodPlayer(adapter);
+      await sendVodCatalog(adapter);                                 // depends: ['video'] only, audio selected
+      const timelineReqId = await (adapter.subscribe as any).mock.results[3]?.value;
+      adapter._triggerObject(10n, { publisherPriority: 128,
+        kind: 'data', trackAlias: timelineReqId, groupId: varint(0), subgroupId: varint(0), objectId: varint(0),
+        payload: new TextEncoder().encode(TIMELINE_PAYLOAD),
+      } as MoqtObject);
+      await new Promise(r => setTimeout(r, 10));
+      expect(player.seekable).toBe(false);
+      expect(player.seekableStart).toBeUndefined();
+      await player.destroy();
+    });
+
     // ── seek() tests (§9.2.2.5 — REQUEST_UPDATE with SUBSCRIPTION_FILTER) ──
 
     // The three REQUEST_UPDATE / pipeline.reset seek mechanism cases that lived here are retired: seeking is

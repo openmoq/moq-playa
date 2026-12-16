@@ -3088,6 +3088,20 @@ export class MoqtPlayer {
     return 'timeline' in this.getSeekContext();
   }
 
+  /**
+   * The oldest media PTS a seek can target, in ms, or undefined when not seekable:
+   * the latest first entry across the roles' timelines, since every role needs an
+   * entry at or before the target. Received entries are kept for the session, so on
+   * a long session it can precede what the relay still caches; a seek there fails
+   * with `SEEK_FAILED`.
+   * @see draft-ietf-moq-msf-00 §7 (Media Timeline track)
+   */
+  get seekableStart(): number | undefined {
+    const context = this.getSeekContext();
+    if (!('roles' in context)) return undefined;
+    return Math.max(...[...context.roles.values()].map(({ timeline }) => timeline.entries[0]!.mediaPts));
+  }
+
   // ─── Track switching (§5.1.19 altGroup, §4.2 group boundaries) ───
 
   /** Catalog video views for selecting videoAltGroup on a new player. */
