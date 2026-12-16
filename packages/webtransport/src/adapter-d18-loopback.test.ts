@@ -1334,6 +1334,22 @@ describe('MoqtConnection(18) loopback — terminal-alias guard delivery timeout 
     }
   });
 
+  it('combines the SUBSCRIBER SUBSCRIBE subgroup timeout at SUBSCRIBE_OK (§8, 0x06)', async () => {
+    const { client, server } = await connectedPair(18);
+    let subReqId = -1n;
+    server.onSubscribe = (rid) => { subReqId = rid; };
+    // Publisher advertises NO timeout; the SUBSCRIBER requested a 45s subgroup
+    // timeout in its SUBSCRIBE — it must drive the alias's effective timeout.
+    const subP = client.subscribeTrack(ns('live'), nm('vid'), { subgroupDeliveryTimeout: varint(45_000n), onObject: () => { /* none */ } });
+    await flush();
+    await server.acceptSubscribe(subReqId, 9n);
+    await flush();
+    await subP;
+
+    const dts = (client as unknown as { aliasDeliveryTimeoutMs: Map<bigint, number> }).aliasDeliveryTimeoutMs;
+    expect(dts.get(9n)).toBe(45_000);
+  });
+
   it('populates the effective delivery timeout for a PUBLISH-initiated subscription (§8, both directions)', async () => {
     const { client, server } = await connectedPair(18);
     let pubReqId = -1n;

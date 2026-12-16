@@ -1705,8 +1705,8 @@ describe('MoqtPlayer', () => {
   // ─── PUBLISH_DONE (§9.12) ────────────────────────────────
 
   describe('PUBLISH_DONE handling (§9.12)', () => {
-    async function loadAndSubscribeMedia(adapter: ReturnType<typeof createMockAdapter>) {
-      const player = new MoqtPlayer(createConfig(adapter));
+    async function loadAndSubscribeMedia(adapter: ReturnType<typeof createMockAdapter>, extra: Partial<MoqtPlayerConfig> = {}) {
+      const player = new MoqtPlayer({ ...createConfig(adapter), ...extra });
       const loadPromise = player.load();
       await resolveConnect(adapter);
       await loadPromise;
@@ -1812,6 +1812,29 @@ describe('MoqtPlayer', () => {
 
         expect(fn).not.toHaveBeenCalled();
         expect((adapter.subscribe as any).mock.calls.length).toBe(before);
+      });
+
+      it('a recovery resubscribe keeps the configured delivery timeouts (d18 §10.2.3)', async () => {
+        for (const draft of [16, 18] as const) {
+          const adapter = createMockAdapter();
+          adapter.draftVersion = draft;
+          await loadAndSubscribeMedia(adapter, { deliveryTimeoutMs: 3000, subgroupDeliveryTimeoutMs: 2500 });
+          const videoReqId = await (adapter.subscribe as any).mock.results[1]?.value;
+          const before = (adapter.subscribe as any).mock.calls.length;
+          adapter._triggerMessage({
+            type: 'PUBLISH_DONE',
+            requestId: videoReqId,
+            // TOO_FAR_BEHIND is 0x06 on drafts 14/16 and 0x05 from draft 18.
+            statusCode: varint(draft === 16 ? 0x6 : 0x5),
+            streamCount: varint(5),
+            errorReason: 'too far behind',
+          } as ControlMessage);
+          await vi.waitFor(() => expect((adapter.subscribe as any).mock.calls.length).toBeGreaterThan(before));
+          const resub = (adapter.subscribe as any).mock.calls[before][2];
+          expect(resub.subscriptionFilter, `draft ${draft}`).toEqual({ type: 'NextGroupStart' });
+          expect(resub.deliveryTimeout, `draft ${draft}`).toEqual(varint(3000n));
+          expect(resub.subgroupDeliveryTimeout, `draft ${draft}`).toEqual(draft === 18 ? varint(2500n) : undefined);
+        }
       });
 
       it('emits track_resubscribe on draft-18 0x05', async () => {
@@ -2495,6 +2518,64 @@ describe('MoqtPlayer', () => {
   // ─── Subscription Parameters (§9.2.2) ──────────────────────────
 
   describe('subscription parameters (§9.2.2)', () => {
+    /** Load with `extra` config on a session of `draft`, deliver `catalogJson`, return the media SUBSCRIBE options. */
+    async function mediaSubscribeOptions(extra: Partial<MoqtPlayerConfig>, draft: 16 | 18 | 23, catalogJson = CATALOG_JSON) {
+      const adapter = createMockAdapter();
+      Object.defineProperty(adapter, 'draftVersion', { value: draft });
+      const player = new MoqtPlayer({ ...createConfig(adapter), ...extra });
+      const loadPromise = player.load();
+      await resolveConnect(adapter);
+      await loadPromise;
+      const catalogReqId = await (adapter.subscribe as any).mock.results[0]?.value;
+      ackCatalog(adapter);
+      adapter._triggerObject(0n, { publisherPriority: 128, kind: 'data', trackAlias: catalogReqId,
+        groupId: varint(0), subgroupId: varint(0), objectId: varint(0),
+        payload: new TextEncoder().encode(catalogJson) } as MoqtObject);
+      return (adapter.subscribe as any).mock.calls.slice(1).map((c: unknown[]) => c[2]);
+    }
+
+    it('passes subgroupDeliveryTimeoutMs on draft 18 and later, beside deliveryTimeoutMs (d18 §10.2.3)', async () => {
+      for (const draft of [18, 23] as const) {
+        const media = await mediaSubscribeOptions({ deliveryTimeoutMs: 3000, subgroupDeliveryTimeoutMs: 2500 }, draft);
+        expect(media.length, `draft ${draft}`).toBeGreaterThan(0);
+        for (const options of media) {
+          expect(options.subgroupDeliveryTimeout, `draft ${draft}`).toEqual(varint(2500n));
+          expect(options.deliveryTimeout, `draft ${draft}`).toEqual(varint(3000n));
+        }
+      }
+    });
+
+    it('omits subgroupDeliveryTimeoutMs on draft 16, which does not define it', async () => {
+      const media = await mediaSubscribeOptions({ subgroupDeliveryTimeoutMs: 2500 }, 16);
+      expect(media.length).toBeGreaterThan(0);
+      for (const options of media) {
+        expect(options?.subgroupDeliveryTimeout).toBeUndefined();
+      }
+    });
+
+    it('a configured delivery timeout keeps the default media filter (live: NextGroupStart)', async () => {
+      for (const options of await mediaSubscribeOptions({ deliveryTimeoutMs: 3000 }, 23)) {
+        expect(options.subscriptionFilter).toEqual({ type: 'NextGroupStart' });
+        expect(options.deliveryTimeout).toEqual(varint(3000n));
+      }
+    });
+
+    it('a configured delivery timeout keeps the default VOD filter (AbsoluteStart {0,0})', async () => {
+      const vod = JSON.stringify({ version: 1, tracks: [
+        { name: 'video', packaging: 'loc', isLive: false, trackDuration: 10_000, role: 'video', renderGroup: 1,
+          codec: 'avc1.42c01f', width: 640, height: 360 },
+        { name: 'audio', packaging: 'loc', isLive: false, trackDuration: 10_000, role: 'audio', renderGroup: 1,
+          codec: 'mp4a.40.2', samplerate: 48_000, channelConfig: '2' },
+      ] });
+      const media = await mediaSubscribeOptions({ deliveryTimeoutMs: 3000 }, 16, vod);
+      expect(media.length).toBeGreaterThan(0);
+      for (const options of media) {
+        expect(options.subscriptionFilter.type).toBe('AbsoluteStart');
+        expect(BigInt(options.subscriptionFilter.startGroup)).toBe(0n);
+        expect(options.deliveryTimeout).toEqual(varint(3000n));
+      }
+    });
+
     it('passes deliveryTimeoutMs to adapter.subscribe as options (§9.2.2.2)', async () => {
       // §9.2.2.2: "The DELIVERY TIMEOUT parameter [...] MAY appear in a
       // [...] SUBSCRIBE [...] message. It is the duration in milliseconds"
@@ -6766,6 +6847,26 @@ describe('MoqtPlayer', () => {
       await player.destroy();
     });
 
+    it('knownTracks: a configured delivery timeout keeps NextGroupStart and the startup join', async () => {
+      const joins: unknown[] = [];
+      for (const extra of [{}, { deliveryTimeoutMs: 3000 }]) {
+        const adapter = createMockAdapter();
+        const player = new MoqtPlayer({ ...createConfig(adapter), knownTracks: KNOWN_TRACKS, ...extra });
+        const loadPromise = player.load();
+        await resolveConnect(adapter);
+        await loadPromise;
+        for (const call of (adapter.subscribe as any).mock.calls.slice(1)) {
+          expect(call[2]?.subscriptionFilter?.type).toBe('NextGroupStart');
+          if ('deliveryTimeoutMs' in extra) expect(call[2].deliveryTimeout).toEqual(varint(3000n));
+        }
+        joins.push((player as any).startupJoin);
+        await player.destroy();
+      }
+      // The startup join depends on the NextGroupStart filter; a timeout must not change it.
+      expect(joins[0]).toBeTruthy();
+      expect(joins[1]).toBeTruthy();
+    });
+
     it('knownTracks: pipelines created during load() before catalog', async () => {
       const adapter = createMockAdapter();
       const decoderConfigFn = vi.fn();
@@ -8761,8 +8862,9 @@ describe('MoqtPlayer', () => {
     });
 
     /** Helper: load player with multi-track catalog. */
-    async function loadMultitrack(adapter: ReturnType<typeof createMockAdapter>, catalog = MULTITRACK_CATALOG_JSON) {
-      const player = new MoqtPlayer(createConfig(adapter));
+    async function loadMultitrack(adapter: ReturnType<typeof createMockAdapter>, catalog = MULTITRACK_CATALOG_JSON,
+      extra: Partial<MoqtPlayerConfig> = {}) {
+      const player = new MoqtPlayer({ ...createConfig(adapter), ...extra });
       const loadPromise = player.load();
       await resolveConnect(adapter);
       await loadPromise;
@@ -8786,6 +8888,41 @@ describe('MoqtPlayer', () => {
       const adapter = createMockAdapter();
       const player = await loadMultitrack(adapter);
       expect(typeof player.selectVideoTrack).toBe('function');
+      await player.destroy();
+    });
+
+    it('a video switch carries the configured delivery timeouts (d18 §10.2.3, §10.2.4)', async () => {
+      const adapter = createMockAdapter();
+      Object.defineProperty(adapter, 'draftVersion', { value: 23 });
+      const player = await loadMultitrack(adapter, MULTITRACK_CATALOG_JSON, { deliveryTimeoutMs: 3000, subgroupDeliveryTimeoutMs: 2500 });
+      // Playing group 7: the switch sets its own start at the next group, the
+      // path that builds its options apart from buildSubscribeOptions.
+      Object.defineProperty((player as any).videoPipeline, 'currentGroupId', { get: () => 7n, configurable: true });
+      const before = (adapter.subscribe as any).mock.calls.length;
+      await player.selectVideoTrack('video-2');
+      const switchCall = (adapter.subscribe as any).mock.calls.slice(before)
+        .find((c: unknown[]) => new TextDecoder().decode(c[1] as Uint8Array) === 'video-2');
+      expect(switchCall).toBeDefined();
+      expect(switchCall[2].subscriptionFilter).toEqual({ type: 'AbsoluteStart', startGroup: varint(8n), startObject: varint(0n) });
+      expect(switchCall[2].deliveryTimeout).toEqual(varint(3000n));
+      expect(switchCall[2].subgroupDeliveryTimeout).toEqual(varint(2500n));
+      await player.destroy();
+    });
+
+    it('a video switch with no start group keeps the default filter and the delivery timeouts', async () => {
+      const adapter = createMockAdapter();
+      Object.defineProperty(adapter, 'draftVersion', { value: 23 });
+      const player = await loadMultitrack(adapter, MULTITRACK_CATALOG_JSON, { deliveryTimeoutMs: 3000, subgroupDeliveryTimeoutMs: 2500 });
+      // No group played yet: the switch takes the configured options over the default filter.
+      Object.defineProperty((player as any).videoPipeline, 'currentGroupId', { get: () => -1n, configurable: true });
+      const before = (adapter.subscribe as any).mock.calls.length;
+      await player.selectVideoTrack('video-2');
+      const switchCall = (adapter.subscribe as any).mock.calls.slice(before)
+        .find((c: unknown[]) => new TextDecoder().decode(c[1] as Uint8Array) === 'video-2');
+      expect(switchCall).toBeDefined();
+      expect(switchCall[2].subscriptionFilter).toEqual({ type: 'NextGroupStart' });
+      expect(switchCall[2].deliveryTimeout).toEqual(varint(3000n));
+      expect(switchCall[2].subgroupDeliveryTimeout).toEqual(varint(2500n));
       await player.destroy();
     });
 

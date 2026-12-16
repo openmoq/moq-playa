@@ -506,6 +506,16 @@ describe('Session', () => {
         .toEqual([varint(5000n)]);
     });
 
+    it('subscribe() refuses SUBGROUP_DELIVERY_TIMEOUT before draft 18, without allocating a request', () => {
+      // d18 §10.2.3: SUBGROUP_DELIVERY_TIMEOUT (0x06) is not defined by drafts 14/16.
+      const namespace = [new Uint8Array([0x6c, 0x69, 0x76, 0x65])];
+      const name = new Uint8Array([0x76, 0x69, 0x64, 0x65, 0x6f]);
+      expect(session.draftVersion).toBeLessThan(18);
+      expect(() => session.subscribe(namespace, name, { subgroupDeliveryTimeout: varint(2500n) }))
+        .toThrow(/SUBGROUP_DELIVERY_TIMEOUT needs draft 18 or later/);
+      expect(session.subscribe(namespace, name, {}).requestId).toBe(0n);
+    });
+
     it('subscribe() includes SUBSCRIBER_PRIORITY parameter when specified (§9.2.2.3)', () => {
       // §9.2.2.3: "The SUBSCRIBER_PRIORITY parameter (Parameter Type 0x20) MAY appear in
       // a SUBSCRIBE [...] message. It is an integer expressing the priority [...]
@@ -4367,7 +4377,7 @@ describe('Session', () => {
         .toBe(SessionErrorCode.INVALID_REQUEST_ID);
     });
 
-    it('draft-16: subgroupDeliveryTimeout in a REQUEST_UPDATE is REJECTED locally (draft-18-only param)', () => {
+    it('draft-16: subgroupDeliveryTimeout in a REQUEST_UPDATE is REJECTED locally (draft 18 and later only)', () => {
       const s = createEstablishedV16ClientSession();
       const { requestId: subId } = s.subscribe(trackNs, trackNm);
       s.handleControlMessage({
@@ -4376,7 +4386,7 @@ describe('Session', () => {
       } as SubscribeOk);
       // SUBGROUP_DELIVERY_TIMEOUT (0x06) is draft-18-only — emitting it on draft-16
       // would make a conformant peer close, so reject the option locally.
-      expect(() => s.requestUpdate(subId, { subgroupDeliveryTimeout: varint(45_000n) })).toThrow(/draft-18/i);
+      expect(() => s.requestUpdate(subId, { subgroupDeliveryTimeout: varint(45_000n) })).toThrow(/draft 18 or later/i);
     });
 
     it('draft-16: a REJECTED delivery-timeout REQUEST_UPDATE does NOT commit the timeout (§10.9)', () => {

@@ -166,7 +166,7 @@ import { LocRateOutput } from './loc-rate-output.js';
 import { StatsAccumulator } from './stats.js';
 import type { PlayerStats, TTFFBreakdown, VideoEncodeObservation, VideoPresentationObservation } from './stats.js';
 import type { CmafAssemblerLike, CmafSourceReceipt } from './interfaces.js';
-import { buildConnectUrl, buildSetupOptions, buildSubscribeOptions, invalidGoawayUriReason } from './player-connect.js';
+import { buildConnectUrl, buildDeliveryTimeoutOptions, buildSetupOptions, buildSubscribeOptions, invalidGoawayUriReason, withDefaultFilter } from './player-connect.js';
 import { computePlaybackDelayUs,
   createPipelines,
   configurePipelines,
@@ -4233,11 +4233,13 @@ export class MoqtPlayer {
       // rejects live Objects below that floor when the publisher is behind it.
       const legacyJoin = prefixStart !== undefined
         && (switchConn.draftVersion === 14 || switchConn.draftVersion === 16);
-      const subscribeOptions = explicitFilter ? buildSubscribeOptions(this.config) : startGroup !== undefined
-        ? { subscriptionFilter: legacyJoin ? { type: 'LargestObject' as const }
+      // A switch that sets its own start still carries the configured delivery timeouts.
+      const subscribeOptions = explicitFilter ? buildSubscribeOptions(this.config, switchConn.draftVersion) : startGroup !== undefined
+        ? { ...buildDeliveryTimeoutOptions(this.config, switchConn.draftVersion),
+          subscriptionFilter: legacyJoin ? { type: 'LargestObject' as const }
           : { type: 'AbsoluteStart' as const, startGroup: varint(startGroup), startObject: varint(0n) },
           ...(fill ? { fill: { subscriberPriority: targetPriority, filter: { type: 'AbsoluteStart' as const, startGroup, startObject: 0n }, groupOrder: 'ascending' as const } } : {}) }
-        : (buildSubscribeOptions(this.config) ?? defaultMediaSubscriptionFilter(targetTrack.isLive === true));
+        : withDefaultFilter(buildSubscribeOptions(this.config, switchConn.draftVersion), defaultMediaSubscriptionFilter(targetTrack.isLive === true));
       const register = (id: bigint): void => {
         if (sw.newRequestId !== null) return;
         if (!this.switchIsCurrent(sw) || !this.subscriptionManager) throw new Error('Video switch retired before emission');
@@ -5847,7 +5849,7 @@ export class MoqtPlayer {
       });
 
       // Subscribe to catalog + pre-known media tracks in parallel
-      const subscribeOptions = buildSubscribeOptions(this.config);
+      const subscribeOptions = buildSubscribeOptions(this.config, conn.draftVersion);
       const promises: Promise<void>[] = [];
 
       promises.push(this.subscribeCatalog(conn));
@@ -5869,7 +5871,7 @@ export class MoqtPlayer {
           });
           if (!intent) return;
           this._mediaSubsExpected++;
-          const knownTrackOptions = subscribeOptions ?? defaultMediaSubscriptionFilter(true);
+          const knownTrackOptions = withDefaultFilter(subscribeOptions, defaultMediaSubscriptionFilter(true));
           // Pre-send ownership (§9.10): register inside onRequestId so a
           // zero-latency SUBSCRIBE_OK can never beat the registration; adapters
           // that don't invoke the callback fall back to post-await.
@@ -8018,7 +8020,7 @@ export class MoqtPlayer {
     assertLive: () => void, onClaim?: (id: bigint) => void, continuing = false): Promise<void> {
     const prep = txn.prep!;
     const conn = txn.conn;
-    const subscribeOptions = buildSubscribeOptions(this.config);
+    const subscribeOptions = buildSubscribeOptions(this.config, conn.draftVersion);
     // The candidate addresses each track by the identity the CATALOG gives
     // it, exactly as startup does — a request computed once from config would
     // send one namespace while the hook, the credentials and the selection
@@ -8078,7 +8080,7 @@ export class MoqtPlayer {
         // other subscribe options are configured; an explicit filter still wins.
         : continuing && isLive && this.config.subscriptionFilter === undefined
           ? { ...subscribeOptions, subscriptionFilter: { type: 'LargestObject' as const } }
-          : (subscribeOptions ?? defaultMediaSubscriptionFilter(isLive));
+          : withDefaultFilter(subscribeOptions, defaultMediaSubscriptionFilter(isLive));
       let allocated: bigint | null = null;
       const claim = (id: bigint): void => {
         assertLive();
@@ -15170,7 +15172,7 @@ export class MoqtPlayer {
     }
 
     // §9.2.2: Build subscription options from config
-    const subscribeOptions = buildSubscribeOptions(this.config);
+    const subscribeOptions = buildSubscribeOptions(this.config, conn.draftVersion);
 
     // ── Create pipelines from SELECTED track info ─────────────────
     // Use the quality controller's selected tracks (not the first
@@ -15227,7 +15229,7 @@ export class MoqtPlayer {
           subscriptionFilter: { type: 'LargestObject' as const },
           ...(warmFill ? { fill: CURRENT_GROUP_FILL } : {}),
         }
-        : (subscribeOptions ?? defaultMediaSubscriptionFilter(track?.isLive === true));
+        : withDefaultFilter(subscribeOptions, defaultMediaSubscriptionFilter(track?.isLive === true));
       // Pre-send ownership (§9.10): register inside onRequestId — a
       // zero-latency SUBSCRIBE_OK must find the pending entry already in place. Adapters
       // that don't invoke the callback fall back to post-await registration.
@@ -15449,7 +15451,7 @@ export class MoqtPlayer {
       const nameBytes = this.enc.encode(evtTrack.name);
       // Eventtimeline objects are typically small JSON payloads; LargestObject
       // ensures we get recent events without waiting for the next group start.
-      const eventTimelineOptions = subscribeOptions ?? { subscriptionFilter: { type: 'LargestObject' as const } };
+      const eventTimelineOptions = withDefaultFilter(subscribeOptions, { subscriptionFilter: { type: 'LargestObject' as const } });
       const reqIdBigInt = await this.subscribeAuxTrackOwned(nsBytes, nameBytes, eventTimelineOptions, {
         trackName: evtTrack.name, mediaType: 'eventtimeline', packaging: 'eventtimeline',
       });
@@ -15472,7 +15474,7 @@ export class MoqtPlayer {
       if (!live()) break;
       const nsBytes = trackNamespaceFields(evtTrack, this.config.namespace).map(field => this.enc.encode(field));
       const nameBytes = this.enc.encode(evtTrack.name);
-      const eventOptions = subscribeOptions ?? { subscriptionFilter: { type: 'LargestObject' as const } };
+      const eventOptions = withDefaultFilter(subscribeOptions, { subscriptionFilter: { type: 'LargestObject' as const } });
       const reqIdBigInt = await this.subscribeAuxTrackOwned(nsBytes, nameBytes, eventOptions, {
         trackName: evtTrack.name, mediaType: 'eventtimeline', packaging: 'locmaf',
       });
@@ -15595,7 +15597,7 @@ export class MoqtPlayer {
     // §9.10 + pre-send ownership: registration (incl. pendingMediaSubs for
     // the SUBSCRIBE_OK alias remap) happens inside onRequestId.
     const timelineFill = isDraft22(timelineConnection.draftVersion);
-    const timelineOptions = { ...buildSubscribeOptions(this.config), subscriptionFilter: { type: 'LargestObject' as const },
+    const timelineOptions = { ...buildSubscribeOptions(this.config, timelineConnection.draftVersion), subscriptionFilter: { type: 'LargestObject' as const },
       ...(timelineFill ? { fill: CURRENT_GROUP_FILL } : {}) };
     const reqIdBigInt = await this.subscribeAuxTrackOwned(nsBytes, nameBytes, timelineOptions, {
       trackName: timelineTrack.name, mediaType: 'mediatimeline', packaging: 'mediatimeline',
@@ -16862,7 +16864,10 @@ export class MoqtPlayer {
     // makes the event's contract true — the replacement has really started.
     if (restart?.announced) restart.requestId = -1n; // No replacement owns an arrival until allocation.
     const pending = resubConn.subscribe(nsBytes, nameBytes,
-      { ...(filter ?? {}), ...this.subscriberPriorityFor(mediaType), ...this.mediaTerminalOptions(resubConn),
+      // A recovery rejoins with the default filter but keeps the configured
+      // delivery timeouts, so a liveness restart doesn't drop them.
+      { ...(filter ?? {}), ...buildDeliveryTimeoutOptions(this.config, resubConn.draftVersion),
+        ...this.subscriberPriorityFor(mediaType), ...this.mediaTerminalOptions(resubConn),
         onRequestId: (id: bigint) => registerResub(BigInt(id)) } as never,
     ).then((reqId) => {
       const reqIdBigInt = BigInt(reqId);

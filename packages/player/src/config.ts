@@ -265,10 +265,21 @@ export interface PlaybackTuningConfig {
 
   /**
    * Delivery timeout in milliseconds to request from the publisher.
-   * If set, included as DELIVERY_TIMEOUT parameter in SUBSCRIBE.
+   * If set, included in every media SUBSCRIBE as DELIVERY_TIMEOUT (drafts 14
+   * and 16), which draft 18 and later name OBJECT_DELIVERY_TIMEOUT.
    * @see draft-ietf-moq-transport-16 §9.2.2.2 (DELIVERY_TIMEOUT)
    */
   readonly deliveryTimeoutMs?: number;
+
+  /**
+   * Subgroup delivery timeout in milliseconds to request from the publisher.
+   * If set, included in every media SUBSCRIBE as SUBGROUP_DELIVERY_TIMEOUT on
+   * draft 18 and later, and omitted on earlier drafts, which do not define it.
+   * A relay that honours it can drop a subgroup's late objects instead of
+   * delivering them after the player has moved on.
+   * @see draft-ietf-moq-transport-18 §10.2.3 (SUBGROUP_DELIVERY_TIMEOUT)
+   */
+  readonly subgroupDeliveryTimeoutMs?: number;
 
   /**
    * Subscriber priority for media subscriptions. Range 0-255, lower = higher priority.
@@ -1093,6 +1104,12 @@ export function validateConfig(config: MoqtPlayerConfig): void {
   // deliveryTimeoutMs: > 0 if set
   if (config.deliveryTimeoutMs !== undefined && config.deliveryTimeoutMs <= 0) {
     throw new RangeError(`deliveryTimeoutMs must be > 0, got ${config.deliveryTimeoutMs}`);
+  }
+
+  // subgroupDeliveryTimeoutMs: a positive integer if set (milliseconds on the wire)
+  if (config.subgroupDeliveryTimeoutMs !== undefined
+      && (!Number.isSafeInteger(config.subgroupDeliveryTimeoutMs) || config.subgroupDeliveryTimeoutMs <= 0)) {
+    throw new RangeError(`subgroupDeliveryTimeoutMs must be a positive integer, got ${config.subgroupDeliveryTimeoutMs}`);
   }
 
   // targetLatencyMs: > 0 if set

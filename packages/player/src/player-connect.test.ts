@@ -9,7 +9,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { varint } from '@openmoq/transport';
-import { buildConnectUrl, buildSetupOptions, buildSubscribeOptions } from './player-connect.js';
+import { buildConnectUrl, buildDeliveryTimeoutOptions, buildSetupOptions, buildSubscribeOptions, withDefaultFilter } from './player-connect.js';
 import type { MoqtPlayerConfig } from './config.js';
 
 /** Minimal config for testing — only the fields these functions read. */
@@ -133,6 +133,35 @@ describe('buildSubscribeOptions', () => {
     const config = minimalConfig({ deliveryTimeoutMs: 5000 });
     const options = buildSubscribeOptions(config);
     expect(options?.deliveryTimeout).toEqual(varint(5000n));
+  });
+
+  it('includes subgroupDeliveryTimeout on draft 18 and later, and omits it before (d18 §10.2.3)', () => {
+    const config = minimalConfig({ subgroupDeliveryTimeoutMs: 2500 });
+    for (const draft of [18, 22, 23]) {
+      expect(buildSubscribeOptions(config, draft)?.subgroupDeliveryTimeout, `draft ${draft}`).toEqual(varint(2500n));
+    }
+    for (const draft of [14, 16, undefined]) {
+      expect(buildSubscribeOptions(config, draft), `draft ${draft}`).toBeUndefined();
+    }
+    expect(buildSubscribeOptions(minimalConfig({ subgroupDeliveryTimeoutMs: 2500, deliveryTimeoutMs: 4000 }), 16))
+      .toEqual({ deliveryTimeout: varint(4000n) });
+  });
+
+  it('buildDeliveryTimeoutOptions carries only the delivery timeouts', () => {
+    const config = minimalConfig({ deliveryTimeoutMs: 4000, subgroupDeliveryTimeoutMs: 2500, subscriberPriority: 9,
+      subscriptionFilter: { type: 'LargestObject' } });
+    expect(buildDeliveryTimeoutOptions(config, 23)).toEqual({ deliveryTimeout: varint(4000n), subgroupDeliveryTimeout: varint(2500n) });
+    expect(buildDeliveryTimeoutOptions(config, 16)).toEqual({ deliveryTimeout: varint(4000n) });
+    expect(buildDeliveryTimeoutOptions(minimalConfig(), 23)).toEqual({});
+  });
+
+  it('withDefaultFilter keeps the default filter unless one is configured', () => {
+    const live = { subscriptionFilter: { type: 'NextGroupStart' as const } };
+    expect(withDefaultFilter(buildSubscribeOptions(minimalConfig({ deliveryTimeoutMs: 4000 }), 23), live))
+      .toEqual({ subscriptionFilter: { type: 'NextGroupStart' }, deliveryTimeout: varint(4000n) });
+    expect(withDefaultFilter(buildSubscribeOptions(minimalConfig({ subscriptionFilter: { type: 'LargestObject' } }), 23), live))
+      .toEqual({ subscriptionFilter: { type: 'LargestObject' } });
+    expect(withDefaultFilter(undefined, live)).toEqual(live);
   });
 
   it('includes subscriberPriority as varint (§9.2.2.3)', () => {
