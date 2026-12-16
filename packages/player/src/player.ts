@@ -355,6 +355,14 @@ function codecsCompatible(a: string, b: string): boolean {
   return a === b;
 }
 
+/** MSF-02 §5.2.45: an entry's time is outside the trailing accessible window. */
+function outsideWindow(entry: MediaTimelineEntry, entries: readonly MediaTimelineEntry[], window: number): boolean {
+  // Playback's microsecond clock is monotonic; indexed wallclocks are UTC milliseconds.
+  return entry.wallclockTime === 0
+    ? entry.mediaPts <= (entries.at(-1)?.mediaPts ?? 0) - window
+    : entry.wallclockTime <= Date.now() - window;
+}
+
 /** Exact byte equality — MSE initialization is compared, never approximated. */
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   if (a.byteLength !== b.byteLength) return false;
@@ -3093,18 +3101,26 @@ export class MoqtPlayer {
    * the latest first entry across the roles' timelines, since every role needs an
    * entry at or before the target. Received entries are kept for the session, so on
    * a long session it can precede what the relay still caches; a seek there fails
-   * with `SEEK_FAILED`. On MSF-02 catalogs with `accessibleWindowTime`, seek() refuses
-   * a target outside that window with a synchronous `RangeError`, so this can report a
-   * start that seek() refuses. It can change without an event of its own (new or late
-   * timeline entries, track selection, catalog or connection changes): read it again on
-   * `durationchange` and periodically.
+   * with `SEEK_FAILED`. On MSF-02 catalogs with `accessibleWindowTime`, each role's start
+   * is its earliest entry inside that window, so the value moves as the window slides,
+   * and it is undefined while some role has no entry inside the window, even though
+   * seekable stays true. It can change without an event of its own (new or late timeline
+   * entries, the sliding window, track selection, catalog or connection changes): read
+   * it again on `durationchange` and periodically.
    * @see draft-ietf-moq-msf-00 §7 (Media Timeline track)
    * @see draft-ietf-moq-msf-02 §7 (accessibleWindowTime)
    */
   get seekableStart(): number | undefined {
     const context = this.getSeekContext();
     if ('error' in context) return undefined;
-    return Math.max(...[...context.roles.values()].map(({ timeline }) => timeline.entries[0]!.mediaPts));
+    const window = this.accessibleWindowMs();
+    let start = -Infinity;
+    for (const { timeline: { entries } } of context.roles.values()) {
+      const first = entries.find(entry => window === undefined || !outsideWindow(entry, entries, window));
+      if (!first) return undefined;
+      start = Math.max(start, first.mediaPts);
+    }
+    return start;
   }
 
   // ─── Track switching (§5.1.19 altGroup, §4.2 group boundaries) ───
@@ -17771,26 +17787,29 @@ export class MoqtPlayer {
   }
 
 
-  /** MSF-02 §7 and §5.2.45: check each retrieval Location against its group's time. */
-  private assertTimelineWindow(location: { groupId: bigint; objectId: bigint }, extra?: CatalogTrack,
-    timeline = this.primaryTimeline()?.state): void {
-    if (this._catalogState?.msfDraft !== 'draft-02') return;
+  /** MSF-02 §5.2.45: the smallest accessibleWindowTime of the selected tracks and `extra`. */
+  private accessibleWindowMs(extra?: CatalogTrack): number | undefined {
+    if (this._catalogState?.msfDraft !== 'draft-02') return undefined;
     const tracks = [extra, ...(['video', 'audio'] as const).map(role => {
       const selected = this._selection[role];
       return selected && this.catalogTrackFor(selected.name, selected.namespaceFields, role);
     })];
     const windows = tracks.flatMap(t => t?.accessibleWindowTime === undefined ? [] : [t.accessibleWindowTime]);
-    if (!windows.length) return;
-    const entries = timeline?.entries ?? [], window = Math.min(...windows);
+    return windows.length ? Math.min(...windows) : undefined;
+  }
+
+  /** MSF-02 §7 and §5.2.45: check each retrieval Location against its group's time. */
+  private assertTimelineWindow(location: { groupId: bigint; objectId: bigint }, extra?: CatalogTrack,
+    timeline = this.primaryTimeline()?.state): void {
+    const window = this.accessibleWindowMs(extra);
+    if (window === undefined) return;
+    const entries = timeline?.entries ?? [];
     const group = entries.filter(entry => BigInt(entry.location[0]) === location.groupId)
       .sort((a, b) => a.location[1] - b.location[1]);
     // Unindexed groups inherit the admitted seek/cut; indexed groups own their time.
     if (!group.length) return;
     const anchor = group.filter(entry => BigInt(entry.location[1]) <= location.objectId).at(-1) ?? group[0]!;
-    // Playback's microsecond clock is monotonic; indexed wallclocks are UTC milliseconds.
-    const now = Date.now(), newest = entries.at(-1)?.mediaPts ?? 0;
-    if (anchor.wallclockTime === 0
-      ? anchor.mediaPts <= newest - window : anchor.wallclockTime <= now - window) {
+    if (outsideWindow(anchor, entries, window)) {
       throw new RangeError('Timeline target is outside accessibleWindowTime (MSF-02 §7)');
     }
   }

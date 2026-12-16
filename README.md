@@ -292,10 +292,12 @@ across those timelines, so each track has an entry at or before it (`undefined`
 while not seekable). Received entries are kept for the session, so on a long session
 `seekableStart` can precede what the relay still caches; a seek there fails with
 `SEEK_FAILED`. On MSF-02 catalogs with `accessibleWindowTime`, `seek()` refuses a
-target outside that window synchronously with a `RangeError`, so `seekableStart` can
-report a start that `seek()` refuses. It can change without an event of its own: new or
-late timeline entries, track selection (selecting audio makes it `undefined`), and
-catalog or connection changes all move it. Read it again on `durationchange` and
+target outside that window synchronously with a `RangeError`, and `seekableStart` is
+the earliest entry inside that window: it moves forward as the window slides, and it is
+`undefined` while no entry is inside the window, even though `seekable` stays true. It
+can change without an event of its own: new or late timeline entries, the sliding
+window, track selection (selecting audio makes it `undefined`), and catalog or
+connection changes all move it. Read it again on `durationchange` and
 periodically. Custom outputs must also supply owned seek
 capabilities (`beginSeek` for MSE, `createFrameOutput` for frame playback). Unsupported
 capabilities or unproven mappings refuse the request. The legacy fallback for other
