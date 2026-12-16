@@ -108,31 +108,6 @@ async function sendGroup(
 }
 
 /**
- * Send one loop iteration with each chunk as its own group: Object 0 on its own
- * subgroup with END_OF_GROUP, so every chunk is a join point. Paced like `sendGroup`.
- */
-async function sendChunkGroups(
-  conn: MoqtConnection,
-  alias: bigint,
-  firstGroupId: bigint,
-  objects: readonly Uint8Array[],
-  opts: { timeline: CmafTimeline; startMs: number; onSent?: OnObjectSent },
-): Promise<void> {
-  for (let k = 0; k < objects.length; k++) {
-    await waitUntil(opts.startMs + opts.timeline.offsetsMs[k]!);
-    const groupId = firstGroupId + BigInt(k);
-    const sid = await conn.openSubgroup(alias, groupId, 0n, {
-      publisherPriority: 128, firstObject: true, endOfGroup: true,
-    });
-    publicationState(conn).sent(alias, groupId, 0n);
-    await conn.sendObject(sid, 0n, objects[k]!);
-    await conn.closeSubgroup(sid);
-    await opts.onSent?.({ groupId, objectId: 0n, endOfGroup: true, payload: objects[k]! });
-  }
-  await waitUntil(opts.startMs + opts.timeline.durationMs);
-}
-
-/**
  * Publishes the media timeline (MSF section 7) of one video track: one Object at
  * the Location of each video Object, each carrying every entry within `windowMs`
  * of the newest, so the first Object of any group is independent (section 7.3).
@@ -475,9 +450,11 @@ export async function publishFixture(
         if (groupPerChunk) {
           const firstGroupId = g * objects.length;
           assertExactGroup(firstGroupId + objects.length - 1);
-          await sendChunkGroups(conn, h.alias, BigInt(firstGroupId), objects, {
-            timeline, startMs: iterationStartMs, ...(onSent ? { onSent } : {}),
-          });
+          for (const [k, chunk] of objects.entries()) {
+            await waitUntil(iterationStartMs + timeline.offsetsMs[k]!);
+            await sendGroup(conn, h.alias, BigInt(firstGroupId + k), [chunk], 0, onSent ? { onSent } : {});
+          }
+          await waitUntil(iterationStartMs + timeline.durationMs);
         } else {
           await sendGroup(conn, h.alias, BigInt(g), objects, 0, {
             timeline, startMs: iterationStartMs, packaging, ...(onSent ? { onSent } : {}),
