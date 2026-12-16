@@ -16,7 +16,7 @@ import type { MoqtConnection } from '@openmoq/webtransport';
 import type { LoadedFixture, LoadedTrack } from './fixture.js';
 import { TrackObjectSource, type MediaPackaging } from './track-packager.js';
 import { analyzeCmafTimeline, firstFragmentBmd, type CmafTimeline } from './cmaf-loop-rebase.js';
-import { readFirstSamplePresentationTime } from '../../../packages/browser/src/mp4-box.js';
+import { readFirstSamplePresentationTime } from '@openmoq/browser';
 
 export type { MediaPackaging } from './track-packager.js';
 
