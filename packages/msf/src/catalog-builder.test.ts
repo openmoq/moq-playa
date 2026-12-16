@@ -151,6 +151,29 @@ describe('buildCatalog', () => {
     expect(json.tracks[0].width).toBeUndefined();
     expect(json.tracks[0].framerate).toBeUndefined();
     expect(json.tracks[0].bitrate).toBeUndefined();
+    expect(json.tracks[0]).not.toHaveProperty('mimeType');
+    expect(json.tracks[0]).not.toHaveProperty('depends');
+  });
+
+  const timelineTracks = [
+    { name: 'video', packaging: 'cmaf', isLive: true, role: 'video', codec: 'avc1.640028' },
+    { name: 'timeline', packaging: 'mediatimeline', isLive: true, mimeType: 'application/json', depends: ['video'] },
+  ] as const;
+
+  it('writes depends and mimeType for a media timeline track', () => {
+    const json = JSON.parse(new TextDecoder().decode(buildCatalog({ tracks: timelineTracks })));
+    expect(json.tracks[1]).toEqual({
+      name: 'timeline', packaging: 'mediatimeline', isLive: true, mimeType: 'application/json', depends: ['video'],
+    });
+  });
+
+  it('round-trips a media timeline track through parseMsfCatalog and parseCatalogAuto', () => {
+    const msf00 = parseMsfCatalog(buildCatalog({ tracks: timelineTracks }), 'test');
+    expect(msf00.tracks[1]).toMatchObject({ packaging: 'mediatimeline', mimeType: 'application/json', depends: ['video'] });
+    for (const version of [1, '1'] as const) {
+      const catalog = parseCatalogAuto(buildCatalog({ version, tracks: timelineTracks }));
+      expect(catalog.tracks[1]).toMatchObject({ packaging: 'mediatimeline', mimeType: 'application/json', depends: ['video'] });
+    }
   });
 });
 
