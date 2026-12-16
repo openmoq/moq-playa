@@ -132,6 +132,34 @@ http://localhost:5173/player/?url=https://test.moqrelay.net:4433/moq-relay&ns=<n
   `/`). **No test or CI lane depends on this public host**, and its availability is
   best-effort.
 
+## 3c. Media timeline and per-chunk groups (live seek)
+
+`--timeline` publishes a media timeline track named `timeline` (MSF section 7), so
+Playa can seek back within a live stream. The catalog lists it with
+`packaging: "mediatimeline"`, `mimeType: "application/json"` and `depends` on the
+video tracks. Each Object of the first video track gets one timeline Object at the
+same Location, carrying every entry `[ptsMs, [group, object], wallclockMs]` within the
+window of the newest one, so the first Object of any group is independent. `ptsMs`
+is the first sample's presentation time, rounded for an MSF-00 catalog and floored
+for CMSF-01 (MSF-01 section 7.1.1). `--timeline-window-ms N` sets the window
+(default 60000) and implies `--timeline`.
+
+`--group-per-chunk` sends each chunk as its own group (Object 0 with END_OF_GROUP):
+iteration `i`, chunk `k` is group `(startLoop + i) × chunks + k`. With 1 s chunks a
+subscriber starts at the live edge without waiting for the next loop, and a seek
+fetches one small group. The relay must cache the whole window, for example
+`RELAY_HISTORY_GROUPS=600` for 10 minutes of 1 s groups.
+
+Both flags need `--pace-media` and CMAF packaging. The timeline indexes video only,
+so Playa reports the stream unseekable while an audio track is selected.
+
+```bash
+RELAY_HISTORY_GROUPS=600 RELAY_HISTORY_OBJECTS=2048 RELAY_HISTORY_BYTES=134217728 \
+  PORT=4433 pnpm --filter @moqt/example-node-relay relay-server                      # terminal 1
+pnpm --filter @moqt/example-node-publisher publish-fixture --loop --pace-media --timeline \
+  --timeline-window-ms 60000 --group-per-chunk https://127.0.0.1:4433/moq fixtures/test-pattern
+```
+
 ## 4. Browser Playa playback
 
 ```bash

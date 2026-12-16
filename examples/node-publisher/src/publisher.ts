@@ -16,6 +16,7 @@ import type { MoqtConnection } from '@openmoq/webtransport';
 import type { LoadedFixture, LoadedTrack } from './fixture.js';
 import { TrackObjectSource, type MediaPackaging } from './track-packager.js';
 import { analyzeCmafTimeline, firstFragmentBmd, type CmafTimeline } from './cmaf-loop-rebase.js';
+import { readFirstSamplePresentationTime } from '../../../packages/browser/src/mp4-box.js';
 
 export type { MediaPackaging } from './track-packager.js';
 
@@ -30,9 +31,15 @@ export type CatalogFormat = 'msf-00' | 'cmsf-01';
 /** Root initDataList entry id for a track (cmsf-01 mode). */
 const initEntryId = (trackName: string) => `${trackName}-init`;
 
+const TIMELINE_TRACK_NAME = 'timeline';
+
 const log = (...a: unknown[]) => console.log('[publisher]', ...a);
 const te = new TextEncoder();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const waitUntil = async (target: number) => {
+  const delay = target - performance.now();
+  if (delay > 0) await sleep(delay);
+};
 
 /** Wait for our PUBLISH to be accepted (REQUEST_OK for this request id) so the relay
  *  has attached its object handler before we send. Restores onMessage afterwards. */
@@ -64,6 +71,9 @@ export async function establishTrack(
   await waitForPublishAccept(conn, requestId);
 }
 
+/** Called after each media Object is sent, with its Location. */
+type OnObjectSent = (sent: { groupId: bigint; objectId: bigint; endOfGroup: boolean; payload: Uint8Array }) => Promise<void>;
+
 /**
  * Send one group. LOCMAF keeps delta-dependent objects on one ordered stream;
  * CMAF uses one stream per object (MSF section 6).
@@ -75,12 +85,8 @@ async function sendGroup(
   groupId: bigint,
   objects: readonly Uint8Array[],
   paceMs: number,
-  opts: { timeline?: CmafTimeline; startMs?: number; packaging?: MediaPackaging } = {},
+  opts: { timeline?: CmafTimeline; startMs?: number; packaging?: MediaPackaging; onSent?: OnObjectSent } = {},
 ): Promise<void> {
-  const waitUntil = async (target: number) => {
-    const delay = target - performance.now();
-    if (delay > 0) await sleep(delay);
-  };
   const sharedStream = opts.packaging === 'locmaf' && objects.length > 0
     ? await conn.openSubgroup(alias, groupId, 0n, {
         publisherPriority: 128, firstObject: true, endOfGroup: true,
@@ -94,10 +100,66 @@ async function sendGroup(
     publicationState(conn).sent(alias, groupId, BigInt(i));
     await conn.sendObject(sid, BigInt(i), objects[i]!);
     if (sharedStream === null) await conn.closeSubgroup(sid);
+    await opts.onSent?.({ groupId, objectId: BigInt(i), endOfGroup: i === objects.length - 1, payload: objects[i]! });
     if (!opts.timeline && paceMs > 0 && i < objects.length - 1) await sleep(paceMs);
   }
   if (sharedStream !== null) await conn.closeSubgroup(sharedStream);
   if (opts.timeline) await waitUntil(opts.startMs! + opts.timeline.durationMs);
+}
+
+/**
+ * Send one loop iteration with each chunk as its own group: Object 0 on its own
+ * subgroup with END_OF_GROUP, so every chunk is a join point. Paced like `sendGroup`.
+ */
+async function sendChunkGroups(
+  conn: MoqtConnection,
+  alias: bigint,
+  firstGroupId: bigint,
+  objects: readonly Uint8Array[],
+  opts: { timeline: CmafTimeline; startMs: number; onSent?: OnObjectSent },
+): Promise<void> {
+  for (let k = 0; k < objects.length; k++) {
+    await waitUntil(opts.startMs + opts.timeline.offsetsMs[k]!);
+    const groupId = firstGroupId + BigInt(k);
+    const sid = await conn.openSubgroup(alias, groupId, 0n, {
+      publisherPriority: 128, firstObject: true, endOfGroup: true,
+    });
+    publicationState(conn).sent(alias, groupId, 0n);
+    await conn.sendObject(sid, 0n, objects[k]!);
+    await conn.closeSubgroup(sid);
+    await opts.onSent?.({ groupId, objectId: 0n, endOfGroup: true, payload: objects[k]! });
+  }
+  await waitUntil(opts.startMs + opts.timeline.durationMs);
+}
+
+/**
+ * Publishes the media timeline (MSF section 7) of one video track: one Object at
+ * the Location of each video Object, each carrying every entry within `windowMs`
+ * of the newest, so the first Object of any group is independent (section 7.3).
+ */
+function timelinePublisher(
+  conn: MoqtConnection,
+  alias: bigint,
+  windowMs: number,
+  timescale: number,
+  catalogFormat: CatalogFormat,
+): OnObjectSent {
+  const entries: [number, [number, number], number][] = [];
+  return async ({ groupId, objectId, endOfGroup, payload }) => {
+    const pts = readFirstSamplePresentationTime(payload);
+    if (pts === null) throw new Error(`no first-sample presentation time in group ${groupId} object ${objectId}`);
+    // MSF-00 section 7.1 rounds the first sample's PTS to ms; MSF-01 section 7.1.1 floors it.
+    const exactMs = Number(pts) * 1000 / timescale;
+    const ptsMs = catalogFormat === 'msf-00' ? Math.round(exactMs) : Math.floor(exactMs);
+    entries.push([ptsMs, [Number(groupId), Number(objectId)], Date.now()]);
+    while (ptsMs - entries[0]![0] > windowMs) entries.shift();
+    const sid = await conn.openSubgroup(alias, groupId, objectId, {
+      publisherPriority: 64, firstObject: true, endOfGroup,
+    });
+    publicationState(conn).sent(alias, groupId, objectId);
+    await conn.sendObject(sid, objectId, te.encode(JSON.stringify(entries)));
+    await conn.closeSubgroup(sid);
+  };
 }
 
 /** PUBLISH one track and send `objects` as group 0 / objects 0..N-1 (one-shot). */
@@ -128,6 +190,7 @@ export function buildFixtureCatalog(
   fixture: LoadedFixture,
   format: CatalogFormat = 'msf-00',
   packaging: MediaPackaging = 'cmaf',
+  withTimeline = false,
 ): Uint8Array {
   if (packaging === 'locmaf' && format !== 'cmsf-01') {
     throw new Error('LOCMAF publication requires a CMSF-01 catalog with initDataList/initRef');
@@ -152,18 +215,28 @@ export function buildFixtureCatalog(
     ...(t.meta.channelConfig !== undefined ? { channelConfig: t.meta.channelConfig } : {}),
   });
 
+  const timeline = withTimeline
+    ? [{
+        name: TIMELINE_TRACK_NAME,
+        packaging: 'mediatimeline' as const,
+        isLive: true,
+        mimeType: 'application/json',
+        depends: fixture.tracks.filter((t) => t.meta.role === 'video').map((t) => t.meta.name),
+      }]
+    : [];
+
   if (format === 'cmsf-01') {
     return buildCatalog({
       version: '1',
       initDataList: fixture.tracks.map((t) => ({
         id: initEntryId(t.meta.name), type: 'inline', data: Buffer.from(t.initData).toString('base64'),
       })),
-      tracks: fixture.tracks.map((t) => ({ ...common(t), initRef: initEntryId(t.meta.name) })),
+      tracks: [...fixture.tracks.map((t) => ({ ...common(t), initRef: initEntryId(t.meta.name) })), ...timeline],
     });
   }
 
   return buildCatalog({
-    tracks: fixture.tracks.map((t) => ({ ...common(t), initData: Buffer.from(t.initData).toString('base64') })),
+    tracks: [...fixture.tracks.map((t) => ({ ...common(t), initData: Buffer.from(t.initData).toString('base64') })), ...timeline],
   });
 }
 
@@ -219,11 +292,19 @@ function assertExactGroup(group: number): number {
  * `locmaf` sends each (rebased) CMAF chunk as one LOCMAF Object with the same
  * group/object numbering, and fails before anything is published when a track
  * has no usable CMAF Header.
+ *
+ * `timelineWindowMs` also publishes a media timeline track (MSF section 7) for the
+ * first video track, keeping entries within that window. `groupPerChunk` sends
+ * each chunk as its own group: iteration `i`, chunk `k` is group
+ * `(startLoop + i) × chunks + k`, Object 0. Both need media-time pacing and CMAF.
  */
 export async function publishFixture(
   conn: MoqtConnection,
   fixture: LoadedFixture,
-  opts: { paceMs?: number; paceByMediaTime?: boolean; loops?: number; startLoop?: number; catalogFormat?: CatalogFormat; deltaAfterMs?: number; packaging?: MediaPackaging } = {},
+  opts: {
+    paceMs?: number; paceByMediaTime?: boolean; loops?: number; startLoop?: number; catalogFormat?: CatalogFormat;
+    deltaAfterMs?: number; packaging?: MediaPackaging; timelineWindowMs?: number; groupPerChunk?: boolean;
+  } = {},
 ): Promise<void> {
   const paceMs = opts.paceMs ?? 0;
   const loops = opts.loops ?? 1;
@@ -245,6 +326,19 @@ export async function publishFixture(
   const deltaBytes = opts.deltaAfterMs !== undefined ? buildFixtureDelta(fixture) : null;
   if (opts.deltaAfterMs !== undefined && deltaBytes === null) {
     throw new Error('cannot emit catalog delta: fixture has no video track to clone');
+  }
+  const timelineWindowMs = opts.timelineWindowMs;
+  const groupPerChunk = opts.groupPerChunk ?? false;
+  if (timelineWindowMs !== undefined || groupPerChunk) {
+    if (!opts.paceByMediaTime) throw new Error('a media timeline and per-chunk groups require media-time pacing');
+    if (packaging !== 'cmaf') throw new Error('a media timeline and per-chunk groups require CMAF packaging');
+  }
+  if (timelineWindowMs !== undefined && (!Number.isSafeInteger(timelineWindowMs) || timelineWindowMs < 1)) {
+    throw new Error(`timelineWindowMs must be a positive safe integer, got ${String(timelineWindowMs)}`);
+  }
+  const timelineVideo = fixture.tracks.findIndex((t) => t.meta.role === 'video');
+  if (timelineWindowMs !== undefined && timelineVideo < 0) {
+    throw new Error('cannot publish a media timeline: fixture has no video track');
   }
 
   // Built before anything is sent: in locmaf mode this rejects a fixture without CMAF Headers.
@@ -273,8 +367,9 @@ export async function publishFixture(
   // `startLoop + loops - 1` as a Number can ROUND back into safe range —
   // MAX_SAFE_INTEGER + 2 - 1 is MAX_SAFE_INTEGER — so testing that result
   // would ask whether the rounded answer is safe, not the real one.
+  const groupsPerLoop = groupPerChunk ? Math.max(1, ...fixture.tracks.map((t) => t.chunks.length)) : 1;
   if (loops !== Infinity) {
-    const lastGroup = BigInt(startLoop) + BigInt(loops) - 1n;
+    const lastGroup = (BigInt(startLoop) + BigInt(loops)) * BigInt(groupsPerLoop) - 1n;
     if (lastGroup > BigInt(Number.MAX_SAFE_INTEGER)) {
       throw new Error(
         `startLoop ${startLoop} with ${loops} loops would end at group `
@@ -283,7 +378,7 @@ export async function publishFixture(
     }
   }
 
-  const catalogBytes = buildFixtureCatalog(fixture, catalogFormat, packaging);
+  const catalogBytes = buildFixtureCatalog(fixture, catalogFormat, packaging, timelineWindowMs !== undefined);
   log(`catalog built: ${catalogBytes.byteLength} bytes, ${fixture.tracks.length} tracks (${catalogFormat}, ${packaging})`);
   await publishObjects(conn, ns, CATALOG_TRACK_NAME, 10n, [catalogBytes], 0);
 
@@ -339,6 +434,14 @@ export async function publishFixture(
   }
   log(`loop mode: ${handles.length} tracks established; sending ${loops === Infinity ? 'endless' : loops} group(s)`);
 
+  let onVideoSent: OnObjectSent | undefined;
+  if (timelineWindowMs !== undefined) {
+    const timelineAlias = alias++;
+    await establishTrack(conn, ns, TIMELINE_TRACK_NAME, timelineAlias);
+    onVideoSent = timelinePublisher(conn, timelineAlias, timelineWindowMs, timelines![timelineVideo]!.timescale, catalogFormat);
+    log(`timeline track established: ${timelineWindowMs} ms window over ${fixture.tracks[timelineVideo]!.meta.name}`);
+  }
+
   if (timelines) {
     const startMs = performance.now();
     log(`media epoch_ms=${Date.now()}`);
@@ -348,12 +451,22 @@ export async function publishFixture(
       // `i` is iterations since launch and `g` is the media/group number.
       // Pacing must use `i`: scheduling by `g` would hold the FIRST group back
       // by startLoop × durationMs and start the stream minutes late.
+      const onSent = index === timelineVideo ? onVideoSent : undefined;
       for (let i = 0; i < loops; i++) {
         const g = assertExactGroup(startLoop + i);
-        await sendGroup(conn, h.alias, BigInt(g), h.source.objectsForGroup(g), 0, {
-          timeline, startMs: startMs + i * timeline.durationMs,
-          packaging,
-        });
+        const objects = h.source.objectsForGroup(g);
+        const iterationStartMs = startMs + i * timeline.durationMs;
+        if (groupPerChunk) {
+          const firstGroupId = g * objects.length;
+          assertExactGroup(firstGroupId + objects.length - 1);
+          await sendChunkGroups(conn, h.alias, BigInt(firstGroupId), objects, {
+            timeline, startMs: iterationStartMs, ...(onSent ? { onSent } : {}),
+          });
+        } else {
+          await sendGroup(conn, h.alias, BigInt(g), objects, 0, {
+            timeline, startMs: iterationStartMs, packaging, ...(onSent ? { onSent } : {}),
+          });
+        }
       }
     }));
   } else {
