@@ -342,7 +342,12 @@ export class Player {
 
   /** The oldest media PTS a seek can target, in ms, or undefined when not seekable.
    * Received entries are kept for the session, so on a long session it can precede
-   * what the relay still caches; a seek there fails with `SEEK_FAILED`. */
+   * what the relay still caches; a seek there fails with `SEEK_FAILED`. On MSF-02
+   * catalogs with `accessibleWindowTime`, seek() refuses a target outside that window
+   * with a synchronous `RangeError`, so this can report a start that seek() refuses.
+   * It can change without an event of its own (new or late timeline entries, track
+   * selection, catalog or connection changes): read it again on `durationchange` and
+   * periodically. */
   get seekableStart(): number | undefined { return this.engine.seekableStart; }
 
   /** Current volume (0–1). */

@@ -3093,8 +3093,13 @@ export class MoqtPlayer {
    * the latest first entry across the roles' timelines, since every role needs an
    * entry at or before the target. Received entries are kept for the session, so on
    * a long session it can precede what the relay still caches; a seek there fails
-   * with `SEEK_FAILED`.
+   * with `SEEK_FAILED`. On MSF-02 catalogs with `accessibleWindowTime`, seek() refuses
+   * a target outside that window with a synchronous `RangeError`, so this can report a
+   * start that seek() refuses. It can change without an event of its own (new or late
+   * timeline entries, track selection, catalog or connection changes): read it again on
+   * `durationchange` and periodically.
    * @see draft-ietf-moq-msf-00 §7 (Media Timeline track)
+   * @see draft-ietf-moq-msf-02 §7 (accessibleWindowTime)
    */
   get seekableStart(): number | undefined {
     const context = this.getSeekContext();
