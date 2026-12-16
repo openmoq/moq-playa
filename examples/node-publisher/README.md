@@ -149,7 +149,9 @@ iteration `i`, chunk `k` is group `(startLoop + i) × chunks + k`. With 1 s chun
 subscriber starts at the live edge without waiting for the next loop, and a seek
 fetches one small group.
 
-Both flags need `--pace-media` and CMAF packaging. The timeline indexes video only,
+Both flags need `--pace-media` and CMAF packaging. The timeline takes its Locations
+from the first video track, so the publisher refuses it unless every video track has
+the same chunk timing, as `prepare-fixture` produces. The timeline indexes video only,
 so Playa reports the stream unseekable while an audio track is selected. Publish a
 video-only fixture: the example below prepares 1 s chunks and keeps only `video-360`.
 

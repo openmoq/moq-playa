@@ -270,6 +270,11 @@ function assertExactGroup(group: number): number {
   return group;
 }
 
+function sameChunkTiming(a: CmafTimeline, b: CmafTimeline): boolean {
+  return a.durationMs === b.durationMs && a.offsetsMs.length === b.offsetsMs.length
+    && a.offsetsMs.every((offset, k) => offset === b.offsetsMs[k]);
+}
+
 /**
  * Publish the whole fixture: catalog first, then every media track.
  *
@@ -294,7 +299,8 @@ function assertExactGroup(group: number): number {
  * has no usable CMAF Header.
  *
  * `timelineWindowMs` also publishes a media timeline track (MSF section 7) for the
- * first video track, keeping entries within that window. `groupPerChunk` sends
+ * first video track, keeping entries within that window; every video track must
+ * share that track's chunk timing. `groupPerChunk` sends
  * each chunk as its own group: iteration `i`, chunk `k` is group
  * `(startLoop + i) × chunks + k`, Object 0. Both need media-time pacing and CMAF.
  */
@@ -345,6 +351,16 @@ export async function publishFixture(
   const sources = fixture.tracks.map((t) => new TrackObjectSource(t, packaging));
   const timelines = opts.paceByMediaTime ? fixture.tracks.map((t) => analyzeCmafTimeline(t.initData, t.chunks)) : null;
   if (timelines?.some((t) => t === null)) throw new Error('Media-time pacing requires valid CMAF timing for every track');
+  if (timelineWindowMs !== undefined) {
+    // The timeline's Locations come from one video track, so every video track must share its chunking.
+    const reference = timelines![timelineVideo]!;
+    const misaligned = fixture.tracks.find((t, i) => t.meta.role === 'video'
+      && !sameChunkTiming(timelines![i]!, reference));
+    if (misaligned) {
+      throw new Error(`cannot publish a media timeline: video track ${misaligned.meta.name} is chunked`
+        + ` differently from ${fixture.tracks[timelineVideo]!.meta.name}`);
+    }
+  }
 
   // An origin is only usable if the decode times it produces still FIT the
   // fixture's tfdt fields. Rebasing one group proves that for the whole run's

@@ -204,6 +204,16 @@ describe('media timeline and per-chunk group publication', () => {
     expect(recorded.opens).toHaveLength(0);
   });
 
+  it('refuses a timeline over video tracks with different chunking before publishing anything', async () => {
+    const recorded = connection();
+    const video = timedFixture().tracks[0]!;
+    const finer = { ...video, meta: { ...video.meta, name: 'video-fine' },
+      chunks: [0, 45000, 90000, 135000].map((bmdt) => buildChunk({ bmdt, samples: [{ duration: 45000, size: 8, flags: SYNC_FLAGS }], mdat: new Uint8Array(8) })) };
+    await expect(publishFixture(recorded.conn, fixture([video, finer]), { loops: 2, paceByMediaTime: true, timelineWindowMs: 60_000 }))
+      .rejects.toThrow(/video-fine is chunked differently/);
+    expect(recorded.opens).toHaveLength(0);
+  });
+
   it('refuses a timeline for a fixture without video before publishing anything', async () => {
     const recorded = connection();
     const audio = timedFixture().tracks[1]!;
