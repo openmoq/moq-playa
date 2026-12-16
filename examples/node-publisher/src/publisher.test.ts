@@ -180,6 +180,20 @@ describe('media timeline and per-chunk group publication', () => {
     expect(entriesOf(last.payload).map(([pts]) => pts)).toEqual([0, ms]);
   });
 
+  it.each([
+    ['msf-00', [1, 102, 267, 283, 401, 502, 667, 683]],
+    ['cmsf-01', [0, 101, 266, 282, 400, 501, 666, 682]],
+  ] as const)('writes the %s PTS of the first sample with composition offsets and B-frames', async (catalogFormat, expected) => {
+    const video = timedFixture().tracks[0]!;
+    const offsets = [[45, 0, 0], [135, 0, 0], [6000, -3000, 0], [-1550, 0, 0]];
+    const f = fixture([{ ...video, chunks: offsets.map((ctos, i) => buildChunk({
+      bmdt: i * 9000, samples: ctos.map((cto) => ({ duration: 3000, size: 8, flags: SYNC_FLAGS, cto })), mdat: new Uint8Array(24),
+    })) }]);
+    const recorded = await publishPaced(f, { loops: 2, catalogFormat, timelineWindowMs: 60_000 });
+    const last = recorded.sent.filter((s) => s.alias === VIDEO_ONLY_TIMELINE).at(-1)!;
+    expect(entriesOf(last.payload).map(([pts]) => pts)).toEqual(expected);
+  });
+
   it('sends each chunk as its own group with group-per-chunk', async () => {
     const recorded = await publishPaced(timedFixture(), { loops: 2, startLoop: 1, groupPerChunk: true, timelineWindowMs: 60_000 });
     expect(locations(recorded.sent, VIDEO)).toEqual([[2n, 0n], [3n, 0n], [4n, 0n], [5n, 0n]]);

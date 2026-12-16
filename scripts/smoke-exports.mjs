@@ -201,7 +201,6 @@ testImport('parseCatalog',       `import { parseCatalog } from '@openmoq/msf'; i
 testImport('PlaybackPipeline',   `import { PlaybackPipeline } from '@openmoq/playback'; if (!PlaybackPipeline) throw 1;`);
 testImport('parseLocHeaders',    `import { parseLocHeaders } from '@openmoq/loc'; if (!parseLocHeaders) throw 1;`);
 testImport('LocmafTrackDecoder', `import { LocmafTrackDecoder, deserializeLocmafObject, LOCMAF_VERSION } from '@openmoq/locmaf'; if (typeof LocmafTrackDecoder !== 'function' || typeof deserializeLocmafObject !== 'function') throw 1; if (LOCMAF_VERSION !== '0.3') throw 1;`);
-testImport('readFirstSamplePresentationTime', `import { readFirstSamplePresentationTime } from '@openmoq/browser'; if (typeof readFirstSamplePresentationTime !== 'function') throw 1; if (readFirstSamplePresentationTime(new Uint8Array(0)) !== null) throw 1;`);
 
 // ── Trace recorder exports (docs/playout-trace.md) ───────────────
 

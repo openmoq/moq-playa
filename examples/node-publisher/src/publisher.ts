@@ -11,12 +11,11 @@ import { publicationState } from '../../shared/publication-state.js';
  * demo); the smoke uses 0 (as fast as possible).
  */
 import { buildCatalog, CATALOG_TRACK_NAME } from '@openmoq/msf';
-import { LOCMAF_VERSION } from '@openmoq/locmaf';
+import { LOCMAF_VERSION, parseCmafChunk, parseLocmafTrackContext, type LocmafTrackContext } from '@openmoq/locmaf';
 import type { MoqtConnection } from '@openmoq/webtransport';
 import type { LoadedFixture, LoadedTrack } from './fixture.js';
 import { TrackObjectSource, type MediaPackaging } from './track-packager.js';
 import { analyzeCmafTimeline, firstFragmentBmd, type CmafTimeline } from './cmaf-loop-rebase.js';
-import { readFirstSamplePresentationTime } from '@openmoq/browser';
 
 export type { MediaPackaging } from './track-packager.js';
 
@@ -116,15 +115,17 @@ function timelinePublisher(
   conn: MoqtConnection,
   alias: bigint,
   windowMs: number,
-  timescale: number,
+  context: LocmafTrackContext,
   catalogFormat: CatalogFormat,
 ): OnObjectSent {
   const entries: [number, [number, number], number][] = [];
   return async ({ groupId, objectId, endOfGroup, payload }) => {
-    const pts = readFirstSamplePresentationTime(payload);
-    if (pts === null) throw new Error(`no first-sample presentation time in group ${groupId} object ${objectId}`);
+    const parsed = parseCmafChunk(payload, context);
+    const cto = parsed.fits ? parsed.effective.compositionTimeOffsets[0] : undefined;
+    if (!parsed.fits || cto === undefined) throw new Error(`no first-sample presentation time in group ${groupId} object ${objectId}`);
+    const pts = parsed.effective.baseMediaDecodeTime + BigInt(cto);
     // MSF-00 section 7.1 rounds the first sample's PTS to ms; MSF-01 section 7.1.1 floors it.
-    const exactMs = Number(pts) * 1000 / timescale;
+    const exactMs = Number(pts) * 1000 / context.timescale;
     const ptsMs = catalogFormat === 'msf-00' ? Math.round(exactMs) : Math.floor(exactMs);
     entries.push([ptsMs, [Number(groupId), Number(objectId)], Date.now()]);
     while (ptsMs - entries[0]![0] > windowMs) entries.shift();
@@ -429,7 +430,8 @@ export async function publishFixture(
   if (timelineWindowMs !== undefined) {
     const timelineAlias = alias++;
     await establishTrack(conn, ns, TIMELINE_TRACK_NAME, timelineAlias);
-    onVideoSent = timelinePublisher(conn, timelineAlias, timelineWindowMs, timelines![timelineVideo]!.timescale, catalogFormat);
+    onVideoSent = timelinePublisher(conn, timelineAlias, timelineWindowMs,
+      parseLocmafTrackContext(fixture.tracks[timelineVideo]!.initData), catalogFormat);
     log(`timeline track established: ${timelineWindowMs} ms window over ${fixture.tracks[timelineVideo]!.meta.name}`);
   }
 

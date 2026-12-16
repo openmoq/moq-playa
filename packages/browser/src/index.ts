@@ -25,4 +25,3 @@ export { createWebTransport } from './webtransport-factory.js';
 export type { WebTransportFactoryOptions } from './webtransport-factory.js';
 export { detectStrategy } from './detect.js';
 export type { DecoderStrategy } from './detect.js';
-export { readFirstSamplePresentationTime } from './mp4-box.js';
