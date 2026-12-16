@@ -161,6 +161,10 @@ per track, under `RELAY_HISTORY_OBJECTS=2048`. A 360p chunk at 800 kbit/s is abo
 100 KB, so 600 of them take about 60 MB, under `RELAY_HISTORY_BYTES=134217728`
 (128 MiB). With 500 ms chunks the same limits keep only 5 minutes.
 
+Restart the relay together with the publisher, or pass `--start-loop N` with N past
+the last published loop: a new run reuses Group IDs, and the relay treats a timeline
+Object that differs from its cached one as malformed.
+
 ```bash
 pnpm --filter @moqt/example-node-publisher prepare-fixture /path/to/source.mp4 fixtures/live-seek 120 1000
 node -e 'const fs = require("fs"), f = "examples/node-publisher/fixtures/live-seek/manifest.json", m = JSON.parse(fs.readFileSync(f));
