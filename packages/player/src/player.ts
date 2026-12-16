@@ -6223,7 +6223,9 @@ export class MoqtPlayer {
   }
 
   /**
-   * Send REQUEST_UPDATE with FORWARD parameter to all active subscriptions.
+   * Send REQUEST_UPDATE with FORWARD parameter to all active subscriptions
+   * except the media timeline, which stays forwarded so that `duration`
+   * keeps following the live edge while paused.
    *
    * Each call is independent — a failure on one subscription must not
    * prevent the update from being sent to others. Errors are surfaced
@@ -6236,7 +6238,8 @@ export class MoqtPlayer {
    */
   private sendForwardUpdate(forward: 0 | 1): void {
     if (!this.connection) return;
-    for (const [requestId] of this.activeSubscriptions) {
+    for (const [requestId, sub] of this.activeSubscriptions) {
+      if (sub.mediaType === 'mediatimeline') continue;
       this.connection.requestUpdate(varint(requestId), { forward }).catch((err: unknown) => {
         const cause = err instanceof Error ? err : new Error(String(err));
         this.log.warn('REQUEST_UPDATE forward:%d failed for reqId=%s: %s', forward, requestId, cause.message);

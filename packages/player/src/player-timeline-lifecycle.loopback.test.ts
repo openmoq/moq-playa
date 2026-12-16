@@ -121,6 +121,19 @@ describe('timeline and close ownership', () => {
     } finally { await f.server.closeSubgroup(stream); await f.destroy(); }
   });
 
+  it.each([16, 18, 22] as const)('pause keeps the media timeline forwarded, so duration follows new entries (draft %i)', async draft => {
+    const f = await fixture(draft), duration = vi.fn(); f.player.on('duration_changed', duration);
+    try {
+      f.player.pause(); await flush(64);
+      const timeline = read(f.player, 'timelineRequestId');
+      expect(f.update).toHaveBeenCalledWith(expect.anything(), { forward: 0 });
+      expect(f.update.mock.calls.map(([id]) => BigInt(id as bigint))).not.toContain(timeline);
+      await f.sendTimeline();
+      expect(f.player.duration).toBe(5000);
+      expect(duration).toHaveBeenCalledWith(expect.objectContaining({ durationMs: 5000 }));
+    } finally { await f.destroy(); }
+  });
+
   it('control: an ordinary timeline update still publishes and updates duration', async () => {
     const f = await fixture(18), updated = vi.fn(); f.player.on('timeline_updated', updated);
     try { await f.sendTimeline(); expect(updated).toHaveBeenCalledOnce(); expect(f.player.duration).toBe(5000); }
