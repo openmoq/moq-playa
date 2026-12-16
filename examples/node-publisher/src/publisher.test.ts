@@ -128,6 +128,7 @@ describe('media timeline and per-chunk group publication', () => {
   const VIDEO = 11n;
   const AUDIO = 12n;
   const TIMELINE = 13n;
+  const VIDEO_ONLY_TIMELINE = 12n;
   type Entry = [number, [number, number], number];
   const entriesOf = (payload: Uint8Array) => JSON.parse(new TextDecoder().decode(payload)) as Entry[];
   const locations = (sent: ReturnType<typeof connection>['sent'], alias: bigint) =>
@@ -175,7 +176,7 @@ describe('media timeline and per-chunk group publication', () => {
       bmdt, samples: [{ duration: 6000, size: 8, flags: SYNC_FLAGS }], mdat: new Uint8Array(8),
     })) }]);
     const recorded = await publishPaced(f, { loops: 1, catalogFormat, timelineWindowMs: 60_000 });
-    const last = recorded.sent.filter((s) => s.alias === 12n).at(-1)!;
+    const last = recorded.sent.filter((s) => s.alias === VIDEO_ONLY_TIMELINE).at(-1)!;
     expect(entriesOf(last.payload).map(([pts]) => pts)).toEqual([0, ms]);
   });
 
