@@ -3103,7 +3103,7 @@ export class MoqtPlayer {
    */
   get seekableStart(): number | undefined {
     const context = this.getSeekContext();
-    if (!('roles' in context)) return undefined;
+    if ('error' in context) return undefined;
     return Math.max(...[...context.roles.values()].map(({ timeline }) => timeline.entries[0]!.mediaPts));
   }
 

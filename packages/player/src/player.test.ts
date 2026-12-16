@@ -8647,11 +8647,18 @@ describe('MoqtPlayer', () => {
       await player.destroy();
     });
 
-    it('seekableStart is undefined without timeline entries', async () => {
+    it('seekableStart is undefined without timeline entries, and the oldest entry once they arrive', async () => {
       const adapter = createMockAdapter();
       const player = await loadVodPlayer(adapter);
       await sendVodCatalog(adapter, VOD_CATALOG_FULL_COVERAGE_JSON);
       expect(player.seekableStart).toBeUndefined();
+      const timelineReqId = await (adapter.subscribe as any).mock.results[3]?.value;
+      adapter._triggerObject(10n, { publisherPriority: 128,
+        kind: 'data', trackAlias: timelineReqId, groupId: varint(0), subgroupId: varint(0), objectId: varint(0),
+        payload: new TextEncoder().encode(TIMELINE_PAYLOAD),
+      } as MoqtObject);
+      await new Promise(r => setTimeout(r, 10));
+      expect(player.seekableStart).toBe(0);
       await player.destroy();
     });
 
@@ -8669,7 +8676,7 @@ describe('MoqtPlayer', () => {
       await player.destroy();
     });
 
-    it('seekableStart is undefined whenever seekable is false', async () => {
+    it('seekableStart is undefined whenever seekable is false, and defined once a catalog update makes it true', async () => {
       const adapter = createMockAdapter();
       const player = await loadVodPlayer(adapter);
       await sendVodCatalog(adapter);                                 // depends: ['video'] only, audio selected
@@ -8681,6 +8688,14 @@ describe('MoqtPlayer', () => {
       await new Promise(r => setTimeout(r, 10));
       expect(player.seekable).toBe(false);
       expect(player.seekableStart).toBeUndefined();
+      const catalogReqId = await (adapter.subscribe as any).mock.results[0]?.value;
+      adapter._triggerObject(0n, { publisherPriority: 128,
+        kind: 'data', trackAlias: catalogReqId, groupId: varint(1), subgroupId: varint(0), objectId: varint(0),
+        payload: new TextEncoder().encode(VOD_CATALOG_FULL_COVERAGE_JSON),
+      } as MoqtObject);
+      await new Promise(r => setTimeout(r, 10));
+      expect(player.seekable).toBe(true);
+      expect(player.seekableStart).toBe(0);
       await player.destroy();
     });
 
