@@ -3289,15 +3289,17 @@ export class MseMediaSource implements MediaSourceLike {
     // Video already buffered ahead could absorb the target append without changing any range,
     // leaving nothing to attribute it by.
     if (!old) return null;
-    if (ranges!.some(range => range[0] > old[1])) {
+    const ahead = ranges!.filter(range => range[0] > old[1]);
+    if (ahead.length > 0) {
       // A stranded playhead needs no attribution: the stranded-gap path lands on
       // the first range both tracks play from, whichever rung supplied it. Refusing
       // here would keep the rendition that left the fragments for as long as the
       // playhead stays stranded. The same holds for a playhead stalled on a
-      // fragment too short to play: the jumps that leave it land past such
-      // fragments, so only a new rendition supplies a landing. The handle
-      // authorizes no crossing.
-      if (!this.playheadStranded() && !this.playheadOnUnplayableFragment()) return null;
+      // fragment too short to play, or stalled with only such fragments ahead:
+      // the jumps that leave it land past such fragments, so only a new rendition
+      // supplies a landing. The handle authorizes no crossing.
+      if (!this.playheadStranded() && !this.playheadOnUnplayableFragment()
+          && !this.playheadStalledBeforeOnlyFragments(ahead)) return null;
       this.revokeSwitchRecovery();
       return { activate: () => {}, revoke: () => {} };
     }
@@ -3363,6 +3365,21 @@ export class MseMediaSource implements MediaSourceLike {
       }
       return false;
     } catch { return false; }
+  }
+
+  /**
+   * A detected stall, the element unable to play, and every video range ahead of
+   * the playhead's range shorter than GAP_EDGE_WINDOW_SEC. Seen when a relay
+   * drops the late tail of each old-rendition group and keeps its first frames:
+   * the playhead stops at the end of real media with only those heads ahead.
+   */
+  private playheadStalledBeforeOnlyFragments(ahead: readonly (readonly [number, number])[]): boolean {
+    if (!this.stallDetected || ahead.length === 0) return false;
+    try {
+      const v = this.video;
+      if (!Number.isFinite(v.currentTime) || v.ended || (v.readyState !== 1 && v.readyState !== 2)) return false;
+    } catch { return false; }
+    return ahead.every(([start, end]) => end - start < MseMediaSource.GAP_EDGE_WINDOW_SEC);
   }
 
   /** Ends the outstanding reservation, or only `record` when given. Nothing is crossed afterwards. */

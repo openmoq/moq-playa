@@ -208,9 +208,33 @@ describe('a reservation is not permission', () => {
       f.video.readyState = 4;
       expect(f.reserve(), 'ready to play').toBeNull();
       f.video.readyState = 2;
-      const playable: [number, number][] = [[0, 3], [5, 5.5], [6, 6.07]];
+      // With a playable range ahead too, so only the fragment rule could serve it.
+      const playable: [number, number][] = [[0, 3], [5, 5.5], [6, 6.6]];
       f.ranges(playable, playable);
       expect(f.reserve(), 'a fragment of 0.5 s or more is playable').toBeNull();
+    } finally { f.adapter.destroy(); }
+  });
+
+  it('serves a playhead stalled with only fragments too short to play ahead', async () => {
+    const f = await ready();
+    try {
+      // Measured shape: the playhead stopped at the end of a long range, and the
+      // old rendition left only 1-4 frame group heads ahead of it.
+      const fragments: [number, number][] = [[0, 9.6], [10, 10.07], [11, 11.23]];
+      f.ranges(fragments, fragments);
+      f.video.advancePlayback(9.59); f.video.readyState = 2;
+      expect(f.reserve(), 'no stall detected yet').toBeNull();
+      (f.adapter as any).handleWaiting(); await vi.advanceTimersByTimeAsync(1000);
+      const handle = f.reserve();
+      expect(handle, 'stalled with only fragments ahead').not.toBeNull();
+      handle!.activate();
+      expect((f.adapter as any).switchRecovery, 'no reservation is installed').toBeNull();
+      f.video.readyState = 4;
+      expect(f.reserve(), 'ready to play').toBeNull();
+      f.video.readyState = 2;
+      const playable: [number, number][] = [[0, 9.6], [10, 10.07], [11, 11.5]];
+      f.ranges(playable, playable);
+      expect(f.reserve(), 'a range of 0.5 s or more ahead is video ahead').toBeNull();
     } finally { f.adapter.destroy(); }
   });
 
