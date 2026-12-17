@@ -3713,6 +3713,88 @@ describe('buffered-hole gap-jump', () => {
         expect(video.seekCount).toBe(0);
     });
 
+    describe('a playhead inside an unrecognised hole', () => {
+        const shallow: [number, number][] = [[20, 30.75], [32.085, 59.4]];
+        function entered(ranges = shallow, ct = 30.822, readyState = 2, gapJumpMs = 2_000) {
+            const f = gapSetup({ ranges, ct, gapJumpMs });
+            f.video.readyState = readyState;
+            const verify = (time: number, count = 0) => {
+                f.check(time);
+                expect(f.video.seekCount).toBe(0);
+                expect(f.jumps).toEqual([]);
+                expect(f.errors.map(e => e.name)).toEqual(count ? ['MediaGapUnrecoverableError'] : []);
+            };
+            return { ...f, verify };
+        }
+
+        it.each([
+            [shallow, 30.822, 2, false],
+            [[[24, 34.25], [35.093, 37]], 34.821, 2, false],
+            [[[33, 34], [44, 45]], 36.978, 2, true],
+            [shallow, 30.822, 1, false],
+        ] as [[number, number][], number, number, boolean][])(
+            'warns once and escalates once at ten seconds for %j at %s with readiness %s',
+            (ranges, ct, readiness, wide) => {
+                const { verify } = entered(ranges, ct, readiness);
+                const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+                try {
+                    for (let t = 0; t <= 9_000; t += 1_000) verify(t);
+                    verify(9_999);
+                    expect(warn).toHaveBeenCalledTimes(1);
+                    if (wide) expect(warn.mock.calls[0]![0]).toContain('gap-too-wide');
+                    else expect(warn.mock.calls[0]![0]).not.toContain('exceeds');
+                    verify(10_000, 1);
+                    verify(25_000, 1);
+                    expect(warn).toHaveBeenCalledTimes(1);
+                } finally { warn.mockRestore(); }
+            },
+        );
+
+        it.each([0, 3, 4])('ignores readiness %s', readiness => {
+            const { verify } = entered(shallow, 30.822, readiness);
+            verify(0); verify(15_000);
+        });
+
+        it.each([
+            ['no successor', [[20, 30.75]], 2_000],
+            ['no predecessor', [[32.085, 59.4]], 2_000],
+            ['disabled detection', shallow, 0],
+            ['a five millisecond hole', [[20, 30.82], [30.825, 59.4]], 2_000],
+        ] as [string, [number, number][], number][])('ignores %s', (_, ranges, wait) => {
+            const { verify } = entered(ranges, 30.822, 2, wait);
+            verify(0); verify(15_000);
+        });
+
+        it.each([32.085 + 0.01, 40])('requires a landing before finite duration %s', duration => {
+            const { video, verify } = entered();
+            Object.assign(video, { duration });
+            verify(0); verify(15_000, duration === 40 ? 1 : 0);
+        });
+
+        it.each(['paused', 'seeking', 'error', 'withdrawn intent'] as const)(
+            'starts a full wait after clearing %s', veto => {
+                const { adapter, video, verify } = entered();
+                const set = (active: boolean) => {
+                    if (veto === 'withdrawn intent') adapter.setPlaybackIntent(!active);
+                    else if (veto === 'error') video.error = active ? { code: 3, message: 'decode' } : null;
+                    else video[veto] = active;
+                };
+                verify(0); verify(4_000);
+                set(true); verify(5_000); verify(10_000);
+                set(false); verify(11_000); verify(20_999); verify(21_000, 1);
+            },
+        );
+
+        it.each(['fill', 'drift'])('retires the old wait on %s', change => {
+            const { video, verify } = entered();
+            verify(0); verify(8_000);
+            video.buffered = makeTimeRanges(change === 'fill' ? [[20, 59.4]] : [[20, 30.75], [32.285, 59.4]]);
+            verify(9_000); verify(10_000); verify(18_999);
+            verify(19_000, change === 'fill' ? 0 : 1);
+            verify(20_000, change === 'fill' ? 0 : 1);
+        });
+    });
+
     it('wide hole: no jump, one gap-too-wide warn, exactly one MediaGapUnrecoverableError after 10s', () => {
         const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
         const { video, errors, check } = gapSetup({ ranges: [[5, 19.27], [21.29, 25]] }); // hole 2.02

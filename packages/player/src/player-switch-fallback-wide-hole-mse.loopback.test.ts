@@ -324,6 +324,22 @@ async function playOldPartial(f: F) {
   expect(f.rangesOf('audio')).toEqual([[0, 4.5]]);
   return 3n;
 }
+
+async function enterSharedHole(f: F) {
+  Object.assign(f.video, { duration: Infinity, ended: false });
+  const fatal: number[] = [];
+  f.player.on('error', event => { if (event.error.severity === 'fatal') fatal.push(event.error.code); });
+  const n = await playOldPartial(f);
+  await f.pub.publishGroup('video', n + 2n);
+  await f.pub.publishGroup('audio', n + 2n);
+  await f.advance(3_000);
+  expect(f.rangesOf('video')).toEqual([[0, 3.5], [6, 7.5]]);
+  expect(f.rangesOf('audio')).toEqual([[0, 4.5], [6, 7.5]]);
+  expect(f.elementRanges()).toEqual([[0, 3.5], [6, 7.5]]);
+  f.stallAt(4.2);
+  return fatal;
+}
+
 const OLD_END = 3.5, TARGET_START = 6, FATAL_AFTER_MS = 10_000;
 
 /** Let the element sit at the end of the old range for `ms`, one watchdog second at a time. */
@@ -542,6 +558,18 @@ describe.each([18, 22] as const)('wide hole after a failed MSE switch history re
     } finally { await f.destroy(); }
   });
 
+  it.each([true, false])('an entered hole crosses only with recovery capability (%s)', async recovery => {
+    const f = await fixture(draft, { controlledClock: true });
+    if (!recovery) Object.defineProperty(f.adapter, 'tryRecoverBufferedGap', { value: undefined });
+    try {
+      const fatal = await enterSharedHole(f);
+      await sit(f, FATAL_AFTER_MS + 4_000);
+      expect(f.video.seekCount).toBe(recovery ? 1 : 0);
+      expect(f.video.currentTime).toBeCloseTo(recovery ? 6.01 : 4.2, 5);
+      expect(fatal).toEqual(recovery ? [] : [4356]);
+    } finally { await f.destroy(); }
+  });
+
   it.each([true, false])('control: an unexplained wide hole crosses only with recovery capability (%s)', async recovery => {
     const f = await fixture(draft, { controlledClock: true });
     if (!recovery) Object.defineProperty(f.adapter, 'tryRecoverBufferedGap', { value: undefined });
@@ -692,6 +720,28 @@ describe.each([18, 22] as const)('throwing recovery d%s', draft => {
 });
 
 describe.each([18, 22] as const)('gap recovery ownership, draft %s', draft => {
+  it('refuses recovery inside a hole while a video switch is pending at the bound', async () => {
+    const f = await fixture(draft, { controlledClock: true });
+    try {
+      const fatal = await enterSharedHole(f);
+      await sit(f, 9_000);
+      expect(fatal).toEqual([]);
+      void f.player.selectVideoTrack('nextVideo').catch(() => {});
+      await settle();
+      expect(f.requests.at(-1)?.name).toBe('nextVideo');
+      const report = f.adapter.onError!;
+      let atBound: string[] | undefined;
+      f.adapter.onError = error => {
+        atBound = f.events.slice();
+        report(error);
+      };
+      await sit(f, 2_000);
+      expect(atBound ?? f.events).toEqual([expect.stringMatching(/^quality_switching@/)]);
+      expect(f.video.seekCount).toBe(0);
+      expect(fatal).toEqual([4356]);
+    } finally { await f.destroy(); }
+  });
+
   it('does not cross while a video switch is pending at the bound', async () => {
     const f = await fixture(draft, { controlledClock: true });
     try {

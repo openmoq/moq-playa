@@ -3421,11 +3421,11 @@ export class MseMediaSource implements MediaSourceLike {
   }
 
   /**
-   * Detect a playhead frozen at a buffered hole and, after a bounded wait,
-   * seek just past it. Wider holes require switch recovery or player permission;
-   * if one persists GAP_WIDE_HOLE_FATAL_MS it escalates exactly once via
-   * onError with name 'MediaGapUnrecoverableError' (the same name-based
-   * fatal channel as the wedge ladder's final rung — the app rebuilds).
+   * Detect a playhead frozen at a buffered hole. Only recognised shapes
+   * permit an automatic jump. An unrecognised hole the playhead has entered
+   * requires player permission at any width. Like an unowned wide hole,
+   * it escalates once via MediaGapUnrecoverableError after GAP_WIDE_HOLE_FATAL_MS
+   * at the first eligible idle check.
    *
    * Commit-before-publish discipline throughout: state is finalized before
    * any callback runs, so throwing or re-entrant listeners cannot skip the
@@ -3549,6 +3549,16 @@ export class MseMediaSource implements MediaSourceLike {
     // video-only exception below also checks both native SourceBuffers.
     const tol = MseMediaSource.GAP_IDENTITY_TOLERANCE_SEC;
     let kind: 'combined' | 'video' = 'combined';
+    const adjacent = (ranges: TimeRanges) => {
+      for (let i = 0; i + 1 < ranges.length; i++) {
+        const begin = ranges.start(i), end = ranges.end(i);
+        const start = ranges.start(i + 1), tail = ranges.end(i + 1);
+        if (![begin, end, start, tail].every(Number.isFinite)
+            || begin >= end || start >= tail) return null;
+        if (end < ct && ct < start) return { begin, end, start, tail };
+      }
+      return null;
+    };
     // Recognize only the immediately crossed combined gap. Its width is
     // judged below exactly as at an edge: a narrow one is jumped after the
     // wait; a wide one is warned about and escalated, never skipped here.
@@ -3557,16 +3567,6 @@ export class MseMediaSource implements MediaSourceLike {
       try {
         if (!source || source.readyState === 'closed' || !videoBuffer || !audioBuffer
             || v.ended || (v.readyState !== 1 && v.readyState !== 2)) return null;
-        const adjacent = (ranges: TimeRanges) => {
-          for (let i = 0; i + 1 < ranges.length; i++) {
-            const begin = ranges.start(i), end = ranges.end(i);
-            const start = ranges.start(i + 1), tail = ranges.end(i + 1);
-            if (![begin, end, start, tail].every(Number.isFinite)
-                || begin >= end || start >= tail) return null;
-            if (end < ct && ct < start) return { begin, end, start, tail };
-          }
-          return null;
-        };
         // Each SourceBuffer must hold the combined gap's edge in one range and
         // the landing in the very next one. A track whose range runs past the
         // playhead (video buffered beyond an audio-only shortfall) qualifies:
@@ -3596,6 +3596,16 @@ export class MseMediaSource implements MediaSourceLike {
             || Math.abs(Math.min(vr.tail, ar.tail) - combined.tail) > tol) return null;
         return combined;
       } catch { return null; } // Detached or unreadable coverage grants no authority.
+    };
+    const readEnteredGap = () => {
+      try {
+        if (v.ended || (v.readyState !== 1 && v.readyState !== 2) || !Number.isFinite(ct)) return null;
+        const gap = adjacent(v.buffered);
+        if (!gap || gap.start - gap.end <= tol) return null;
+        const landing = gap.start + Math.min(0.01, (gap.tail - gap.start) / 2);
+        const duration = v.duration;
+        return Number.isFinite(duration) && duration <= landing ? null : gap;
+      } catch { return null; }
     };
     let crossed = false;
     if (curEnd === null) {
@@ -3627,6 +3637,15 @@ export class MseMediaSource implements MediaSourceLike {
         }
       } catch { /* Detached/evicted ranges cannot establish a recovery target. */ }
     }
+    // An unrecognised hole can still strand the playhead at any depth.
+    let entered = false;
+    if (curEnd === null) {
+      const gap = readEnteredGap();
+      if (gap) {
+        curEnd = gap.end; nextStart = gap.start; nextEnd = gap.tail;
+        entered = true;
+      }
+    }
     const holeSec = curEnd !== null && nextStart !== null ? nextStart - curEnd : 0;
     const atHole = curEnd !== null && nextStart !== null
       && (kind === 'video' || curEnd - ct < MseMediaSource.GAP_EDGE_WINDOW_SEC)
@@ -3657,36 +3676,46 @@ export class MseMediaSource implements MediaSourceLike {
     }
     if (c.spent && !recovery) return;
 
-    // Unjumpable width: warn once; escalate once if it persists.
-    // Strictly the advertised bound; 1e-9 guards float subtraction noise
-    // only — the 10ms identity tolerance must never widen the policy.
-    const wide = holeSec > MseMediaSource.GAP_JUMP_MAX_HOLE_SEC + 1e-9;
+    // Wide means the adapter cannot skip the hole on its own authority.
+    // Guard only against subtraction noise, never widen the bound by the identity tolerance.
+    const exceedsBound = holeSec > MseMediaSource.GAP_JUMP_MAX_HOLE_SEC + 1e-9;
+    const wide = entered || exceedsBound;
+    const covered = (landing: number) => [this.videoBuffer, ...(this.audioBuffer ? [this.audioBuffer] : [])].every(buffer =>
+      this.nativeRanges(buffer)?.some(([start, end]) => start <= landing && landing < end));
     if (recovery) {
       const receiving = (['video', 'audio'] as const).some(role => this.currentReceivingGroups(role).some(group => {
         const floor = c.floors.get(`${role}:${group.trackIdentity}`);
         return floor === undefined || group.groupId <= floor;
       }));
       const landing = nextStart! + Math.min(0.01, ((nextEnd ?? nextStart!) - nextStart!) / 2);
-      const covered = [this.videoBuffer, ...(this.audioBuffer ? [this.audioBuffer] : [])].every(buffer =>
-        this.nativeRanges(buffer)?.some(([start, end]) => start <= landing && landing < end));
-      // A reservation vetoes recovery only for a gap it could authorize; a
-      // crossed gap never borrows it, so it cannot hold that gap's recovery.
-      if (receiving || !covered || (this.switchRecovery && !crossed) || this.hasPendingNativeWork()
+      if (receiving || !covered(landing) || (this.switchRecovery && !crossed && !entered) || this.hasPendingNativeWork()
           || this.destroyed || generation !== this.bufferGen || this.gapCandidate !== c
           || !this.playbackIntent || v.paused || v.seeking || v.error !== null
           || this.seekResource && !this.seekResource.released) return;
     }
-    // A crossed wide gap never borrows the switch allowance: it is only
-    // reported, and escalated if it persists, so the player can recover.
-    if (wide && !recovery && (crossed || !this.switchRecoveryCovers(curEnd!, nextStart!))) {
+    // Neither crossed nor entered holes can borrow a switch reservation.
+    if (wide && !recovery && (crossed || entered || !this.switchRecoveryCovers(curEnd!, nextStart!))) {
       if (!c.wideWarned) {
         c.wideWarned = true;
-        this.logWarn(
-          `[MSE] gap-too-wide: ${holeSec.toFixed(2)}s buffered hole at t=${ct.toFixed(2)}s `
-          + `exceeds the ${MseMediaSource.GAP_JUMP_MAX_HOLE_SEC}s jump bound — not skipping`,
-        );
+        this.logWarn(exceedsBound
+          ? `[MSE] gap-too-wide: ${holeSec.toFixed(2)}s buffered hole at t=${ct.toFixed(2)}s `
+            + `exceeds the ${MseMediaSource.GAP_JUMP_MAX_HOLE_SEC}s jump bound — not skipping`
+          : `[MSE] entered ${holeSec.toFixed(2)}s buffered hole at t=${ct.toFixed(2)}s — not skipping`);
       }
       if (nowMs - c.armedAtMs >= MseMediaSource.GAP_WIDE_HOLE_FATAL_MS) {
+        // Recognition and warning can re-enter before we publish the error.
+        if (entered) {
+          try {
+            const pending = this.hasPendingNativeWork();
+            if (v.paused || v.seeking || v.ended || v.error !== null || v.currentTime !== ct
+                || (v.readyState !== 1 && v.readyState !== 2)
+                || this.destroyed || this.bufferGen !== generation || !this.playTriggered || !this.playbackIntent) {
+              if (this.gapCandidate === c) this.disarmGap();
+              return;
+            }
+            if (pending || this.gapCandidate !== c || c.spent) return;
+          } catch { return; }
+        }
         c.spent = true;                                    // committed BEFORE publish
         const err = new Error(
           `[MSE] unrecoverable buffered hole (${holeSec.toFixed(2)}s) at `
@@ -3733,26 +3762,29 @@ export class MseMediaSource implements MediaSourceLike {
     };
     const stallDur = nowMs - (this.stallStartTime ?? c.armedAtMs);
 
-    if (crossed) {
+    if (crossed || entered) {
       // Native getters may re-enter. Re-read coverage after reporting ranges,
-      // then check attachment, accepted work and intent before committing.
-      const fresh = readCrossedGap();
+      // then validate ownership and intent before committing.
+      const fresh = entered ? readEnteredGap() : readCrossedGap();
       let nativeCurrent = false;
       try {
-        // Quality may be unsupported: attachment ownership is an independent
-        // requirement, using the same selected-attachment semantics as quality.
-        const attached = this.selectedAttachment === 'src-object'
+        // Entered holes need fresh coverage and an idle source before checking attachment.
+        const hasCoverage = !entered || covered(to);
+        const pending = entered && this.hasPendingNativeWork();
+        // Entered recovery must validate attachment after all other native state reads.
+        const attachedNow = () => this.selectedAttachment === 'src-object'
           ? v.srcObject === source
           : v.srcObject == null && v.src === this.objectUrl
             && (!v.currentSrc || v.currentSrc === this.objectUrl);
+        const attached = entered || attachedNow();
         const duration = v.duration;
-        nativeCurrent = attached && source!.readyState !== 'closed'
+        nativeCurrent = hasCoverage && !pending && attached && source!.readyState !== 'closed'
           && (v.readyState === 1 || v.readyState === 2)
           && (duration === Infinity || Number.isFinite(duration) && to < duration)
           && Array.from(source!.sourceBuffers).includes(videoBuffer!)
           && Array.from(source!.sourceBuffers).includes(audioBuffer!)
           && v.currentTime === ct && !v.paused && !v.seeking && !v.ended && v.error === null
-          && !this.hasPendingNativeWork();
+          && (entered ? attachedNow() : !this.hasPendingNativeWork());
       } catch { /* A failed native read grants no positioning authority. */ }
       // Check adapter-owned identities AFTER the native getters: cancellation
       // followed by restoration must not resurrect the captured candidate c.
@@ -3767,7 +3799,7 @@ export class MseMediaSource implements MediaSourceLike {
     }
 
     // Range and native work reads may re-enter. Check ownership after both.
-    if (!crossed) {
+    if (!crossed && !entered) {
       const pendingWork = this.hasPendingNativeWork();
       if (this.destroyed || generation !== this.bufferGen || !this.playTriggered
           || !this.playbackIntent || this.gapCandidate !== c || v.paused || v.error !== null

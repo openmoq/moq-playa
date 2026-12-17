@@ -392,6 +392,27 @@ it('an armed wide switch hole remains ineligible after crossing both track edges
   } finally { f.adapter.destroy(); }
 });
 
+it('an entered gap matching an armed reservation waits for player permission', async () => {
+  const f = await ready();
+  try {
+    Object.assign(f.video, { duration: Infinity, ended: false });
+    await f.armed(); f.ranges(HOLE, [[0, 3.6], [4.2, 4.6], [5.5, 9]]);
+    const escalations: string[] = [], recovered: boolean[] = [];
+    f.adapter.onError = error => {
+      escalations.push(error.name);
+      recovered.push(f.adapter.tryRecoverBufferedGap(error));
+    };
+    await f.stall(3.55, 9000);
+    uncrossed(f, 3.55); expect(escalations).toEqual([]);
+    await f.stall(3.55, 3000);
+    expect(escalations).toEqual(['MediaGapUnrecoverableError']);
+    expect(recovered).toEqual([true]);
+    expect(f.video.seekCount).toBe(1);
+    expect(f.jumps).toHaveLength(1);
+    expect(f.video.currentTime).toBeCloseTo(6.01, 5);
+  } finally { f.adapter.destroy(); }
+});
+
 // A short audio hole at the switch moves the element's gap edge earlier than
 // the reserved video edge, and the playhead stops just inside that gap. The
 // reservation cannot authorize it (its edge differs, and a crossed gap never

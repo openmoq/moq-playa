@@ -401,14 +401,228 @@ it.each(['both-track', 'audio-shortfall'] as const)('a crossed wide %s gap escal
   } finally { await f.close(); }
 });
 
-it('a crossed wide gap past the edge window stays ignored', async () => {
-  const f = await fixture(11.6);
+type Ranges = [number, number][];
+const deep = {
+  ct: 11.6, video: [[1.5, END], [13.2, 131.499999]] as Ranges,
+  audio: [[1.045333, 11.013333], [13.221333, 131.930666]] as Ranges, landing: 13.231333,
+};
+const island = {
+  ct: 31.303, video: [[31, 31.25], [33, 60]] as Ranges,
+  audio: [[30.592, 31.339], [31.595, 32.341], [32.597, 60]] as Ranges, landing: 33.01,
+};
+
+async function enteredFixture(shape = deep) {
+  const f = await fixture(shape.ct);
+  native.videoBuffer.buffered = makeTimeRanges(shape.video);
+  native.audioBuffer.buffered = makeTimeRanges(shape.audio);
+  const common: Ranges = [];
+  for (const [a, b] of shape.video) for (const [c, d] of shape.audio) {
+    if (Math.max(a, c) < Math.min(b, d)) common.push([Math.max(a, c), Math.min(b, d)]);
+  }
+  f.video.buffered = makeTimeRanges(common);
+  const recovered: boolean[] = [];
+  f.adapter.onError = error => {
+    f.errors.push(error.name);
+    recovered.push(f.adapter.tryRecoverBufferedGap(error));
+  };
+  const verify = (errors = 0, seeks = 0) => {
+    expect(f.errors).toEqual(errors ? ['MediaGapUnrecoverableError'] : []);
+    expect(f.video.seekCount).toBe(seeks);
+    expect(f.jumps).toHaveLength(seeks);
+    if (seeks) expect(f.video.currentTime).toBeCloseTo(shape.landing, 6);
+  };
+  return { ...f, verify, recovered };
+}
+
+it.each<typeof deep>([
+  deep, island,
+  { ct: 31.045, video: [[22, 30.75], [38, 60]],
+    audio: [[30.592, 31.083], [31.339, 32.085], [32.341, 32.597], [32.853, 60]], landing: 38.01 },
+  { ct: 34.821, video: [[31, 34.25], [35, 37]], audio: [[32.341, 34.859], [35.093, 60]], landing: 35.103 },
+  { ct: 30.31, video: [[20, 30.25], [31, 32]],
+    audio: [[19.883, 30.336], [30.592, 30.848], [31.339, 60]], landing: 31.349 },
+  { ct: 36.978, video: [[33, 34], [44, 45]],
+    audio: [[32.085, 42.624], [42.88, 43.115], [43.371, 60]], landing: 44.01 },
+])('an entered gap at $ct escalates once and lands at $landing only with permission', async shape => {
+  const f = await enteredFixture(shape);
   try {
-    native.videoBuffer.buffered = makeTimeRanges([[1.5, END], [13.2, 131.499999]]);
-    native.audioBuffer.buffered = makeTimeRanges([[1.045333, 11.013333], [13.221333, 131.930666]]);
-    f.video.buffered = makeTimeRanges([[1.5, END], [13.221333, 131.499999]]);
+    await vi.advanceTimersByTimeAsync(9000);
+    f.verify();
+    await vi.advanceTimersByTimeAsync(3000);
+    f.verify(1, 1);
+    expect(f.recovered).toEqual([true]);
+  } finally { await f.close(); }
+});
+
+it('never skips a narrow entered gap without permission', async () => {
+  const f = await enteredFixture(island);
+  try {
+    f.adapter.onError = error => f.errors.push(error.name);
+    await vi.advanceTimersByTimeAsync(12000);
+    f.verify(1);
+    await vi.advanceTimersByTimeAsync(13000);
+    f.verify(1);
+  } finally { await f.close(); }
+});
+
+it.each(['pause', 'seek', 'error', 'append', 'ready'])('defers an entered escalation on reentrant %s', async mode => {
+  const f = await enteredFixture();
+  try {
+    await vi.advanceTimersByTimeAsync(10000);
+    f.verify();
+    let acted = false;
+    Object.defineProperty(f.video, 'duration', { configurable: true, get() {
+      if (!acted) {
+        acted = true;
+        if (mode === 'pause') f.video.pause();
+        if (mode === 'seek') f.video.seeking = true;
+        if (mode === 'error') f.video.error = { code: 3, message: 'decode' };
+        if (mode === 'ready') f.video.readyState = 3;
+        if (mode === 'append') {
+          native.videoBuffer.autoComplete = false;
+          native.videoBuffer.appendBuffer(new Uint8Array([1]));
+        }
+      }
+      return Infinity;
+    } });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(acted).toBe(true);
+    f.verify();
+  } finally { await f.close(); }
+});
+
+it.each(['none', 'unsupported quality', 'src', 'currentSrc', 'srcObject', 'closed', 'ready', 'ended',
+  'short duration', 'intent cycle', 'src before deadline', 'src during pending work check', 'src during duration'])(
+  'revalidates entered gap recovery on the final native reads with %s', async mode => {
+    const f = await enteredFixture();
+    try {
+      if (mode === 'unsupported quality') {
+        Object.defineProperty(f.video, 'getVideoPlaybackQuality', { value: undefined, configurable: true });
+        expect(f.adapter.getVideoPlaybackQuality()).toBeNull();
+      }
+      await vi.advanceTimersByTimeAsync(9000);
+      if (mode === 'src before deadline') f.video.src = 'blob:foreign';
+      const sb = native.audioBuffer, ranges = sb.buffered;
+      let reads = 0, acted = false;
+      const recover = f.adapter.onError!;
+      f.adapter.onError = error => {
+        // Audio reads during recovery check continuity, initial coverage, then fresh coverage.
+        Object.defineProperty(sb, 'buffered', { configurable: true, get() {
+          if (++reads === 3) {
+            if (mode === 'src during pending work check') {
+              Object.defineProperty(native.videoBuffer, 'updating', { configurable: true, get() {
+                if (!acted) { acted = true; f.video.src = 'blob:foreign'; }
+                return false;
+              } });
+            } else if (mode === 'src during duration') {
+              Object.defineProperty(f.video, 'duration', { configurable: true, get() {
+                if (!acted) { acted = true; f.video.src = 'blob:foreign'; }
+                return Infinity;
+              } });
+            } else {
+              acted = true;
+              if (mode === 'src') f.video.src = 'blob:foreign';
+              if (mode === 'currentSrc') f.video.currentSrc = 'blob:foreign';
+              if (mode === 'srcObject') f.video.srcObject = {};
+              if (mode === 'closed') native.readyState = 'closed';
+              if (mode === 'ready') f.video.readyState = 3;
+              if (mode === 'ended') f.video.ended = true;
+              if (mode === 'short duration') f.video.duration = 13.23;
+              if (mode === 'intent cycle') {
+                f.adapter.setPlaybackIntent(false);
+                f.adapter.setPlaybackIntent(true);
+              }
+            }
+          }
+          return ranges;
+        } });
+        try { recover(error); } finally {
+          Object.defineProperty(sb, 'buffered', { configurable: true, writable: true, value: ranges });
+          Object.defineProperty(native.videoBuffer, 'updating', { configurable: true, writable: true, value: false });
+          if (mode === 'src during duration') {
+            Object.defineProperty(f.video, 'duration', { configurable: true, writable: true, value: Infinity });
+          }
+        }
+      };
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(acted).toBe(true);
+      expect(reads).toBe(3);
+      const eligible = mode === 'none' || mode === 'unsupported quality';
+      expect(f.recovered).toEqual([eligible]);
+      f.verify(1, eligible ? 1 : 0);
+    } finally { await f.close(); }
+  },
+);
+
+it('uses the accrued wait when an audio island disappears', async () => {
+  const f = await enteredFixture(island);
+  try {
+    await vi.advanceTimersByTimeAsync(3000);
+    f.verify();
+    native.audioBuffer.buffered = makeTimeRanges([[30.592, 31.339], [32.597, 60]]);
+    await vi.advanceTimersByTimeAsync(1000);
+    f.verify(0, 1);
+  } finally { await f.close(); }
+});
+
+it('reports an entered gap but refuses an eight millisecond successor', async () => {
+  const f = await enteredFixture({ ...deep, video: [[1.5, END], [13.2, 13.229333]] });
+  try {
+    await vi.advanceTimersByTimeAsync(12000);
+    f.verify(1);
+    expect(f.recovered).toEqual([false]);
+  } finally { await f.close(); }
+});
+
+it('waits ten seconds from the first still frame check inside an entered gap', async () => {
+  const f = await enteredFixture();
+  try {
+    for (let i = 0; i < 15; i++) {
+      f.video.frames++;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(f.adapter.getVideoPlaybackQuality()?.totalVideoFrames).toBe(f.video.frames);
+    }
+    f.verify();
+    await vi.advanceTimersByTimeAsync(10999);
+    f.verify();
+    await vi.advanceTimersByTimeAsync(1);
+    f.verify(1, 1);
+  } finally { await f.close(); }
+});
+
+it('reports an entered gap but refuses recovery while the floor group is open', async () => {
+  const f = await enteredFixture();
+  const release = f.adapter.retainReceivingGroup('video', 'video', 7n, () => true);
+  try {
+    expect(f.adapter.getCommittedGroupFloor('video', 'video')).toBe(7n);
+    await vi.advanceTimersByTimeAsync(12000);
+    f.verify(1);
+    expect(f.recovered).toEqual([false]);
+  } finally { release(); await f.close(); }
+});
+
+it('defers escalation through an append and recovers at the next idle check', async () => {
+  const f = await enteredFixture();
+  try {
+    await vi.advanceTimersByTimeAsync(3000);
+    const sb = native.videoBuffer;
+    sb.autoComplete = false;
+    f.adapter.appendChunk('video', segment('video', 132), 'video', 8n);
+    await vi.advanceTimersByTimeAsync(9000);
+    expect(sb.updating).toBe(true);
+    f.verify();
+    sb.updating = false; sb.fire('update'); sb.fire('updateend'); await settle();
+    await vi.advanceTimersByTimeAsync(1000);
+    f.verify(1, 1);
+  } finally { await f.close(); }
+});
+
+it.each(['no successor', 'ended element'])('ignores an entered gap with %s', async mode => {
+  const f = await enteredFixture();
+  try {
+    if (mode === 'no successor') f.video.buffered = makeTimeRanges([[1.5, END]]);
+    else f.video.ended = true;
     await vi.advanceTimersByTimeAsync(15000);
-    f.record('crossed-wide-deep');
-    expect(f.errors).toEqual([]); expect(f.video.seekCount).toBe(0); expect(f.jumps).toHaveLength(0);
+    f.verify();
   } finally { await f.close(); }
 });
