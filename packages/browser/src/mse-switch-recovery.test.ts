@@ -238,6 +238,57 @@ describe('a reservation is not permission', () => {
     } finally { f.adapter.destroy(); }
   });
 
+  it('moves a landing that ran out of time on a fragment to a later playable range, once', async () => {
+    const f = await ready();
+    try {
+      // Measured shape: a jump landed on a group-head fragment while only such
+      // fragments lay ahead; the replacement rendition's media arrived later.
+      const shape: [number, number][] = [[0, 3], [5, 5.03], [6, 6.03], [20, 29]];
+      f.ranges(shape, shape);
+      f.video.advancePlayback(5.01); f.video.readyState = 2; (f.video as any).duration = Infinity;
+      const adapter = f.adapter as any;
+      adapter.gapLanding = { to: 5.01, jumpedAtMs: 0, waitingAtMs: null, spent: false };
+      adapter.checkGapJump(9_999);
+      expect(f.video.currentTime, 'before the deadline').toBe(5.01);
+      adapter.checkGapJump(10_000);
+      expect(f.errors, 'no fatal').toEqual([]);
+      expect(f.video.currentTime, 'moved to the playable range').toBeCloseTo(20.01, 5);
+      expect(f.jumps.at(-1)).toEqual({ from: 5.01, to: 20.01 });
+      expect(adapter.gapLanding).toMatchObject({ to: 20.01, jumpedAtMs: 10_000, relanded: true });
+      // The moved landing also fails to progress: it is not moved again.
+      f.ranges([[0, 3], [20, 20.03], [21, 29]], [[0, 3], [20, 20.03], [21, 29]]);
+      adapter.checkGapJump(20_000);
+      expect(f.errors.at(-1)).toContain('gap-jump landing failed');
+    } finally { f.adapter.destroy(); }
+  });
+
+  it('does not move a landing on a range long enough to play', async () => {
+    const f = await ready();
+    try {
+      // A playable landing that does not progress is a different failure; it stays fatal.
+      const shape: [number, number][] = [[0, 3], [5, 5.6], [20, 29]];
+      f.ranges(shape, shape);
+      f.video.advancePlayback(5.01); f.video.readyState = 2; (f.video as any).duration = Infinity;
+      (f.adapter as any).gapLanding = { to: 5.01, jumpedAtMs: 0, waitingAtMs: null, spent: false };
+      (f.adapter as any).checkGapJump(10_000);
+      expect(f.video.currentTime).toBe(5.01);
+      expect(f.errors.at(-1)).toContain('gap-jump landing failed');
+    } finally { f.adapter.destroy(); }
+  });
+
+  it('fails a landing on a fragment when nothing ahead plays', async () => {
+    const f = await ready();
+    try {
+      const shape: [number, number][] = [[0, 3], [5, 5.03], [6, 6.4], [7, 7.03]];
+      f.ranges(shape, shape);
+      f.video.advancePlayback(5.01); f.video.readyState = 2; (f.video as any).duration = Infinity;
+      (f.adapter as any).gapLanding = { to: 5.01, jumpedAtMs: 0, waitingAtMs: null, spent: false };
+      (f.adapter as any).checkGapJump(10_000);
+      expect(f.video.currentTime).toBe(5.01);
+      expect(f.errors.at(-1)).toContain('gap-jump landing failed');
+    } finally { f.adapter.destroy(); }
+  });
+
   it('a second reservation replaces the first', async () => {
     const f = await ready();
     try {

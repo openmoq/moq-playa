@@ -929,6 +929,8 @@ export class MseMediaSource implements MediaSourceLike {
   private gapLanding: {
     reported: number; awaitingSeeking: boolean;
     to: number; jumpedAtMs: number; waitingAtMs: number | null; spent: boolean;
+    /** Set on a landing moved past an unplayable fragment; it is not moved again. */
+    relanded?: boolean;
   } | null = null;
   /** True while stallStartTime holds evidence TRANSFERRED from the landing
    *  transaction — retired together with the landing so an intentional
@@ -3514,6 +3516,55 @@ export class MseMediaSource implements MediaSourceLike {
    * late tail no longer counts: with late groups that wait repeats for every
    * group, so the queue never empties while the playhead stays frozen.
    */
+  /**
+   * A landing that ran out of time on a fragment too short to play, with a later
+   * range both tracks now play from: move the landing there, once, instead of
+   * failing. A jump made while only fragments lay ahead lands on one of them;
+   * the replacement rendition's media can arrive while that landing waits, but
+   * the hole up to it is wider than any jump the landing watch leaves time for.
+   */
+  private relandPastFragment(nowMs: number): boolean {
+    const landing = this.gapLanding;
+    if (landing === null || landing.relanded || this.destroyed || !this.playbackIntent) return false;
+    if (this.seekResource && !this.seekResource.released) return false;
+    const v = this.video;
+    try {
+      if (v.paused || v.seeking || v.ended || v.error !== null || (v.readyState !== 1 && v.readyState !== 2)) return false;
+      if (this.gapRecoveryHeldByNativeWork()) return false;
+      const ct = v.currentTime, ranges = v.buffered;
+      let onFragment = false, target: number | null = null;
+      for (let i = 0; i < ranges.length; i++) {
+        const start = ranges.start(i), end = ranges.end(i);
+        if (start <= ct + MseMediaSource.GAP_MOVE_TOLERANCE_SEC && ct <= end) {
+          onFragment = end - start < MseMediaSource.GAP_EDGE_WINDOW_SEC;
+        } else if (start > ct && target === null && end - start >= MseMediaSource.GAP_EDGE_WINDOW_SEC) {
+          // Short of the live edge, land only where both tracks play on for
+          // STRANDED_LANDING_MIN_SEC, as a stranded jump does.
+          const edge = i === ranges.length - 1;
+          if (this.buffersPlayFrom(start, edge ? MseMediaSource.GAP_EDGE_WINDOW_SEC : MseMediaSource.STRANDED_LANDING_MIN_SEC)) target = start;
+        }
+      }
+      if (!onFragment || target === null) return false;
+      const to = target + 0.01, duration = v.duration;
+      if (!(duration === Infinity || Number.isFinite(duration) && to < duration)) return false;
+      const info: GapJumpInfo = { from: ct, to, holeSec: target - ct, waitedMs: nowMs - landing.jumpedAtMs, bufferedRanges: fmtRanges(ranges) };
+      // Commit, seek, then publish, as a jump does.
+      const moved = { to, jumpedAtMs: nowMs, waitingAtMs: null, spent: false, relanded: true,
+        reported: Number.NaN, awaitingSeeking: true };
+      this.gapLanding = moved;
+      this.gapCandidate = null;
+      this.gapLastPlayheadTime = null;
+      this.lastGapJumpAtMs = nowMs;
+      v.currentTime = to;
+      moved.reported = v.currentTime;
+      this.noteSelfSeek();
+      try { this.onGapJump?.(info); } catch { /* listener bug */ }
+      this.logWarn(`[MSE] gap-jump landing moved past a ${(info.holeSec).toFixed(2)}s run of unplayable fragments `
+        + `${info.from.toFixed(2)}s -> ${to.toFixed(2)}s`);
+      return true;
+    } catch { return false; } // Unreadable coverage grants no positioning authority.
+  }
+
   private gapRecoveryHeldByNativeWork(): boolean {
     if (!this.hasPendingNativeWork()) return false;
     if (!this.stallDetected || this.inFlightOp.video !== null || this.inFlightOp.audio !== null
@@ -3587,7 +3638,8 @@ export class MseMediaSource implements MediaSourceLike {
     if (this.gapLanding !== null && !this.gapLanding.spent) {
       if (this.video.currentTime > this.gapLanding.to + MseMediaSource.GAP_MOVE_TOLERANCE_SEC) {
         this.gapLanding = null;                                        // landed successfully
-      } else if (nowMs - this.gapLanding.jumpedAtMs >= MseMediaSource.GAP_WIDE_HOLE_FATAL_MS) {
+      } else if (nowMs - this.gapLanding.jumpedAtMs >= MseMediaSource.GAP_WIDE_HOLE_FATAL_MS
+          && !this.relandPastFragment(nowMs)) {
         this.gapLanding.spent = true;                                  // committed BEFORE publish
         const err = new Error(
           `[MSE] gap-jump landing failed: no playback progress past `
