@@ -3297,11 +3297,11 @@ export class MseMediaSource implements MediaSourceLike {
       // the first range both tracks play from, whichever rung supplied it. Refusing
       // here would keep the rendition that left the fragments for as long as the
       // playhead stays stranded. The same holds for a playhead stalled on a
-      // fragment too short to play, or stalled with only such fragments ahead:
-      // the jumps that leave it land past such fragments, so only a new rendition
-      // supplies a landing. The handle authorizes no crossing.
+      // fragment too short to play, or stalled with nothing ahead a jump would
+      // land on: only a new rendition supplies a landing. The handle authorizes
+      // no crossing.
       if (!this.playheadStranded() && !this.playheadOnUnplayableFragment()
-          && !this.playheadStalledBeforeOnlyFragments(ahead)) return null;
+          && !this.playheadStalledWithNoLandingAhead(ahead)) return null;
       this.revokeSwitchRecovery();
       return { activate: () => {}, revoke: () => {} };
     }
@@ -3370,18 +3370,24 @@ export class MseMediaSource implements MediaSourceLike {
   }
 
   /**
-   * A detected stall, the element unable to play, and every video range ahead of
-   * the playhead's range shorter than GAP_EDGE_WINDOW_SEC. Seen when a relay
-   * drops the late tail of each old-rendition group and keeps its first frames:
-   * the playhead stops at the end of real media with only those heads ahead.
+   * A detected stall, the element unable to play, and no video range ahead of the
+   * playhead's range long enough for a gap jump to land on: none of
+   * STRANDED_LANDING_MIN_SEC, or of GAP_EDGE_WINDOW_SEC at the live edge, the
+   * lengths the stranded-gap landing requires. Seen when a relay drops the late
+   * tail of each group: the old rendition leaves its first frames, and a
+   * replacement on the same constrained link can arrive as pieces of each group
+   * too. Only a further replacement supplies a landing.
    */
-  private playheadStalledBeforeOnlyFragments(ahead: readonly (readonly [number, number])[]): boolean {
+  private playheadStalledWithNoLandingAhead(ahead: readonly (readonly [number, number])[]): boolean {
     if (!this.stallDetected || ahead.length === 0) return false;
     try {
       const v = this.video;
       if (!Number.isFinite(v.currentTime) || v.ended || (v.readyState !== 1 && v.readyState !== 2)) return false;
     } catch { return false; }
-    return ahead.every(([start, end]) => end - start < MseMediaSource.GAP_EDGE_WINDOW_SEC);
+    // Video length alone: audio still to arrive does not make real video ahead
+    // unlandable, and video ahead is what the refusal protects.
+    return ahead.every(([start, end], i) => end - start
+      < (i === ahead.length - 1 ? MseMediaSource.GAP_EDGE_WINDOW_SEC : MseMediaSource.STRANDED_LANDING_MIN_SEC));
   }
 
   /** Ends the outstanding reservation, or only `record` when given. Nothing is crossed afterwards. */

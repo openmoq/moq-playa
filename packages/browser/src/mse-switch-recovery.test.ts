@@ -232,9 +232,25 @@ describe('a reservation is not permission', () => {
       f.video.readyState = 4;
       expect(f.reserve(), 'ready to play').toBeNull();
       f.video.readyState = 2;
-      const playable: [number, number][] = [[0, 9.6], [10, 10.07], [11, 11.5]];
-      f.ranges(playable, playable);
-      expect(f.reserve(), 'a range of 0.5 s or more ahead is video ahead').toBeNull();
+      const edge: [number, number][] = [[0, 9.6], [10, 10.07], [11, 11.5]];
+      f.ranges(edge, edge);
+      expect(f.reserve(), 'a live-edge range of 0.5 s or more is a landing').toBeNull();
+    } finally { f.adapter.destroy(); }
+  });
+
+  it('serves a playhead stalled with only pieces of groups ahead, none a landing', async () => {
+    const f = await ready();
+    try {
+      // Measured shape: the replacement rendition arrived as 0.3-0.7 s of each 1 s
+      // group, so a further downswitch found pieces just over the fragment length.
+      const pieces: [number, number][] = [[0, 9.6], [10, 10.6], [11, 11.7], [12, 12.5], [13, 13.03]];
+      f.ranges(pieces, pieces);
+      f.video.advancePlayback(9.59); f.video.readyState = 2;
+      (f.adapter as any).handleWaiting(); await vi.advanceTimersByTimeAsync(1000);
+      expect(f.reserve(), 'no piece ahead plays for 2 s').not.toBeNull();
+      const landing: [number, number][] = [[0, 9.6], [10, 10.6], [11, 13.5], [14, 14.03]];
+      f.ranges(landing, landing);
+      expect(f.reserve(), 'a video range of 2 s or more ahead').toBeNull();
     } finally { f.adapter.destroy(); }
   });
 
