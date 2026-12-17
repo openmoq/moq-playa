@@ -178,3 +178,31 @@ it('crosses exhausted video-only CMAF without requiring an audio buffer', async 
     expect(f.errors).toEqual([]);
   } finally { f.adapter.destroy(); }
 });
+
+// A live switch target starts at its live edge, past the hole, so its
+// receiving groups cannot fill the hole the outgoing rendition left.
+it('a new rendition still receiving does not veto exhausted-hole recovery', async () => {
+  const f = await ready();
+  try {
+    (await appendGroup8(f))();
+    holeAfterGroup8(f);
+    const target = f.adapter.retainReceivingGroup('video', 'next', 50n, () => true);
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(f.errors).toEqual([]);
+    expect(f.jumps).toHaveLength(1); expect(f.video.currentTime).toBeCloseTo(4.51, 5);
+    target();
+  } finally { f.adapter.destroy(); }
+});
+
+it('CONTROL: a track that had committed media and is still receiving at its floor keeps the veto', async () => {
+  const f = await ready();
+  try {
+    const release = await appendGroup8(f);       // group 8 committed and still receiving
+    holeAfterGroup8(f);
+    const target = f.adapter.retainReceivingGroup('video', 'next', 50n, () => true);
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(f.video.seekCount).toBe(0);
+    expect(f.errors.map(e => e.name)).toEqual(['MediaGapUnrecoverableError']);
+    target(); release();
+  } finally { f.adapter.destroy(); }
+});
