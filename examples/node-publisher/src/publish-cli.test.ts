@@ -18,6 +18,43 @@ describe('publisher CLI catalog validation', () => {
   });
 });
 
+describe('publisher CLI media timeline flags', () => {
+  const runCli = (args: string[]) => spawnSync(process.execPath, ['--import', 'tsx',
+    fileURLToPath(new URL('./publish-cli.ts', import.meta.url)), ...args], {
+    cwd: fileURLToPath(new URL('../', import.meta.url)), encoding: 'utf8', timeout: 5000,
+    env: { ...process.env, RELAY_CERT: '/nonexistent-relay-cert.pem' },
+  });
+
+  it('parses the timeline window and per-chunk groups before connecting', () => {
+    const result = runCli(['--pace-media', '--timeline-window-ms', '30000', '--group-per-chunk', 'https://127.0.0.1:1/moq']);
+    expect(result.error).toBeUndefined();
+    expect(result.stdout).toContain('timeline=30000ms, group-per-chunk)');
+  });
+
+  it('defaults the timeline window to 60000ms', () => {
+    const result = runCli(['--pace-media', '--timeline', 'https://127.0.0.1:1/moq']);
+    expect(result.stdout).toContain('timeline=60000ms)');
+  });
+
+  it.each(['0', '-1', '1.5', 'x'])('refuses a timeline window of %s', (value) => {
+    const result = runCli(['--pace-media', '--timeline-window-ms', value]);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('--timeline-window-ms requires a positive integer');
+  });
+
+  it.each([
+    ['--timeline without --pace-media', ['--timeline']],
+    ['--group-per-chunk without --pace-media', ['--group-per-chunk']],
+    ['--group-per-chunk with locmaf', ['--pace-media', '--group-per-chunk', '--packaging', 'locmaf']],
+    ['--timeline with locmaf', ['--pace-media', '--timeline', '--packaging', 'locmaf']],
+  ])('refuses %s before connecting', (_, args) => {
+    const result = runCli(args);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('--timeline and --group-per-chunk require --pace-media and cmaf packaging');
+    expect(result.stdout).not.toContain('connecting');
+  });
+});
+
 // Publication and report sources are modeled; child processes and signals are real.
 function runStatsCli(outcome: string, enabled = true, fault?: 'read' | 'print') {
   const helper = new URL('./publication-stats.ts', import.meta.url).href;

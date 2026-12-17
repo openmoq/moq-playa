@@ -43,6 +43,17 @@ describe.each([18, 22] as const)('per-track timelines draft %s', draft => {
     } finally { await f.close(); }
   });
 
+  it('seekableStart is the latest first entry across role timelines', async () => {
+    const f = await timelinesFixture(draft, [video, audio, timeline('video-index', ['video']), timeline('audio-index', ['audio'])]);
+    try {
+      await f.send('video-index', [[1000, [1, 0], 0], [3000, [2, 0], 0]]);
+      expect(f.player.seekableStart).toBeUndefined();
+      await f.send('audio-index', [[2000, [1, 0], 0], [9000, [2, 0], 0]]);
+      expect(f.player.seekable).toBe(true);
+      expect(f.player.seekableStart).toBe(2000);
+    } finally { await f.close(); }
+  });
+
   it('picks the narrow audio index beside the shared video index', async () => {
     const f = await timelinesFixture(draft, [video, audio, timeline('shared', ['video', 'audio']), timeline('audio-index', ['audio'])]);
     try {

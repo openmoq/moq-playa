@@ -162,6 +162,14 @@ describe('Relay subgroup lifecycle', () => {
     expect(subscriber.rejectSubscribe).toHaveBeenCalledWith(2n, RequestError18.DOES_NOT_EXIST, 'unknown track');
   });
 
+  it('accepts a subscription to the media timeline track', async () => {
+    const relay = new Relay();
+    const subscriber = subscriberHarness(1);
+    await relay.handleSubscribe(subscriber.conn, 2n, nsBytes(DEMO_NAMESPACE), te('timeline'));
+    expect(subscriber.acceptSubscribe).toHaveBeenCalledOnce();
+    expect(subscriber.rejectSubscribe).not.toHaveBeenCalled();
+  });
+
   it('routes explicitly registered namespaces and rejects other namespaces', async () => {
     const relay = new Relay({
       registeredNamespaces: [

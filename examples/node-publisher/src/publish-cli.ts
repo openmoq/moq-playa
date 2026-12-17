@@ -43,6 +43,10 @@ import { loadFixtureFromDisk, validateFixtureLayout, validateFixtureBoxes } from
 //   --delta-after-ms N        emit-delta with an explicit delay (default 2000ms)
 //   --packaging <p>           cmaf (default) | locmaf (LOCMAF Objects, catalog packaging "locmaf")
 //   --locmaf                  alias for --packaging locmaf
+//   --timeline                publish a media timeline track over the first video track
+//                             (needs --pace-media and cmaf)
+//   --timeline-window-ms N    timeline with an explicit window (default 60000ms)
+//   --group-per-chunk         send each chunk as its own group (needs --pace-media and cmaf)
 //   --stats                   print session/publication reports each second and at exit
 const rawArgs = process.argv.slice(2);
 let loops = 1;
@@ -52,6 +56,8 @@ let catalogFormat: CatalogFormat | undefined;
 let deltaAfterMs: number | undefined;
 let packaging: MediaPackaging = 'cmaf';
 let paceByMediaTime = false;
+let timelineWindowMs: number | undefined;
+let groupPerChunk = false;
 const positionals: string[] = [];
 for (let i = 0; i < rawArgs.length; i++) {
   const a = rawArgs[i]!;
@@ -84,6 +90,14 @@ for (let i = 0; i < rawArgs.length; i++) {
     packaging = p;
   } else if (a === '--locmaf') {
     packaging = 'locmaf';
+  } else if (a === '--timeline') {
+    timelineWindowMs = timelineWindowMs ?? 60_000;
+  } else if (a === '--timeline-window-ms') {
+    const n = Number(rawArgs[++i]);
+    if (!Number.isSafeInteger(n) || n < 1) { console.error('--timeline-window-ms requires a positive integer'); process.exit(2); }
+    timelineWindowMs = n;
+  } else if (a === '--group-per-chunk') {
+    groupPerChunk = true;
   } else positionals.push(a);
 }
 const url = positionals.find((a) => a.startsWith('https://')) ?? process.env.URL ?? 'https://127.0.0.1:4433/moq';
@@ -91,6 +105,10 @@ const fixtureDir = positionals.find((a) => !a.startsWith('https://'));
 catalogFormat ??= packaging === 'locmaf' ? 'cmsf-01' : 'msf-00';
 if (packaging === 'locmaf' && catalogFormat !== 'cmsf-01') {
   console.error('LOCMAF publication requires a CMSF-01 catalog with initDataList/initRef');
+  process.exit(2);
+}
+if ((timelineWindowMs !== undefined || groupPerChunk) && (!paceByMediaTime || packaging !== 'cmaf')) {
+  console.error('--timeline and --group-per-chunk require --pace-media and cmaf packaging');
   process.exit(2);
 }
 
@@ -110,12 +128,16 @@ if (fixtureDir) {
 }
 
 const paceMs = process.env.PACE_MS !== undefined ? Number(process.env.PACE_MS) : fixture.manifest.chunkDurationMs;
-console.log(`[publish] connecting to ${url} (${paceByMediaTime ? 'pace=media-timestamps' : `paceMs=${paceMs}`}, loops=${loops === Infinity ? '∞' : loops}${startLoop > 0 ? `, startLoop=${startLoop}` : ''}, catalog=${catalogFormat}, packaging=${packaging}${deltaAfterMs !== undefined ? `, delta@${deltaAfterMs}ms` : ''})`);
+console.log(`[publish] connecting to ${url} (${paceByMediaTime ? 'pace=media-timestamps' : `paceMs=${paceMs}`}, loops=${loops === Infinity ? '∞' : loops}${startLoop > 0 ? `, startLoop=${startLoop}` : ''}, catalog=${catalogFormat}, packaging=${packaging}${deltaAfterMs !== undefined ? `, delta@${deltaAfterMs}ms` : ''}${timelineWindowMs !== undefined ? `, timeline=${timelineWindowMs}ms` : ''}${groupPerChunk ? ', group-per-chunk' : ''})`);
 connectClient(url, 'publisher')
   .then(async (h) => {
     const stats = statsEnabled ? createConnectionStatsSource(h.conn) : undefined;
     await withPublicationStats(stats, async () => {
-      await publishFixture(h.conn, fixture, { paceMs, paceByMediaTime, loops, startLoop, catalogFormat, packaging, ...(deltaAfterMs !== undefined ? { deltaAfterMs } : {}) });
+      await publishFixture(h.conn, fixture, {
+        paceMs, paceByMediaTime, loops, startLoop, catalogFormat, packaging, groupPerChunk,
+        ...(deltaAfterMs !== undefined ? { deltaAfterMs } : {}),
+        ...(timelineWindowMs !== undefined ? { timelineWindowMs } : {}),
+      });
       await h.close();
     });
     process.exit(0);

@@ -30,9 +30,9 @@ it.each([
 });
 
 function connection() {
-  const sent: { stream: number; alias: bigint; group: bigint; object: bigint; time: number }[] = [];
+  const sent: { stream: number; alias: bigint; group: bigint; object: bigint; time: number; payload: Uint8Array }[] = [];
   const streams = new Map<number, { alias: bigint; group: bigint; subgroup: bigint }>();
-  const opens: { stream: number; subgroup: bigint; firstObject: boolean; endOfGroup: boolean }[] = [];
+  const opens: { stream: number; alias: bigint; group: bigint; subgroup: bigint; firstObject: boolean; endOfGroup: boolean }[] = [];
   const closed: number[] = [];
   const publications = new Map<bigint, PublicationOwner>();
   let request = 0n;
@@ -43,12 +43,12 @@ function connection() {
     async publish(trackNamespace: Uint8Array[], trackName: Uint8Array, trackAlias: bigint) { const id = request++; publications.set(id, { isTerminated: false, trackNamespace, trackName, trackAlias }); setTimeout(() => conn.onMessage?.({ type: 'REQUEST_OK', requestId: id }), 0); return id; },
     async openSubgroup(alias: bigint, group: bigint, subgroup: bigint, options: { firstObject?: boolean; endOfGroup?: boolean }) {
       const stream = streams.size + 1; streams.set(stream, { alias, group, subgroup });
-      opens.push({ stream, subgroup, firstObject: !!options.firstObject, endOfGroup: !!options.endOfGroup });
+      opens.push({ stream, alias, group, subgroup, firstObject: !!options.firstObject, endOfGroup: !!options.endOfGroup });
       return stream;
     },
-    async sendObject(stream: number, object: bigint) {
+    async sendObject(stream: number, object: bigint, payload: Uint8Array) {
       const identity = streams.get(stream)!;
-      sent.push({ stream, alias: identity.alias, group: identity.group, object, time: performance.now() });
+      sent.push({ stream, alias: identity.alias, group: identity.group, object, time: performance.now(), payload });
     },
     async closeSubgroup(stream: number) { closed.push(stream); },
   };
@@ -120,6 +120,119 @@ describe('CMSF-01 media stream mapping and pacing', () => {
     await expect(publishFixture(recorded.conn, f, { loops: 2, paceByMediaTime: true }))
       .rejects.toThrow(/timing/);
     expect(recorded.sent).toHaveLength(0);
+    expect(recorded.opens).toHaveLength(0);
+  });
+});
+
+describe('media timeline and per-chunk group publication', () => {
+  const VIDEO = 11n;
+  const AUDIO = 12n;
+  const TIMELINE = 13n;
+  const VIDEO_ONLY_TIMELINE = 12n;
+  type Entry = [number, [number, number], number];
+  const entriesOf = (payload: Uint8Array) => JSON.parse(new TextDecoder().decode(payload)) as Entry[];
+  const locations = (sent: ReturnType<typeof connection>['sent'], alias: bigint) =>
+    sent.filter((s) => s.alias === alias).map((s) => [s.group, s.object]);
+
+  async function publishPaced(f: LoadedFixture, opts: Parameters<typeof publishFixture>[2]) {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    try {
+      const recorded = connection();
+      const publishing = publishFixture(recorded.conn, f, { paceByMediaTime: true, ...opts });
+      await vi.runAllTimersAsync(); await publishing;
+      return recorded;
+    } finally { vi.useRealTimers(); }
+  }
+
+  it.each(['msf-00', 'cmsf-01'] as const)('publishes a %s mediatimeline catalog track that depends on the video tracks', (format) => {
+    const catalog = parseCatalogAuto(buildFixtureCatalog(timedFixture(), format, 'cmaf', true));
+    expect(catalog.tracks.map((t) => t.name)).toEqual(['video', 'audio', 'timeline']);
+    expect(catalog.tracks[2]).toMatchObject({ packaging: 'mediatimeline', mimeType: 'application/json', depends: ['video'] });
+  });
+
+  it('sends one timeline Object per video Object at the same Location, each carrying the window', async () => {
+    const recorded = await publishPaced(timedFixture(), { loops: 2, timelineWindowMs: 60_000 });
+    expect(locations(recorded.sent, TIMELINE)).toEqual(locations(recorded.sent, VIDEO));
+    const timeline = recorded.sent.filter((s) => s.alias === TIMELINE).map((s) => entriesOf(s.payload));
+    expect(timeline.map((entries) => entries.map(([pts, location]) => [pts, location]))).toEqual([
+      [[0, [0, 0]]],
+      [[0, [0, 0]], [1000, [0, 1]]],
+      [[0, [0, 0]], [1000, [0, 1]], [2000, [1, 0]]],
+      [[0, [0, 0]], [1000, [0, 1]], [2000, [1, 0]], [3000, [1, 1]]],
+    ]);
+    const timelineOpens = recorded.opens.filter((o) => o.alias === TIMELINE);
+    expect(timelineOpens.map((o) => o.endOfGroup)).toEqual([false, true, false, true]);
+  });
+
+  it('drops entries older than the window', async () => {
+    const recorded = await publishPaced(timedFixture(), { loops: 2, timelineWindowMs: 1500 });
+    const last = recorded.sent.filter((s) => s.alias === TIMELINE).at(-1)!;
+    expect(entriesOf(last.payload).map(([pts]) => pts)).toEqual([2000, 3000]);
+  });
+
+  it.each([['msf-00', 67], ['cmsf-01', 66]] as const)('writes integral PTS for %s (%i ms for 6000 ticks at 90 kHz)', async (catalogFormat, ms) => {
+    const video = timedFixture().tracks[0]!;
+    const f = fixture([{ ...video, chunks: [0, 6000].map((bmdt) => buildChunk({
+      bmdt, samples: [{ duration: 6000, size: 8, flags: SYNC_FLAGS }], mdat: new Uint8Array(8),
+    })) }]);
+    const recorded = await publishPaced(f, { loops: 1, catalogFormat, timelineWindowMs: 60_000 });
+    const last = recorded.sent.filter((s) => s.alias === VIDEO_ONLY_TIMELINE).at(-1)!;
+    expect(entriesOf(last.payload).map(([pts]) => pts)).toEqual([0, ms]);
+  });
+
+  it.each([
+    ['msf-00', [1, 102, 267, 283, 401, 502, 667, 683]],
+    ['cmsf-01', [0, 101, 266, 282, 400, 501, 666, 682]],
+  ] as const)('writes the %s PTS of the first sample with composition offsets and B-frames', async (catalogFormat, expected) => {
+    const video = timedFixture().tracks[0]!;
+    const offsets = [[45, 0, 0], [135, 0, 0], [6000, -3000, 0], [-1550, 0, 0]];
+    const f = fixture([{ ...video, chunks: offsets.map((ctos, i) => buildChunk({
+      bmdt: i * 9000, samples: ctos.map((cto) => ({ duration: 3000, size: 8, flags: SYNC_FLAGS, cto })), mdat: new Uint8Array(24),
+    })) }]);
+    const recorded = await publishPaced(f, { loops: 2, catalogFormat, timelineWindowMs: 60_000 });
+    const last = recorded.sent.filter((s) => s.alias === VIDEO_ONLY_TIMELINE).at(-1)!;
+    expect(entriesOf(last.payload).map(([pts]) => pts)).toEqual(expected);
+  });
+
+  it('sends each chunk as its own group with group-per-chunk', async () => {
+    const recorded = await publishPaced(timedFixture(), { loops: 2, startLoop: 1, groupPerChunk: true, timelineWindowMs: 60_000 });
+    expect(locations(recorded.sent, VIDEO)).toEqual([[2n, 0n], [3n, 0n], [4n, 0n], [5n, 0n]]);
+    expect(locations(recorded.sent, AUDIO)).toEqual([4n, 5n, 6n, 7n, 8n, 9n, 10n, 11n].map((g) => [g, 0n]));
+    expect(locations(recorded.sent, TIMELINE)).toEqual(locations(recorded.sent, VIDEO));
+    const media = recorded.opens.filter((o) => o.alias !== 10n);
+    expect(media.every((o) => o.subgroup === 0n && o.firstObject && o.endOfGroup)).toBe(true);
+    const firstVideo = recorded.sent.find((s) => s.alias === VIDEO)!;
+    expect(entriesOf(recorded.sent.find((s) => s.alias === TIMELINE)!.payload)[0]!.slice(0, 2)).toEqual([2000, [2, 0]]);
+    expect(recorded.sent.filter((s) => s.alias === VIDEO).map((s) => s.time - firstVideo.time)).toEqual([0, 1000, 2000, 3000]);
+  });
+
+  it.each([
+    ['a timeline without media-time pacing', { timelineWindowMs: 60_000 }, /media-time pacing/],
+    ['per-chunk groups without media-time pacing', { groupPerChunk: true }, /media-time pacing/],
+    ['per-chunk groups with locmaf', { paceByMediaTime: true, groupPerChunk: true, packaging: 'locmaf' as const }, /CMAF packaging/],
+    ['a timeline with locmaf', { paceByMediaTime: true, timelineWindowMs: 60_000, packaging: 'locmaf' as const }, /CMAF packaging/],
+    ['a zero timeline window', { paceByMediaTime: true, timelineWindowMs: 0 }, /timelineWindowMs/],
+  ])('refuses %s before publishing anything', async (_, opts, error) => {
+    const recorded = connection();
+    await expect(publishFixture(recorded.conn, timedFixture(), { loops: 2, ...opts })).rejects.toThrow(error);
+    expect(recorded.opens).toHaveLength(0);
+  });
+
+  it('refuses a timeline over video tracks with different chunking before publishing anything', async () => {
+    const recorded = connection();
+    const video = timedFixture().tracks[0]!;
+    const finer = { ...video, meta: { ...video.meta, name: 'video-fine' },
+      chunks: [0, 45000, 90000, 135000].map((bmdt) => buildChunk({ bmdt, samples: [{ duration: 45000, size: 8, flags: SYNC_FLAGS }], mdat: new Uint8Array(8) })) };
+    await expect(publishFixture(recorded.conn, fixture([video, finer]), { loops: 2, paceByMediaTime: true, timelineWindowMs: 60_000 }))
+      .rejects.toThrow(/video-fine is chunked differently/);
+    expect(recorded.opens).toHaveLength(0);
+  });
+
+  it('refuses a timeline for a fixture without video before publishing anything', async () => {
+    const recorded = connection();
+    const audio = timedFixture().tracks[1]!;
+    await expect(publishFixture(recorded.conn, fixture([audio]), { loops: 2, paceByMediaTime: true, timelineWindowMs: 60_000 }))
+      .rejects.toThrow(/no video track/);
     expect(recorded.opens).toHaveLength(0);
   });
 });
