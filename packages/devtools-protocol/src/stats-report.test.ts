@@ -29,8 +29,8 @@ describe('stats report facts', () => {
       .toEqual({ kind: 'stats_report', entries: [{ ...session, close: { code: 5 } }], omitted: 1 });
   });
   it('negotiates the additive minor with sources that do and do not offer reports', () => {
-    expect(PROTOCOL_VERSION).toEqual({ major: 1, minor: 3 });
-    for (const minor of [0, 1, 2, 3]) for (const capabilities of [[], ['stats-report']]) {
+    expect(PROTOCOL_VERSION).toEqual({ major: 1, minor: 4 });
+    for (const minor of [0, 1, 2, 3, 4]) for (const capabilities of [[], ['stats-report']]) {
       const message = { channel: 'openmoq-devtools', version: { major: 1, minor }, kind: 'hello', requestId: 'discover', ownerId: 'owner', sources: [
         { sourceId: 'source', runId: 'run', kind: 'attached', exposure: 'production', label: null, synthetic: false, modules: [], capabilities },
       ] } as const;

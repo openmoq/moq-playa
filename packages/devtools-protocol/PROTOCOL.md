@@ -268,3 +268,40 @@ live gauges and end fields; and application `media-source`, `video-encoder`,
 use uint64 strings. Numeric counters and bounded maps keep their native shapes.
 Older receivers omit the new types/members and count them in `omitted`; the
 existing invalid/unknown-field rules and all 1.x compatibility remain unchanged.
+
+## Player events (minor 4)
+
+Protocol 1.4 adds the `player-events` source capability and four fact kinds,
+one per player event family. The observation time is when the player emitted
+the event.
+
+- `{kind: 'stall', phase, durationMs, cause}`: `phase` is `started` or
+  `recovered`; `cause` is null or the player's cause, at most 64 characters
+  (today only `media-gap`). A `started` fact carries the time elapsed at
+  detection; a `recovered` fact carries the full outage. A `media-gap` stall
+  carries the wall-clock time playback waited at the hole before the player
+  jumped it, not the width of the hole in media time (that is
+  `gap_jump.holeSec`), and no `recovered` fact follows it. The onset is
+  therefore the observation time minus `durationMs` in every case. A stall
+  cancelled by pause, seek or destroy has no `recovered` fact.
+- `{kind: 'quality_switch', phase, fromTrackId, toTrackId, fromTrackName,
+  toTrackName, reason}`: `phase` is `switching`, `switched` or `failed`. Track
+  IDs refer to `track` facts and are null when the producer has no namespace
+  for the track or its track identity index is full. `reason` is the
+  application's bounded switch reason; a failed switch carries no error text.
+- `{kind: 'recovery_action', action, trigger, rung, method, byMs, mediaType,
+  trackName, attempt, startGroup, reason}`: `action` is the action type; the
+  other members are null unless that action defines them. `startGroup` is a
+  uint64 string. The producer replaces a `terminate` action's `reason` with
+  `[redacted]` because it carries decoder error text. Other recovery reasons,
+  such as the fixed labels `stall` and `repeated gaps detected` and those of a
+  custom RecoveryController, are kept, truncated to 64 UTF-16 code units like
+  the quality switch `reason`.
+- `{kind: 'gap_jump', fromSec, toSec, holeSec, waitedMs}`: a playhead jump
+  across a missing source interval.
+
+The capability advertises availability, not a delivery guarantee; these facts
+use the sparse lane and the normal capture and recording budgets. Minor-version
+negotiation still accepts all 1.x sources. Older receivers decode the new kinds
+as `{kind: 'unknown'}` and count their sequence positions; newer receivers show
+no player events from an older source, which never offers the capability.

@@ -138,6 +138,21 @@ metric's last recorded value until its next record. A recording without
 `metric_encoding` holds every sample and reads the same way. The panel still
 receives every sample.
 
+With the `player-events` capability, each `stall`, `stall_recovered`,
+`quality_switching`, `quality_switched`, `quality_switch_failed`,
+`recovery_action` and `gap_jump` event becomes a `stall`, `quality_switch`,
+`recovery_action` or `gap_jump` fact at the time the player emitted it, on the
+same path as live facts. A stall's onset is the fact time minus `durationMs`.
+A stall cancelled by pause, seek or destroy has no `recovered` fact. A stall or
+gap jump with a non-finite or negative number is skipped and counted in
+`diagnostic_limit_events`. A `terminate` recovery `reason` becomes `[redacted]`
+because it carries decoder error text, and a failed switch's error is dropped.
+The quality switch `reason`, which the stats report already exposes, and the
+other recovery reasons, fixed labels such as `stall` and `repeated gaps
+detected` or those of a custom RecoveryController, are kept, truncated to 64
+UTF-16 code units. Freezes are not recorded as events; the stats report counts
+them.
+
 The baseline contains session, request and track state, not earlier media
 receipts. An output observed during recording may refer to an input received
 before recording began, so its delivery may have no Object fact in the file.
