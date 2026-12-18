@@ -687,6 +687,13 @@ export interface MediaSourceLike extends VideoPlayoutCounters {
    */
   getBufferAheadUs?(): number | null;
 
+  /**
+   * Milliseconds since a detected stall began, or null when no detected stall
+   * is in progress. A stall that is still waiting for its detection threshold,
+   * or that recovered or was cancelled, reads null.
+   */
+  getDetectedStallElapsedMs?(): number | null;
+
   /** Set the shared media-element A/V rate, preserving pitch. Optional: outputs
    * require this capability and getBufferAheadUs to catch up. Called only when
    * maxCatchUpRate > 1; the player restores 1 on retirement. */

@@ -341,3 +341,57 @@ describe('startup adaptation with a modeled media source', () => {
     } finally { await f.destroy(); }
   });
 });
+
+describe('a counted stall still in progress', () => {
+  it('reports its elapsed time until it recovers, then adds it to the total', async () => {
+    const f = await fixture({ bufferUs: 0 });
+    try {
+      await f.feed(40);
+      let elapsedMs: number | null = null;
+      f.source.getDetectedStallElapsedMs = () => elapsedMs;
+      expect(f.player.stats.currentStallDurationMs).toBe(0);
+
+      elapsedMs = 250;
+      f.source.onStall!(250);
+      await flush(128);
+      let stats = f.player.stats;
+      expect(stats.stallCount).toBe(1);
+      expect(stats.currentStallDurationMs).toBe(250);
+      expect(stats.totalStallDurationMs).toBe(0);
+
+      elapsedMs = 65_000;                      // a stall that has not ended
+      expect(f.player.stats.currentStallDurationMs).toBe(65_000);
+
+      f.source.onStallRecovered!(65_100);
+      elapsedMs = null;
+      stats = f.player.stats;
+      expect(stats.currentStallDurationMs).toBe(0);
+      expect(stats.totalStallDurationMs).toBe(65_100);
+    } finally { await f.destroy(); }
+  });
+
+  it('reports nothing for a stall the player did not count', async () => {
+    const f = await fixture({ bufferUs: 0 });
+    try {
+      await f.feed(40);
+      f.source.getDetectedStallElapsedMs = () => 5_000;
+      expect(f.player.stats.currentStallDurationMs).toBe(0);
+      f.source.onStall!(1_000, 'media-gap');   // already resolved; nothing in progress
+      expect(f.player.stats.currentStallDurationMs).toBe(0);
+    } finally { await f.destroy(); }
+  });
+
+  it.each<[string, () => number | null]>([
+    ['negative', () => -1], ['not finite', () => Number.NaN],
+    ['throwing', () => { throw new Error('gone'); }],
+  ])('reads 0 for a %s reading', async (_label, read) => {
+    const f = await fixture({ bufferUs: 0 });
+    try {
+      await f.feed(40);
+      f.source.getDetectedStallElapsedMs = read;
+      f.source.onStall!(250);
+      await flush(128);
+      expect(f.player.stats.currentStallDurationMs).toBe(0);
+    } finally { await f.destroy(); }
+  });
+});

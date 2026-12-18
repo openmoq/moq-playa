@@ -943,6 +943,11 @@ export class CommandDispatcher {
     if (failures.length) throw new AggregateError(failures, 'Held frame release failed');
   }
 
+  /** Milliseconds since the admitted renderer stall began, or null when none is in progress. */
+  getDetectedStallElapsedMs(): number | null {
+    return this.stallStartedMs === null ? null : Math.max(0, this.nowMs() - this.stallStartedMs);
+  }
+
   /**
    * Flush all pending output — stop scheduled audio and discard queued frames.
    *
