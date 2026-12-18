@@ -2328,6 +2328,25 @@ export class MseMediaSource implements MediaSourceLike {
   }
 
   /**
+   * Video buffered after the playhead in microseconds, summed over every
+   * video range including any beyond a hole. Null without a video
+   * SourceBuffer or a readable position.
+   */
+  getVideoBufferedAfterPlayheadUs(): number | null {
+    const buffer = this.videoBuffer;
+    if (!buffer) return null;
+    const ranges = safeBuffered(buffer);
+    if (!ranges) return null;
+    try {
+      const ct = this.video.currentTime;
+      if (!Number.isFinite(ct)) return null;
+      let total = 0;
+      for (let i = 0; i < ranges.length; i++) total += Math.max(0, ranges.end(i) - Math.max(ranges.start(i), ct));
+      return total * 1_000_000;
+    } catch { return null; /* detached element or ranges */ }
+  }
+
+  /**
    * Get the committed group floor for a media type and source identity.
    * Returns undefined if no group has been committed yet.
    */
