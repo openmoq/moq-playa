@@ -17,6 +17,7 @@ const { applyPatch, validate } = fjp;
 import type { Catalog, CatalogTrack, Packaging } from './types.js';
 import { assertFiniteCatalogNumbers } from './catalog-validate.js';
 import { validateLocmafVersion } from './catalog-msf00.js';
+import { parsePackagingMetadata } from './catalog-msf02.js';
 
 /**
  * Extended result from cf01 parsing — includes raw document for future JSON Patch deltas.
@@ -308,6 +309,9 @@ function parseCf01Track(
         ...(typeof merged['targetLatency'] === 'number' ? { targetLatency: merged['targetLatency'] as number } : {}),
         ...(typeof merged['trackDuration'] === 'number' ? { trackDuration: merged['trackDuration'] as number } : {}),
         ...(typeof merged['locmafVersion'] === 'string' ? { locmafVersion: merged['locmafVersion'] as string } : {}),
+        // draft-einarsson-moq-locmaf-02 §5: a locmaf track's version key.
+        ...(packaging === 'locmaf' && 'packagingMetadata' in merged
+            ? { packagingMetadata: parsePackagingMetadata(merged['packagingMetadata'], 'locmaf') } : {}),
         // Flatten selectionParams onto track
         ...(selectionParams ? flattenSelectionParams(selectionParams) : {}),
     };

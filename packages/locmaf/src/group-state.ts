@@ -15,6 +15,7 @@ export class LocmafGroupState {
     private ref: LocmafHeader | null = null;
     private effective: LocmafEffectiveSamples | null = null;
     private bmdt = 0n;
+    private step = 0;
     private objectId = -1n;
 
     /** Whether a full header (or delta built on one) anchors this group. */
@@ -40,6 +41,11 @@ export class LocmafGroupState {
     /** BMDT of the previous chunk. */
     get baseMediaDecodeTime(): bigint {
         return this.bmdt;
+    }
+
+    /** The mfhd sequence-number step after the previous chunk; 0 after a full header (section 12.3). */
+    get sequenceStep(): number {
+        return this.step;
     }
 
     /** MOQT Object ID of the previous Object, or -1 before the first. */
@@ -68,6 +74,7 @@ export class LocmafGroupState {
         out.ref = this.ref === null ? null : this.ref.copy(true, budget);
         out.effective = this.effective;
         out.bmdt = this.bmdt;
+        out.step = this.step;
         out.objectId = this.objectId;
         return out;
     }
@@ -77,13 +84,18 @@ export class LocmafGroupState {
         this.ref = null;
         this.effective = null;
         this.bmdt = 0n;
+        this.step = 0;
     }
 
-    /** Record the represented fields and effective values of the chunk just processed. */
-    anchor(represented: LocmafHeader, effective: LocmafEffectiveSamples, objectId: bigint, budget?: LocmafReadBudget): void {
+    /**
+     * Record the represented fields and effective values of the chunk just
+     * processed, with its sequence-number step (0 for a full chunk).
+     */
+    anchor(represented: LocmafHeader, effective: LocmafEffectiveSamples, objectId: bigint, budget?: LocmafReadBudget, sequenceStep = 0): void {
         this.ref = represented.copy(true, budget);
         this.effective = effective;
         this.bmdt = effective.baseMediaDecodeTime;
+        this.step = sequenceStep;
         this.objectId = objectId;
     }
 

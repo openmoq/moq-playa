@@ -70,6 +70,11 @@ export function parseCmafChunk(chunk: Uint8Array, context: LocmafTrackContext): 
 
     const moofChildren = childBoxes(chunk, moof.contentStart, moof.end, S);
     if (moofChildren.some((b) => b.type !== 'mfhd' && b.type !== 'traf')) return outside('moof carries boxes outside the field model');
+    const mfhds = moofChildren.filter((b) => b.type === 'mfhd');
+    if (mfhds.length !== 1) return outside(`moof has ${mfhds.length} mfhd boxes`);
+    const mfhd = mfhds[0]!;
+    if (mfhd.end - mfhd.contentStart < 8) throw new LocmafFormatError(S, mfhd.start, "'mfhd' box too short for its fields");
+    const sequenceNumber = view.getUint32(mfhd.contentStart + 4);
     const trafs = moofChildren.filter((b) => b.type === 'traf');
     if (trafs.length !== 1) return outside(`moof has ${trafs.length} traf boxes`);
     const traf = trafs[0]!;
@@ -182,6 +187,7 @@ export function parseCmafChunk(chunk: Uint8Array, context: LocmafTrackContext): 
         flags,
         compositionTimeOffsets,
         cenc,
+        sequenceNumber,
     };
     return { fits: true, genBoxes, effective, mdat: payload, sencPerSampleIvSize };
 }

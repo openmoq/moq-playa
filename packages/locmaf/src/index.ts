@@ -25,8 +25,8 @@ export { MAX_VI64, encodeVi64, readVi64, vi64Length, vi64ToNumber, zigzagDecode,
 
 // ─── Element types, field IDs and the Object model ──────────────────
 
-export { LOCMAF_VERSION, LocmafElementType, LocmafFieldId, fieldKind, isCencField, isKnownField } from './fields.js';
-export type { LocmafFieldIdValue, LocmafFieldKind } from './fields.js';
+export { LOCMAF_VERSION, LOCMAF_VERSIONS, LocmafElementType, LocmafFieldId, fieldKind, isCencField, isKnownField } from './fields.js';
+export type { LocmafFieldIdValue, LocmafFieldKind, LocmafVersion } from './fields.js';
 export { LocmafHeader } from './model.js';
 export type { GenBox, LocmafObject, LocmafValue } from './model.js';
 
@@ -43,14 +43,15 @@ export type { LocmafTrackContext } from './track-context.js';
 // ─── Reconstruction ─────────────────────────────────────────────────
 
 export { LocmafGroupState } from './group-state.js';
-export { LocmafReconstructor, MAX_SAMPLE_COUNT, buildCanonicalChunk } from './reconstruct.js';
-export type { LocmafReconstruction, LocmafSampleReconstruction } from './reconstruct.js';
+export { LocmafReconstructor, MAX_SAMPLE_COUNT, buildCanonicalChunk, trackTrunVersionOne } from './reconstruct.js';
+export type { LocmafReconstruction, LocmafReconstructorOptions, LocmafSampleReconstruction } from './reconstruct.js';
 export { SAMPLE_IS_NON_SYNC, isSyncSampleFlags, totalDuration } from './effective.js';
 export type { LocmafCencSamples, LocmafEffectiveSamples } from './effective.js';
 
 // ─── Encoding ───────────────────────────────────────────────────────
 
 export { LocmafEncoder, deltaFields, representedFields } from './encoder.js';
+export type { LocmafEncoderOptions } from './encoder.js';
 export { extractEffectiveSamples, parseCmafChunk } from './cmaf-chunk.js';
 export type { CmafChunkParse } from './cmaf-chunk.js';
 

@@ -57,7 +57,7 @@ import { selectionIntentFromConfig } from './configured-selection.js';
 import type { LocHeaders } from '@openmoq/loc';
 import { LocmafFormatError, LocmafTrackDecoder, deserializeLocmafObject, readVi64, LocmafFrameReader, LocmafFrameReadError, LocmafReadLimitError, codecDescriptionFromInit, isCmafHeader, isSyncSampleFlags, readCmafChunkSamples, parseLocmafTrackContext, parseEmsgBoxes } from '@openmoq/locmaf';
 import type { LocmafFrameHeader, EmsgEvent, LocmafEffectiveSamples, GenBox, LocmafTrackContext } from '@openmoq/locmaf';
-import { resolveTrackDependencies, groupByAlt, parseSapTimeline, parseEventTimeline, parseMediaTimeline, CMSF_SAP_EVENT_TYPE, isTrackPackagingSupported,
+import { resolveTrackDependencies, groupByAlt, parseSapTimeline, parseEventTimeline, parseMediaTimeline, CMSF_SAP_EVENT_TYPE, isTrackPackagingSupported, locmafVersionOf,
   fieldsFromCatalogText, identityKey, namespaceFieldsOf, sameNamespaceFields } from '@openmoq/msf';
 
 import { TypedEmitter } from './emitter.js';
@@ -4036,10 +4036,11 @@ export class MoqtPlayer {
       throw new Error(`Unknown video track: "${trackName}"`);
     }
     // Packaging: draft-ietf-moq-msf-00 §5.1.12; draft-ietf-moq-msf-01/02 §5.2.4.
-    // draft-einarsson-moq-locmaf-01 §5: MUST NOT subscribe to an unsupported locmafVersion.
+    // draft-einarsson-moq-locmaf-02 §5: MUST NOT subscribe to a missing or unsupported LOCMAF version.
     if (!isTrackPackagingSupported(targetTrack)) {
+      const version = locmafVersionOf(targetTrack);
       const reason = targetTrack.packaging === 'locmaf'
-        ? `unsupported locmafVersion "${targetTrack.locmafVersion ?? ''}" (LOCMAF §5)`
+        ? (version === undefined ? 'no LOCMAF version (LOCMAF §5)' : `unsupported LOCMAF version "${version}" (LOCMAF §5)`)
         : `unsupported packaging "${targetTrack.packaging}" (MSF-00 §5.1.12; MSF-01/02 §5.2.4)`;
       throw new Error(`Cannot switch to "${trackName}": ${reason}`);
     }
@@ -8134,7 +8135,7 @@ export class MoqtPlayer {
       // already accepted. Labels and unrelated catalog additions may change.
       const fields = ['role', 'packaging', 'codec', 'mimeType', 'locmafVersion', 'renderGroup',
         'altGroup', 'isLive', 'width', 'height', 'samplerate', 'channelConfig', 'timescale', 'initTrack'] as const;
-      if (fields.some(field => prepared[field] !== track[field])) {
+      if (fields.some(field => prepared[field] !== track[field]) || locmafVersionOf(prepared) !== locmafVersionOf(track)) {
         throw new Error(`replacement ${mediaType} selection configuration changed during preparation`);
       }
       const subscribed = [...prep.media.values()].some(sub => sub.mediaType === mediaType
@@ -17241,7 +17242,7 @@ export class MoqtPlayer {
         && BigInt(entry.location[0]) === plan.location.groupId && BigInt(entry.location[1]) === plan.location.objectId);
       const nowMs = performance.now();
       if (!Number.isFinite(nowMs) || sw.deadlineMs === undefined || nowMs >= sw.deadlineMs
-          || !current() || !common() || !indexed || !actual || profile.some(field => actual[field] !== target[field])
+          || !current() || !common() || !indexed || !actual || profile.some(field => actual[field] !== target[field]) || locmafVersionOf(actual) !== locmafVersionOf(target)
           || !this.qualityController?.eligibleLadder(this.activeVideoSet(old)).includes(actual)) {
         throw new Error('Playing frame rendition declaration or index changed');
       }
@@ -17468,7 +17469,7 @@ export class MoqtPlayer {
       }
       const current = this.catalogTrackFor(snapshot.name, targetNs, 'video');
       const currentInit = current && this.locSeekFrameInit(current);
-      if (!current || profileFields.some(field => current[field] !== snapshot[field])
+      if (!current || profileFields.some(field => current[field] !== snapshot[field]) || locmafVersionOf(current) !== locmafVersionOf(snapshot)
           || !this.qualityController?.eligibleLadder(this.activeVideoSet(old)).includes(current)
           || (init === undefined) !== (currentInit === undefined) || init && currentInit && !MoqtPlayer.sameBytes(init, currentInit)) {
         throw new Error('Frame quality target configuration changed during preparation');

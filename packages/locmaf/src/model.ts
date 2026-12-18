@@ -40,7 +40,8 @@ export class LocmafHeader {
     /**
      * Set a known field.
      * @throws {TypeError} for an unknown ID, a value of the wrong kind, field 27
-     *   in a full header (section 10.4) or field 10 in a delta header (section 12.2).
+     *   in a full header (section 10.4), field 10 or 18 in a delta header
+     *   (sections 12.2, 10.1), or field 20 in a full header (section 12.3).
      */
     set(id: number, value: LocmafValue): void {
         const kind = fieldKind(id);
@@ -52,6 +53,12 @@ export class LocmafHeader {
         }
         if (!this.full && id === LocmafFieldId.TFDT_BASE_MEDIA_DECODE_TIME) {
             throw new TypeError('field 10 is full-only (section 12.2)');
+        }
+        if (!this.full && id === LocmafFieldId.MFHD_SEQUENCE_NUMBER) {
+            throw new TypeError('field 18 is full-only (section 10.1)');
+        }
+        if (this.full && id === LocmafFieldId.MFHD_SEQUENCE_NUMBER_STEP) {
+            throw new TypeError('field 20 is delta-only (section 12.3)');
         }
         const expected = kind === 'scalar' ? 'scalar' : kind === 'bytes' ? 'bytes' : 'list';
         if (value.kind !== expected) {

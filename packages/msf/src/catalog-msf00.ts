@@ -263,11 +263,13 @@ export function validateReferences(catalog: {
 }
 
 /**
- * Validate the LOCMAF locmafVersion presence rule: it MUST be present (as a JSON
- * string) when packaging is "locmaf" and MUST NOT be present otherwise. The
- * version VALUE is not checked here — an unsupported version parses and is
+ * Validate the draft-01 locmafVersion field: when present it MUST be a JSON
+ * string, and it MUST NOT be present unless packaging is "locmaf". A locmaf
+ * track may omit it: draft-02 signals the version in packagingMetadata
+ * instead. A missing or unsupported version is not a parse error; the track is
  * excluded from subscription by `isTrackPackagingSupported`.
  * @see draft-einarsson-moq-locmaf-01 §5
+ * @see draft-einarsson-moq-locmaf-02 §5
  */
 export function validateLocmafVersion(track: {
     readonly name: string;
@@ -275,9 +277,9 @@ export function validateLocmafVersion(track: {
     readonly locmafVersion?: unknown;
 }): void {
     if (track.packaging === 'locmaf') {
-        if (typeof track.locmafVersion !== 'string') {
+        if (track.locmafVersion !== undefined && typeof track.locmafVersion !== 'string') {
             throw new Error(
-                `Track "${track.name}": locmafVersion is required and must be a string when packaging is "locmaf" (LOCMAF §5)`,
+                `Track "${track.name}": locmafVersion must be a string when present (LOCMAF §5)`,
             );
         }
     } else if (track.locmafVersion !== undefined) {
@@ -356,10 +358,10 @@ export function parseTrack(
         );
     }
 
-    // LOCMAF §5: locmafVersion (a JSON string) required iff packaging="locmaf".
-    // Checked on the RAW value so a non-string is rejected, not silently dropped.
-    // An unsupported version is NOT a parse error — the track is filtered at
-    // selection time (isTrackPackagingSupported).
+    // LOCMAF §5: locmafVersion is a JSON string, only on a locmaf track. Checked
+    // on the RAW value so a non-string is rejected, not silently dropped. A
+    // missing or unsupported version is NOT a parse error — the track is
+    // filtered at selection time (isTrackPackagingSupported).
     validateLocmafVersion({ name, packaging, locmafVersion: obj['locmafVersion'] });
 
     // §7.2 / §8.2: mediatimeline/eventtimeline tracks MUST carry a depends array
@@ -481,13 +483,18 @@ export function extractRecognizedOptionalFields(
             ...(typeof obj['encryptionScheme'] === 'string' ? { encryptionScheme: obj['encryptionScheme'] } : {}),
             ...('authInfo' in obj ? { authInfo: obj['authInfo'] } : {}),
             ...('packagingMetadata' in obj
-                ? { packagingMetadata: parsePackagingMetadata(obj['packagingMetadata'], obj['packaging'] ?? 'loc') } : {}),
+                ? { packagingMetadata: parsePackagingMetadata(obj['packagingMetadata'], obj['packaging']) } : {}),
         } : {}),
         // CMSF extensions (draft-ietf-moq-cmsf-00 §3.5.2)
         ...(typeof obj['maxGrpSapStartingType'] === 'number' ? { maxGrpSapStartingType: obj['maxGrpSapStartingType'] } : {}),
         ...(typeof obj['maxObjSapStartingType'] === 'number' ? { maxObjSapStartingType: obj['maxObjSapStartingType'] } : {}),
-        // LOCMAF (draft-einarsson-moq-locmaf-01 §5)
+        // LOCMAF: the draft-01 locmafVersion field, as sent. A draft-02 track
+        // signals its version in packagingMetadata instead, which is read for a
+        // locmaf track (or a delta op that inherits its packaging) in every
+        // catalog draft; locmafVersionOf() resolves the two.
         ...(typeof obj['locmafVersion'] === 'string' ? { locmafVersion: obj['locmafVersion'] } : {}),
+        ...(!msfDraft && (obj['packaging'] === 'locmaf' || obj['packaging'] === undefined) && 'packagingMetadata' in obj
+            ? { packagingMetadata: parsePackagingMetadata(obj['packagingMetadata'], obj['packaging']) } : {}),
         // MSF-01 / CMSF-01
         ...(typeof obj['initRef'] === 'string' ? { initRef: obj['initRef'] } : {}),               // §5.2.13
         ...(obj['template'] !== undefined ? { template: parseTemplate(trackName, obj['template']) } : {}), // §5.2.15

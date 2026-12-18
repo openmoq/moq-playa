@@ -51,7 +51,7 @@ describe('LocmafReconstructor, full headers', () => {
         expect(c.tfhd.defaultSampleSize).toBe(120);
         expect(c.tfdt).toEqual({ version: 1, bmdt: 9000n });
         expect(c.trun.flags).toBe(0x000001);
-        expect(c.trun.version).toBe(0);
+        expect(c.trun.version).toBe(1); // video without an edit list (15.6)
         expect(c.trun.sampleCount).toBe(1);
         expect(c.trun.dataOffset).toBe(c.moof.length + 8);
         expect(c.mdat.length).toBe(120);
@@ -159,8 +159,13 @@ describe('LocmafReconstructor, full headers', () => {
         // A negative offset below int32, and a positive one above uint32.
         expect(sectionOf(setList(fullHeader(1, 0), F.TRUN_SAMPLE_COMPOSITION_TIME_OFFSETS, [(1n << 32n) + 1n]), new Uint8Array(1))).toBe('18');
         expect(sectionOf(setList(fullHeader(1, 0), F.TRUN_SAMPLE_COMPOSITION_TIME_OFFSETS, [1n << 33n]), new Uint8Array(1))).toBe('18');
-        // 2^32-1 as the only (non-negative) offset still fits trun v0.
-        const v0 = chunk(setList(fullHeader(1, 0), F.TRUN_SAMPLE_COMPOSITION_TIME_OFFSETS, [(1n << 33n) - 2n]), new Uint8Array(1));
+        // 2^32-1 as the only (non-negative) offset fits trun v0, which 0.3
+        // reconstructs for video; from 0.4 a video track without an edit list
+        // gets a v1 trun, which cannot hold it.
+        const above = setList(fullHeader(1, 0), F.TRUN_SAMPLE_COMPOSITION_TIME_OFFSETS, [(1n << 33n) - 2n]);
+        expect(sectionOf(above, new Uint8Array(1))).toBe('18');
+        const v0 = new LocmafReconstructor({ version: '0.3' }).reconstruct({ kind: 'moof', genBoxes: [], header: above, mdat: new Uint8Array(1) },
+            new LocmafGroupState(), context, 0n);
         expect(inspectChunk(v0.bytes).trun.samples[0]!.cto).toBe(0xffffffff);
     });
 

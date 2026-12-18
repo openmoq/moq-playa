@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto';
 import type { LoadedTrack } from '../../examples/node-publisher/src/fixture.js';
-import { TrackObjectSource } from '../../examples/node-publisher/src/track-packager.js';
+import { PUBLISHED_LOCMAF_VERSION, TrackObjectSource } from '../../examples/node-publisher/src/track-packager.js';
 import { LocmafTrackDecoder, buildCanonicalChunk, deserializeLocmafObject,
   parseCmafChunk, sliceFrames } from '../../packages/locmaf/src/index.js';
 
 /** Local encode/decode proof, not an independent LOCMAF conformance oracle. */
 export function inspectLocmafTrack(track: LoadedTrack, objectGroups?: readonly (readonly Uint8Array[])[]) {
   const source = new TrackObjectSource(track, 'locmaf');
-  const decoder = new LocmafTrackDecoder(track.initData);
+  const decoder = new LocmafTrackDecoder(track.initData, { version: PUBLISHED_LOCMAF_VERSION });
   const groups = objectGroups ?? [source.objectsForGroup(0), source.objectsForGroup(1)];
   if (groups.length < 2) throw new Error(`${track.meta.name}: qualification needs two LOCMAF groups`);
   let full = 0;
@@ -26,7 +26,7 @@ export function inspectLocmafTrack(track: LoadedTrack, objectGroups?: readonly (
       const decoded = decoder.push(BigInt(groupId), BigInt(objectId), bytes);
       const original = parseCmafChunk(chunks[objectId]!, decoder.context);
       if (!original.fits || decoded.kind !== 'chunk') throw new Error(`${track.meta.name}: LOCMAF reconstruction failed`);
-      const canonical = buildCanonicalChunk(original.genBoxes, original.effective, original.mdat, decoder.context);
+      const canonical = buildCanonicalChunk(original.genBoxes, original.effective, original.mdat, decoder.context, undefined, PUBLISHED_LOCMAF_VERSION);
       if (!equal(decoded.bytes, canonical)) {
         const offset = canonical.findIndex((byte, i) => byte !== decoded.bytes[i]);
         throw new Error(`${track.meta.name}: group ${groupId} object ${objectId} reconstructed canonical chunk differs at byte ${offset}`);

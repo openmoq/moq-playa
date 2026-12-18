@@ -71,18 +71,34 @@ export function validateMsf02Fields(obj: Record<string, unknown>, partial = fals
     }
 }
 
-/** MSF-02 §5.2.5: known keys only, first occurrence wins. */
+/**
+ * Keys each packaging defines for packagingMetadata: LOC's streamMapping
+ * (MSF-02 §5.2.5), and LOCMAF's version (draft-einarsson-moq-locmaf-02 §5).
+ */
+const PACKAGING_METADATA_KEYS: Readonly<Record<string, readonly string[]>> = {
+    loc: ['streamMapping'],
+    locmaf: ['version'],
+};
+
+/**
+ * MSF-02 §5.2.5: known keys only, first occurrence wins. With `packaging`
+ * undefined (a delta clone or update that inherits it) the keys of every known
+ * packaging are kept and no default is applied; the merged track is filtered
+ * by its own packaging when it is resolved.
+ */
 export function parsePackagingMetadata(raw: unknown, packaging: unknown): Readonly<Record<string, string>> {
     const result: Record<string, string> = {};
-    if (packaging !== 'loc') return result;
+    const keys = packaging === undefined ? Object.values(PACKAGING_METADATA_KEYS).flat()
+        : typeof packaging === 'string' ? PACKAGING_METADATA_KEYS[packaging] : undefined;
+    if (keys === undefined) return result;
     if (typeof raw === 'string') {
         for (const pair of raw.split(';')) {
             const equals = pair.indexOf('=');
             if (equals < 1) continue;
             const key = pair.slice(0, equals), value = pair.slice(equals + 1);
-            if (key === 'streamMapping' && !(key in result) && value && !/[\s=;]/.test(value)) result[key] = value;
+            if (keys.includes(key) && !(key in result) && value && !/[\s=;]/.test(value)) result[key] = value;
         }
     }
-    result['streamMapping'] ??= 'group';
+    if (packaging === 'loc') result['streamMapping'] ??= 'group';
     return result;
 }

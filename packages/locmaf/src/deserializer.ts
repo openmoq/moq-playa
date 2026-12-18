@@ -4,7 +4,7 @@
  * Returned genBox payloads, rawBoxes bytes and the mdat payload are subarrays
  * of the input (no copy): the draft carries them verbatim (sections 8.3, 9.4).
  *
- * @see draft-einarsson-moq-locmaf-01 sections 7, 8, 9, 18
+ * @see draft-einarsson-moq-locmaf-02 sections 7, 8, 9, 18
  * @module
  */
 
@@ -167,6 +167,12 @@ function checkRestriction(full: boolean, id: number, offset: number): void {
     }
     if (!full && id === LocmafFieldId.TFDT_BASE_MEDIA_DECODE_TIME) {
         throw new LocmafFormatError('12.2', offset, 'field 10 in a delta header');
+    }
+    if (!full && id === LocmafFieldId.MFHD_SEQUENCE_NUMBER) {
+        throw new LocmafFormatError('10.1', offset, 'field 18 in a delta header');
+    }
+    if (full && id === LocmafFieldId.MFHD_SEQUENCE_NUMBER_STEP) {
+        throw new LocmafFormatError('12.3', offset, 'field 20 in a full header');
     }
 }
 

@@ -6,6 +6,7 @@
 
 import { describe, it, expect, vi } from 'vitest';
 import { parseCatalogFormat01, applyCf01Patch } from './catalog-cf01.js';
+import { isTrackPackagingSupported } from './selection.js';
 
 // ─── Test data: moq-rs style catalog ──────────────────────────────────
 
@@ -229,9 +230,11 @@ describe('parseCatalogFormat01', () => {
         expect(t.locmafVersion).toBe('0.3');
     });
 
-    it('rejects a locmaf track without locmafVersion (draft-einarsson-moq-locmaf-01 §5)', () => {
+    it('parses a locmaf track without a version, which is not subscribed (draft-einarsson-moq-locmaf-02 §5)', () => {
         const catalog = { version: 1, streamingFormat: 1, tracks: [{ name: 'v', packaging: 'locmaf' }] };
-        expect(() => parseCatalogFormat01(JSON.stringify(catalog))).toThrow(/locmafVersion/);
+        const t = parseCatalogFormat01(JSON.stringify(catalog)).catalog.tracks[0]!;
+        expect(t.locmafVersion).toBeUndefined();
+        expect(isTrackPackagingSupported(t)).toBe(false);
     });
 
     it('defaults packaging to cmaf when absent everywhere (interop mode)', () => {

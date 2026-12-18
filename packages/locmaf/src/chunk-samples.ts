@@ -27,7 +27,7 @@
 
 import type { LocmafEffectiveSamples } from './effective.js';
 import { LocmafFormatError } from './errors.js';
-import { childBoxes, viewOf, type IsoBoxHeader } from './iso-box.js';
+import { childBoxes, findChild, viewOf, type IsoBoxHeader } from './iso-box.js';
 import type { GenBox } from './model.js';
 import { MAX_SAMPLE_COUNT } from './reconstruct.js';
 import type { LocmafTrackContext } from './track-context.js';
@@ -137,6 +137,8 @@ function readCmafSamplesInBoxes(chunk: Uint8Array, context: LocmafTrackContext,
         genBoxes.push({ type: box.type, payload: chunk.subarray(box.start + headerBytes, box.end) });
     }
 
+    const mfhd = findChild(chunk, moof.contentStart, moof.end, 'mfhd', S, budget);
+    const sequenceNumber = mfhd !== undefined && mfhd.end - mfhd.contentStart >= 8 ? view.getUint32(mfhd.contentStart + 4) : 0;
     const traf = selectTraf(chunk, moof, context, budget);
     const children = childBoxes(chunk, traf.contentStart, traf.end, S, budget);
     let tfhd: IsoBoxHeader | undefined, tfdt: IsoBoxHeader | undefined;
@@ -255,7 +257,7 @@ function readCmafSamplesInBoxes(chunk: Uint8Array, context: LocmafTrackContext,
     budget?.claimEntries(1); // chunk result record
     return {
         genBoxes,
-        effective: { baseMediaDecodeTime, sampleDescriptionIndex, durations, sizes, flags, compositionTimeOffsets, cenc: null },
+        effective: { baseMediaDecodeTime, sampleDescriptionIndex, durations, sizes, flags, compositionTimeOffsets, cenc: null, sequenceNumber },
         mdat: gather(chunk, ranges, budget),
     };
 }
