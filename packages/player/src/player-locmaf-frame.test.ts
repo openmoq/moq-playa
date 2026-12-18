@@ -606,6 +606,23 @@ describe('LOCMAF event-only tracks (draft-einarsson-moq-locmaf-01 §14)', () => 
     ));
   }
 
+  it('a configured delivery timeout keeps the LargestObject default on a LOCMAF event-only track', async () => {
+    const { adapter, subscribedNames } = await bootPlayer(cmsfCatalog(
+      [
+        { ...LOCMAF_VIDEO, initRef: 'v' },
+        { name: 'events', packaging: 'locmaf', locmafVersion: '0.3', isLive: true, role: 'metadata', depends: ['video'], initRef: 'e' },
+      ],
+      [
+        { id: 'v', type: 'inline', data: b64(videoInitBytes) },
+        { id: 'e', type: 'inline', data: b64(vector('init.mp4')) },
+      ],
+    ), { deliveryTimeoutMs: 3000 });
+    expect(subscribedNames()).toContain('events');
+    const call = (adapter.subscribe as any).mock.calls.find((c: any[]) => new TextDecoder().decode(c[1]) === 'events');
+    expect(call[2].subscriptionFilter).toEqual({ type: 'LargestObject' });
+    expect(call[2].deliveryTimeout).toEqual(varint(3000n));
+  });
+
   it('subscribes a non-media locmaf track that depends on the selected video and emits its emsg boxes as locmaf_event', async () => {
     const { player, adapter, errors, subscribedNames, reqIdFor } = await bootWithEvents();
     expect(subscribedNames()).toContain('events');

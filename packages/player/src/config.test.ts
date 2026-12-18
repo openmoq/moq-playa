@@ -373,6 +373,15 @@ describe('validateConfig', () => {
     expect(() => validateConfig(minConfig({ deliveryTimeoutMs: 0 }))).toThrow(RangeError);
   });
 
+  // ── subgroupDeliveryTimeoutMs (d18 §10.2.3) ──
+
+  it('accepts a positive integer subgroupDeliveryTimeoutMs and rejects anything else', () => {
+    expect(() => validateConfig(minConfig({ subgroupDeliveryTimeoutMs: 2500 }))).not.toThrow();
+    for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => validateConfig(minConfig({ subgroupDeliveryTimeoutMs: bad })), String(bad)).toThrow(RangeError);
+    }
+  });
+
   // ── catchUpRecoveryMs (§5.1.16) ──
 
   it('rejects catchUpRecoveryMs <= 0', () => {

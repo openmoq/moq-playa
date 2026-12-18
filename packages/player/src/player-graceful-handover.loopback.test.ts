@@ -509,6 +509,26 @@ describe.each([16, 18, 22, 23] as const)('draft-%i graceful session handover', d
     } finally { await h.destroy(); }
   });
 
+  it('keeps the default VOD filter and a configured delivery timeout on replacement media', async () => {
+    const vod = JSON.parse(dec.decode(catalog())) as { tracks: Array<{ isLive: boolean }> };
+    for (const track of vod.tracks) track.isLive = false;
+    const payload = enc.encode(JSON.stringify(vod));
+    const h = await fixture(draft, { oldCatalog: payload, config: { deliveryTimeoutMs: 3000 } });
+    const subscribe = vi.spyOn(h.next.client, 'subscribe');
+    try {
+      await h.old.goaway();
+      await h.next.accept('catalog', 100n);
+      await h.next.send('catalog', payload);
+      await flush(512);
+      const media = subscribe.mock.calls.filter(c => ['video', 'audio'].includes(dec.decode(c[1])));
+      expect(media).toHaveLength(2);
+      for (const call of media) {
+        expect(call[2]).toMatchObject({ subscriptionFilter: { type: 'AbsoluteStart', startGroup: varint(0n), startObject: varint(0n) },
+          deliveryTimeout: varint(3000n) });
+      }
+    } finally { await h.destroy(); }
+  });
+
   it('continues established media while the replacement transport is pending', async () => {
     const h = await fixture(draft, { holdTransport: true });
     try {

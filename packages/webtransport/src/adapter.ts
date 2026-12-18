@@ -158,6 +158,11 @@ export interface TrackSubscribeOptions extends AuthorizationOptions, RequestOwne
    */
   readonly deliveryTimeout?: SubscribeOptions['deliveryTimeout'];
   /**
+   * SUBGROUP_DELIVERY_TIMEOUT (d18 §10.2.3, 0x06), in milliseconds; draft 18 and
+   * later only. It also floors the terminal-alias guard (§10.11).
+   */
+  readonly subgroupDeliveryTimeout?: SubscribeOptions['subgroupDeliveryTimeout'];
+  /**
    * draft-22 §3.4 FILL_PARAMETERS: the publisher also delivers the fill range on
    * a fill fetch stream. Its objects reach the connection's `onObject` like FETCH
    * objects; `onDataStream` announces the stream with `fill: true` and this
@@ -2604,14 +2609,15 @@ export class MoqtConnection {
   /**
    * Effective §8 delivery timeout for a SUBSCRIBE-initiated subscription: the peer's
    * Track Properties (in the SUBSCRIBE_OK `okMsg`) combined with OUR requested
-   * Message Parameters. Our SUBSCRIBE API exposes only the object timeout
-   * (DELIVERY_TIMEOUT, 0x02); the subscriber subgroup timeout is absent (0).
+   * Message Parameters: the object timeout (DELIVERY_TIMEOUT / OBJECT_DELIVERY_TIMEOUT,
+   * 0x02) and, from draft 18, the subgroup timeout (SUBGROUP_DELIVERY_TIMEOUT, 0x06).
+   * An absent value is 0.
    */
-  private effectiveDeliveryTimeoutMs(subObjectMs: number | undefined, okMsg: DecodedControlMessage): number {
+  private effectiveDeliveryTimeoutMs(subObjectMs: number | undefined, okMsg: DecodedControlMessage, subSubgroupMs?: number): number {
     const props = this.trackPropsOf(okMsg);
     return this.combineDeliveryTimeoutMs(
       this.trackPropMs(props, 0x02n) ?? 0, this.trackPropMs(props, 0x06n) ?? 0,
-      subObjectMs ?? 0, 0,
+      subObjectMs ?? 0, subSubgroupMs ?? 0,
     );
   }
 
@@ -3355,6 +3361,9 @@ export class MoqtConnection {
     if (options?.groupOrder !== undefined) subscribeOpts.groupOrder = options.groupOrder;
     if (options?.deliveryTimeout !== undefined) {
       subscribeOpts.deliveryTimeout = options.deliveryTimeout;
+    }
+    if (options?.subgroupDeliveryTimeout !== undefined) {
+      subscribeOpts.subgroupDeliveryTimeout = options.subgroupDeliveryTimeout;
     }
     if (options?.fill !== undefined) {
       subscribeOpts.fill = options.fill;
@@ -4492,8 +4501,9 @@ export class MoqtConnection {
         this.aliasPublisherTimeout.set(alias, {
           obj: this.trackPropMs(okProps, 0x02n) ?? 0, sub: this.trackPropMs(okProps, 0x06n) ?? 0,
         });
+        const requested = this.session.getSubscription(reqId);
         const eff = this.effectiveDeliveryTimeoutMs(
-          this.session.getSubscription(reqId)?.requestedDeliveryTimeoutMs, msg,
+          requested?.requestedDeliveryTimeoutMs, msg, requested?.requestedSubgroupDeliveryTimeoutMs,
         );
         if (eff > 0) this.aliasDeliveryTimeoutMs.set(alias, eff);
         raw.resolve?.(raw.sub);

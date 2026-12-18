@@ -321,6 +321,20 @@ describe('draft-23 MAX_CONTROL_MESSAGE_SIZE (§9.1.8)', () => {
   });
 });
 
+for (const draft of [18, 22, 23] as const) {
+  it(`draft${draft} SUBSCRIBE carries SUBGROUP_DELIVERY_TIMEOUT beside the object timeout, and retains both`, () => {
+    // d18 §10.2.3 / §10.2.4; d22 and d23 keep 0x06 and 0x02 in SUBSCRIBE.
+    const session = established(draft);
+    const { requestId, actions } = session.subscribe(namespace, name,
+      { deliveryTimeout: varint(4000n), subgroupDeliveryTimeout: varint(2500n) });
+    const subscribe = sent(actions).find((m) => m.type === 'SUBSCRIBE') as { parameters: Parameters } | undefined;
+    expect(subscribe?.parameters.get(0x06n)).toEqual([varint(2500n)]);
+    expect(subscribe?.parameters.get(0x02n)).toEqual([varint(4000n)]);
+    expect(session.getSubscription(requestId)?.requestedSubgroupDeliveryTimeoutMs).toBe(2500);
+    expect(session.getSubscription(requestId)?.requestedDeliveryTimeoutMs).toBe(4000);
+  });
+}
+
 it('SessionError is still exported for fetch acceptance misuse', () => {
   expect(() => established(23, 'server').acceptFetch(5n)).toThrow(SessionError);
 });
