@@ -105,3 +105,22 @@ export function parsePackagingMetadata(raw: unknown, packaging: unknown): Readon
     if (packaging === 'loc') result['streamMapping'] ??= 'group';
     return result;
 }
+
+// MSF-02 §§5.1.6, 5.3 inherit the whole attribute across deltas, even when
+// §5.2.5 hides its keys. Shallow track copies share the projection until
+// an override replaces it. Remember absence too, so LOC defaults stay implicit.
+type PackagingMetadata = Readonly<Record<string, string>>;
+const metadataSources = new WeakMap<PackagingMetadata, string | undefined>();
+
+export function parsePackagingMetadataWithSource(raw: unknown, packaging: unknown): PackagingMetadata {
+    const metadata = parsePackagingMetadata(raw, packaging);
+    metadataSources.set(metadata, typeof raw === 'string' ? raw : undefined);
+    return metadata;
+}
+
+export function packagingMetadataSource(metadata: PackagingMetadata | undefined): string | undefined {
+    if (metadata === undefined) return undefined;
+    if (metadataSources.has(metadata)) return metadataSources.get(metadata);
+    // Caller-built records and structured clones retain only visible keys.
+    return Object.entries(metadata).map(([key, value]) => `${key}=${value}`).join(';');
+}

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { parseMsfCatalog, parseMsf02Delta, applyMsf02Delta, parseMsf01Delta, applyMsf01Delta } from './index.js';
+import { isTrackPackagingSupported, locmafVersionOf, type CatalogState, type CatalogTrack } from './index.js';
 import { CatalogManager } from '../../player/src/catalog-manager.js';
 const video = { name: 'v', packaging: 'loc', isLive: true, role: 'video', codec: 'avc1', bitrate: 1, framerate: 30 };
 const base = () => { const cat = parseMsfCatalog(JSON.stringify({ version: 'draft-02', tracks: [video] }), ['live/show', 'one']); return { ...cat, tracks: [...cat.tracks] }; };
@@ -91,4 +92,83 @@ it.each(['[]', '{"version":"draft-02"}', '{"tracks":[]}',
 it('lists update among the draft-02 operation alternatives', () => {
     expect(() => parseMsf02Delta(delta('unknown', []))).toThrow(/expected one of add, remove, clone, update/);
     expect(() => parseMsf01Delta(delta('unknown', []))).toThrow(/expected one of add, remove, clone \(§5.3\)/);
+});
+
+describe('packaging metadata inherited through CMAF (MSF-02 §§5.1.6, 5.2.5, 5.3)', () => {
+    const ns = ['live/show', 'one'];
+    const source = { ...video, packaging: 'locmaf', initData: 'AAAA', packagingMetadata: 'version=0.4' };
+    const cmaf = { ...source, name: 'c', packaging: 'cmaf' };
+    const clone = { op: 'clone', tracks: [{ parentName: 'v', name: 'c', packaging: 'cmaf' }] };
+    const update = { op: 'update', tracks: [{ parentName: 'v', packaging: 'cmaf' }] };
+    const back = (parentName: string, packagingMetadata?: string, packaging = 'locmaf') =>
+        ({ op: 'clone', tracks: [{ parentName, name: 'copy', packaging, packagingMetadata }] });
+    function full(track: object, version = 'draft-02') {
+        const catalog = parseMsfCatalog(JSON.stringify({ version, tracks: [track] }), ns);
+        return { ...catalog, tracks: [...catalog.tracks] };
+    }
+    function run(state: CatalogState, ...deltaUpdate: unknown[]) {
+        const json = JSON.stringify({ generatedAt: 2, deltaUpdate });
+        return state.msfDraft === 'draft-02' ? applyMsf02Delta(state, parseMsf02Delta(json), ns)
+            : applyMsf01Delta(state, parseMsf01Delta(json), ns);
+    }
+    const summary = (t: CatalogTrack) => [t.packaging, t.packagingMetadata, locmafVersionOf(t), isTrackPackagingSupported(t)];
+    const supported = ['locmaf', { version: '0.4' }, '0.4', true];
+
+    it.each([
+        ['draft-02', 'clone', clone, 'c'], ['draft-02', 'update', update, 'v'], ['draft-01', 'clone', clone, 'c'],
+    ] as const)('%s %s then clone agrees with a full catalog in one or two deltas', (draft, _, first, parent) => {
+        const start = full(source, draft);
+        const expected = summary(full({ ...source, name: 'copy' }, draft).tracks[0]!);
+        expect(expected).toEqual(supported);
+        const together = run(start, first, back(parent));
+        const middle = run(start, first);
+        const split = run(middle, back(parent));
+        expect(summary(start.tracks[0]!)).toEqual(supported);
+        if (draft === 'draft-02') {
+            const intermediate = summary(full({ ...cmaf, name: parent }).tracks[0]!);
+            expect(intermediate).toEqual(['cmaf', {}, undefined, true]);
+            for (const state of [together, middle, split]) {
+                expect(summary(state.tracks.find(t => t.name === parent)!)).toEqual(intermediate);
+            }
+        }
+        expect(summary(together.tracks.at(-1)!)).toEqual(expected);
+        expect(summary(split.tracks.at(-1)!)).toEqual(expected);
+    });
+
+    it.each(['version=9.9', 'streamMapping=object', ''])('replaces the entire attribute with "%s"', packagingMetadata => {
+        const expected = summary(full({ ...source, packagingMetadata }).tracks[0]!);
+        expect(expected).toEqual(packagingMetadata === 'version=9.9'
+            ? ['locmaf', { version: '9.9' }, '9.9', false] : ['locmaf', {}, undefined, false]);
+        for (const [first, parent] of [[clone, 'c'], [update, 'v']] as const) {
+            expect(summary(run(run(full(source), first), back(parent, packagingMetadata)).tracks.at(-1)!)).toEqual(expected);
+        }
+    });
+
+    it.each(['full', 'add', 'update'])('inherits a version declared on CMAF via %s', origin => {
+        const middle = origin === 'full' ? full(cmaf) : origin === 'add'
+            ? run(full(video), { op: 'add', tracks: [cmaf] })
+            : run(full(video), { op: 'update', tracks: [{ ...cmaf, name: 'v', parentName: 'v' }] });
+        const parent = middle.tracks.at(-1)!;
+        expect(summary(parent)).toEqual(['cmaf', {}, undefined, true]);
+        expect(summary(run(middle, back(parent.name)).tracks.at(-1)!)).toEqual(supported);
+    });
+
+    it.each([
+        ['loc', 'streamMapping=object', { streamMapping: 'object' }, undefined, true],
+        ['loc', undefined, { streamMapping: 'group' }, undefined, true],
+        ['locmaf', 'version=;version=0.4', { version: '' }, undefined, false],
+        ['locmaf', 'version=0.4;version=0.3', { version: '0.4' }, '0.4', true],
+    ] as const)('restores %s with %s across two deltas', (packaging, packagingMetadata, keys, version, allowed) => {
+        const start = full({ ...source, packaging, packagingMetadata });
+        const result = run(run(start, clone), back('c', undefined, packaging));
+        expect(summary(result.tracks.at(-1)!)).toEqual([packaging, keys, version, allowed]);
+    });
+
+    it('preserves the inherited version across catalog manager calls', () => {
+        const manager = new CatalogManager(ns);
+        manager.processCatalogObject(encode({ version: 'draft-02', tracks: [source] }));
+        manager.processCatalogObject(encode({ generatedAt: 2, deltaUpdate: [clone] }));
+        const result = manager.processCatalogObject(encode({ generatedAt: 3, deltaUpdate: [back('c')] }));
+        expect(summary(result.tracks.at(-1)!)).toEqual(supported);
+    });
 });

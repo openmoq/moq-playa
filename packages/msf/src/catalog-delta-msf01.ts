@@ -25,7 +25,7 @@ import type { CatalogTrack, CatalogState, Msf01Delta, Msf02Delta, Msf02DeltaOp, 
 import { parseTrack, validateTargetLatencyConsistency, extractRecognizedOptionalFields, validateLocmafVersion, validateReferences } from './catalog-msf00.js';
 import { assertFiniteMsf01Delta, assertFiniteCatalogNumbers } from './catalog-validate.js';
 
-import { validateMsf02Encoding, validateMsf02Fields } from './catalog-msf02.js';
+import { packagingMetadataSource, validateMsf02Encoding, validateMsf02Fields } from './catalog-msf02.js';
 import { resolveTrackDependencies } from './selection.js';
 
 const VALID_OPS = new Set<string>(['add', 'remove', 'clone']);
@@ -282,11 +282,15 @@ function applyOpDelta(state: CatalogState, delta: Msf01Delta | Msf02Delta,
     for (const op of delta.deltaUpdate) {
         if (op.op === 'add') {
             for (const raw of op.tracks) {
-                const track = msfDraft ? parseTrack({ ...raw,
-                    ...(raw.packagingMetadata ? { packagingMetadata: Object.entries(raw.packagingMetadata)
-                        .map(([key, value]) => `${key}=${value}`).join(';') } : {}),
-                }, 0, catalogNamespace, false, msfDraft)
-                    : materializeAddTrack(raw, catalogNamespace);
+                let track: CatalogTrack;
+                if (msfDraft) {
+                    const { packagingMetadata, ...fields } = raw;
+                    const source = packagingMetadataSource(packagingMetadata);
+                    track = parseTrack({ ...fields, ...(source !== undefined ? { packagingMetadata: source } : {}) },
+                        0, catalogNamespace, false, msfDraft);
+                } else {
+                    track = materializeAddTrack(raw, catalogNamespace);
+                }
                 if (tracks.some((x) => trackKey(x) === trackKey(track))) {
                     throw new Error(`Cannot add track "${track.name}" in namespace "${track.namespace ?? ''}": track already exists (§5.1.11)`);
                 }
@@ -333,9 +337,10 @@ function applyOpDelta(state: CatalogState, delta: Msf01Delta | Msf02Delta,
         tracks = tracks.map(t => {
             // Validate with the shared parser, preserving the resolved namespace's provenance.
             const { namespace, resolvedNamespace, packagingMetadata, ...fields } = t;
+            const source = packagingMetadataSource(packagingMetadata);
             const parsed = parseTrack({ ...fields,
                 ...(resolvedNamespace?.source === 'inherited' ? {} : namespace !== undefined ? { namespace } : {}),
-                ...(packagingMetadata ? { packagingMetadata: Object.entries(packagingMetadata).map(([k, v]) => `${k}=${v}`).join(';') } : {}),
+                ...(source !== undefined ? { packagingMetadata: source } : {}),
             }, 0, resolvedNamespace?.fields ?? catalogNamespace, false, msfDraft);
             return { ...parsed, ...(resolvedNamespace ? { resolvedNamespace } : {}) };
         });

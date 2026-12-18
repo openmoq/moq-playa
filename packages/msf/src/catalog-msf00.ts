@@ -13,7 +13,7 @@ import type {
     Catalog, CatalogDelta, CatalogObject, CatalogTrack, Packaging,
     MsfMediaTemplate, MsfInitDataEntry, CmsfContentProtection, CmsfDrmSystem, CmsfUrlRef,
 } from './types.js';
-import { validateMsf02Encoding, validateMsf02Fields, parsePackagingMetadata } from './catalog-msf02.js';
+import { validateMsf02Encoding, validateMsf02Fields, parsePackagingMetadata, parsePackagingMetadataWithSource } from './catalog-msf02.js';
 import { assertFiniteCatalogNumbers } from './catalog-validate.js';
 
 /**
@@ -432,7 +432,7 @@ export function parseTrack(
         ...(namespace !== undefined ? { namespace } : {}),
         ...(resolvedNamespace !== undefined ? { resolvedNamespace } : {}),
         ...extractRecognizedOptionalFields(obj, name, msfDraft),
-        ...(msfDraft ? { packagingMetadata: parsePackagingMetadata(obj['packagingMetadata'], packaging) } : {}),
+        ...(msfDraft ? { packagingMetadata: parsePackagingMetadataWithSource(obj['packagingMetadata'], packaging) } : {}),
     };
 
     return track;
@@ -483,7 +483,7 @@ export function extractRecognizedOptionalFields(
             ...(typeof obj['encryptionScheme'] === 'string' ? { encryptionScheme: obj['encryptionScheme'] } : {}),
             ...('authInfo' in obj ? { authInfo: obj['authInfo'] } : {}),
             ...('packagingMetadata' in obj
-                ? { packagingMetadata: parsePackagingMetadata(obj['packagingMetadata'], obj['packaging']) } : {}),
+                ? { packagingMetadata: parsePackagingMetadataWithSource(obj['packagingMetadata'], obj['packaging']) } : {}),
         } : {}),
         // CMSF extensions (draft-ietf-moq-cmsf-00 §3.5.2)
         ...(typeof obj['maxGrpSapStartingType'] === 'number' ? { maxGrpSapStartingType: obj['maxGrpSapStartingType'] } : {}),
