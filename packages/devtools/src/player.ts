@@ -42,10 +42,10 @@ interface Context {
   state: string | null;
   retired: boolean;
 }
-/** Every member any recovery action variant defines, so one fact shape can read them all. */
+/** Fields shared by the diagnostic projection of recovery action variants. */
 interface RecoveryActionFields {
   readonly type: string; readonly trigger?: string; readonly rung?: number; readonly method?: string; readonly byMs?: number;
-  readonly mediaType?: string; readonly trackName?: string; readonly attempt?: number; readonly startGroup?: bigint; readonly reason?: string;
+  readonly mediaType?: string; readonly attempt?: number; readonly startGroup?: bigint; readonly reason?: string;
 }
 const instances = new WeakMap<PlayerDiagnosticSource, { id: string; installed: WeakMap<DiagnosticRegistry, PlayerDiagnosticsInstallation> }>();
 const hex = (bytes: Uint8Array): string => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
@@ -53,6 +53,8 @@ const utf8 = new TextEncoder();
 const noop = () => {};
 const nonnegativeOrNull = (value: number | undefined) => value !== undefined && Number.isFinite(value) && value >= 0 ? value : null;
 const countOrNull = (value: number | undefined) => value !== undefined && Number.isSafeInteger(value) && value >= 0 ? value : null;
+const recoveryActions = new Set(['skip_forward', 'reduce_quality', 'pause_subscription', 'resubscribe', 'terminate',
+  'playhead_recovery', 'jump_to_live', 'track_restart', 'track_resubscribe']);
 const MAX_CONTEXTS = 8, MAX_TRACKS = 512;
 
 /** Explicit app-side opt-in. This entry is deliberately absent from the package root. */
@@ -90,6 +92,8 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
   let frameHandle: number | undefined;
   let lastPresentation: { receivedAt: number; mediaTime: number; frames: number } | null = null;
   const removers: Array<() => void> = [];
+  const eventRemovers: Array<() => void> = [];
+  const eventTimes: number[] = [];
 
   const emit = (fact: Fact, lane: 'dense' | 'sparse' = 'sparse') => {
     if (!active || disposed) return;
@@ -129,6 +133,7 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
       frameHandle = undefined;
     }
     lastPresentation = null;
+    for (const remove of eventRemovers.splice(0)) remove();
     mediaOff(); mediaOff = noop;
     connectionOff(); connectionOff = noop;
     for (const context of contexts.values()) context.remove();
@@ -155,30 +160,51 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
       codec: display?.codec ?? null, packaging: display?.packaging ?? null });
     return id;
   };
-  const trackRef = (name: string, namespace: readonly string[] | undefined) =>
-    namespace ? track(namespace.map(field => utf8.encode(field)), utf8.encode(name)) : null;
+  const trackRef = (name: string, namespace: readonly string[] | undefined) => {
+    if (!namespace) return null;
+    const id = trackIds.get(JSON.stringify([namespace.map(field => hex(utf8.encode(field))), hex(utf8.encode(name))]));
+    return id && announcedTracks.has(id) ? id : null;
+  };
+  // All event families share the run's rolling budget across attachment changes.
+  const emitPlayerEvent = (fact: Fact) => {
+    const now = clock.now();
+    while (eventTimes.length && now - eventTimes[0]! >= 1000) eventTimes.shift();
+    if (eventTimes.length >= 16) { observationDrops++; return; }
+    eventTimes.push(now);
+    emit(fact);
+  };
   const stall = (phase: 'started' | 'recovered', durationMs: number, cause: string | null = null) => {
     if (!active || disposed) return;
     const duration = nonnegativeOrNull(durationMs);
-    if (duration !== null) emit({ kind: 'stall', phase, durationMs: duration, cause });
+    if (duration !== null) emitPlayerEvent({ kind: 'stall', phase, durationMs: duration, cause: cause === 'media-gap' ? cause : null });
     else observationDrops++;
   };
   const qualitySwitch = (phase: 'switching' | 'switched' | 'failed', event: PlayerEventMap['quality_switching' | 'quality_switched' | 'quality_switch_failed']) => {
     if (!active || disposed) return;
-    emit({ kind: 'quality_switch', phase, fromTrackId: trackRef(event.fromTrackName, event.fromNamespace), toTrackId: trackRef(event.toTrackName, event.toNamespace),
-      fromTrackName: event.fromTrackName, toTrackName: event.toTrackName, reason: event.reason.slice(0, 64) });
+    const { reason } = event;
+    emitPlayerEvent({ kind: 'quality_switch', phase, fromTrackId: trackRef(event.fromTrackName, event.fromNamespace),
+      toTrackId: trackRef(event.toTrackName, event.toNamespace),
+      reason: reason === 'manual' || reason === 'bandwidth' || reason === 'recovery' ? reason : 'other' });
   };
   const recovery = (event: PlayerEventMap['recovery_action']) => {
     if (!active || disposed) return;
-    const action: RecoveryActionFields = event.action;
-    emit({ kind: 'recovery_action', action: action.type, trigger: action.trigger ?? null, rung: countOrNull(action.rung), method: action.method ?? null,
-      byMs: nonnegativeOrNull(action.byMs), mediaType: action.mediaType ?? null, trackName: action.trackName ?? null, attempt: countOrNull(action.attempt),
-      startGroup: action.startGroup === undefined ? null : String(action.startGroup), reason: action.reason === undefined ? null : action.type === 'terminate' ? '[redacted]' : action.reason.slice(0, 64) });
+    const { type, trigger, method, mediaType, startGroup, reason, rung, byMs, attempt }: RecoveryActionFields = event.action;
+    let group: string | null = null;
+    if (startGroup !== undefined) {
+      if (typeof startGroup === 'bigint' && startGroup >= 0n && startGroup <= 0xffffffffffffffffn) group = String(startGroup);
+      else observationDrops++;
+    }
+    emitPlayerEvent({ kind: 'recovery_action', action: recoveryActions.has(type) ? type : 'other',
+      trigger: trigger === 'stalls' || trigger === 'latency' || trigger === 'too_far_behind' ? trigger : null,
+      method: method === 'nudge' || method === 'seek' || method === 'pulse' ? method : null,
+      mediaType: mediaType === 'video' || mediaType === 'audio' ? mediaType : null,
+      rung: countOrNull(rung), byMs: nonnegativeOrNull(byMs), attempt: countOrNull(attempt),
+      startGroup: group, reason: reason === undefined ? null : '[redacted]' });
   };
   const gapJump = (event: PlayerEventMap['gap_jump']) => {
     if (!active || disposed) return;
     const fromSec = nonnegativeOrNull(event.from), toSec = nonnegativeOrNull(event.to), holeSec = nonnegativeOrNull(event.holeSec), waitedMs = nonnegativeOrNull(event.waitedMs);
-    if (fromSec !== null && toSec !== null && holeSec !== null && waitedMs !== null) emit({ kind: 'gap_jump', fromSec, toSec, holeSec, waitedMs });
+    if (fromSec !== null && toSec !== null && holeSec !== null && waitedMs !== null) emitPlayerEvent({ kind: 'gap_jump', fromSec, toSec, holeSec, waitedMs });
     else observationDrops++;
   };
   const syncSession = (context: Context) => {
@@ -392,6 +418,21 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
       if (!active || epoch !== currentEpoch) { remove(); return; }
       mediaOff = remove;
     }
+    const currentEpoch = epoch;
+    const listen = <K extends keyof PlayerEventMap>(type: K, handle: (event: PlayerEventMap[K]) => void) => {
+      if (!active || epoch !== currentEpoch) return;
+      const remove = player.on(type, event => { if (active && epoch === currentEpoch) guarded(() => handle(event)); });
+      if (!active || epoch !== currentEpoch) { remove(); return; }
+      eventRemovers.push(remove);
+    };
+    listen('stall', event => stall('started', event.durationMs, event.cause ?? null));
+    listen('stall_recovered', event => stall('recovered', event.durationMs));
+    listen('quality_switching', event => qualitySwitch('switching', event));
+    listen('quality_switched', event => qualitySwitch('switched', event));
+    listen('quality_switch_failed', event => qualitySwitch('failed', event));
+    listen('recovery_action', event => recovery(event));
+    listen('gap_jump', event => gapJump(event));
+    if (!active || epoch !== currentEpoch) return;
     armPresentation();
     sample();
     if (active && !ending) {
@@ -401,6 +442,7 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
     }
   };
   const makeCapture = () => {
+    eventTimes.length = 0;
     deliveries = new WeakMap(); units = new WeakMap(); unitSequence = 0n; unmappedStages = 0;
     sessionIds = new WeakMap(); trackIds.clear(); announcedTracks.clear(); trackIdentityBytes = 0;
     capture = new DiagnosticCapture({ source: { sourceId: instance!.id, runId: crypto.randomUUID(), kind: 'attached',
@@ -428,12 +470,5 @@ export function installPlayerDiagnostics(target: PlayerDiagnosticSource | Player
   // for diagnostic sources that do not offer the explicit lifetime hook.
   if (player.observeDestroy) removers.push(player.observeDestroy(() => guarded(finish)));
   removers.push(player.on('state_changed', () => guarded(() => { if (!player.observeDestroy && player.diagnosticSnapshot().destroyed) finish(); })));
-  removers.push(player.on('stall', event => guarded(() => stall('started', event.durationMs, event.cause ?? null))));
-  removers.push(player.on('stall_recovered', event => guarded(() => stall('recovered', event.durationMs))));
-  removers.push(player.on('quality_switching', event => guarded(() => qualitySwitch('switching', event))));
-  removers.push(player.on('quality_switched', event => guarded(() => qualitySwitch('switched', event))));
-  removers.push(player.on('quality_switch_failed', event => guarded(() => qualitySwitch('failed', event))));
-  removers.push(player.on('recovery_action', event => guarded(() => recovery(event))));
-  removers.push(player.on('gap_jump', event => guarded(() => gapJump(event))));
   return installation;
 }

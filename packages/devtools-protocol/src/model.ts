@@ -40,6 +40,8 @@ const sessionReader = refined(object({
 }), v => (v.draft !== 18 && v.draft !== 22 && v.draft !== 23) || v.maxRequestId.unavailable === 'not-applicable',
 'no MAX_REQUEST_ID on draft 18, 22 or 23');
 
+// Leave room for new labels while bounding their encoded size without JSON escapes.
+const eventLabel = text(32, /^[a-zA-Z0-9._-]+$/);
 const readers = {
   stats_report: statsReport,
   source_state: object({
@@ -103,16 +105,16 @@ const readers = {
     kind: oneOf('recording'), recordingId: nullable(id), ownerAttachmentId: nullable(id), state: oneOf('recording', 'stopped'),
   }),
   stall: object({
-    kind: oneOf('stall'), phase: oneOf('started', 'recovered'), durationMs: nonnegative, cause: nullable(text(64)),
+    kind: oneOf('stall'), phase: oneOf('started', 'recovered'), durationMs: nonnegative, cause: nullable(eventLabel),
   }),
   quality_switch: object({
     kind: oneOf('quality_switch'), phase: oneOf('switching', 'switched', 'failed'),
-    fromTrackId: nullable(id), toTrackId: nullable(id), fromTrackName: text(), toTrackName: text(), reason: text(64),
+    fromTrackId: nullable(id), toTrackId: nullable(id), reason: eventLabel,
   }),
   recovery_action: object({
-    kind: oneOf('recovery_action'), action: text(64), trigger: nullable(text(64)), rung: nullable(integer),
-    method: nullable(text(64)), byMs: nullable(nonnegative), mediaType: nullable(text(64)), trackName: nullable(text()),
-    attempt: nullable(integer), startGroup: nullable(uint64), reason: nullable(text(64)),
+    kind: oneOf('recovery_action'), action: eventLabel, trigger: nullable(eventLabel), rung: nullable(integer),
+    method: nullable(eventLabel), byMs: nullable(nonnegative), mediaType: nullable(eventLabel),
+    attempt: nullable(integer), startGroup: nullable(uint64), reason: nullable(oneOf('[redacted]')),
   }),
   gap_jump: object({
     kind: oneOf('gap_jump'), fromSec: nonnegative, toSec: nonnegative, holeSec: nonnegative, waitedMs: nonnegative,

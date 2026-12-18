@@ -276,29 +276,37 @@ one per player event family. The observation time is when the player emitted
 the event.
 
 - `{kind: 'stall', phase, durationMs, cause}`: `phase` is `started` or
-  `recovered`; `cause` is null or the player's cause, at most 64 characters
-  (today only `media-gap`). A `started` fact carries the time elapsed at
-  detection; a `recovered` fact carries the full outage. A `media-gap` stall
+  `recovered`. The player adapter emits `media-gap` or null for `cause`.
+  A `started` fact carries the time elapsed at detection. A `recovered`
+  fact carries the full outage. A `media-gap` stall
   carries the wall-clock time playback waited at the hole before the player
   jumped it, not the width of the hole in media time (that is
   `gap_jump.holeSec`), and no `recovered` fact follows it. The onset is
   therefore the observation time minus `durationMs` in every case. A stall
   cancelled by pause, seek or destroy has no `recovered` fact.
-- `{kind: 'quality_switch', phase, fromTrackId, toTrackId, fromTrackName,
-  toTrackName, reason}`: `phase` is `switching`, `switched` or `failed`. Track
-  IDs refer to `track` facts and are null when the producer has no namespace
-  for the track or its track identity index is full. `reason` is the
-  application's bounded switch reason; a failed switch carries no error text.
+- `{kind: 'quality_switch', phase, fromTrackId, toTrackId, reason}` uses
+  `switching`, `switched` or `failed`. Each ID is null unless the exact
+  namespace and name match an already announced track. The adapter keeps
+  `manual`, `bandwidth` and `recovery`, maps other reasons to `other` and
+  omits error text.
 - `{kind: 'recovery_action', action, trigger, rung, method, byMs, mediaType,
-  trackName, attempt, startGroup, reason}`: `action` is the action type; the
-  other members are null unless that action defines them. `startGroup` is a
-  uint64 string. The producer replaces a `terminate` action's `reason` with
-  `[redacted]` because it carries decoder error text. Other recovery reasons,
-  such as the fixed labels `stall` and `repeated gaps detected` and those of a
-  custom RecoveryController, are kept, truncated to 64 UTF-16 code units like
-  the quality switch `reason`.
+  attempt, startGroup, reason}` uses `skip_forward`, `reduce_quality`,
+  `pause_subscription`, `resubscribe`, `terminate`, `playhead_recovery`,
+  `jump_to_live`, `track_restart`, `track_resubscribe` or `other`.
+  The adapter keeps triggers `stalls`, `latency`, `too_far_behind`, methods
+  `nudge`, `seek`, `pulse` and media types `video`, `audio`. Unknown details
+  and absent fields are null. Every supplied reason becomes `[redacted]`.
+  An invalid `startGroup` becomes null and counts once in
+  `diagnostic_limit_events`. Valid groups are uint64 decimal strings.
 - `{kind: 'gap_jump', fromSec, toSec, holeSec, waitedMs}`: a playhead jump
   across a missing source interval.
+
+Event facts omit track names and namespaces. Readers accept future labels
+of 1–32 ASCII letters, digits, dots, underscores or hyphens. Each projected
+fact fits in 512 UTF-8 bytes of compact JSON. The player adapter listens
+from first attach to last detach. All four kinds share a limit of 16 facts
+per source in any rolling 1000 ms. A new run resets the window. Each excess
+event increments `diagnostic_limit_events` and reaches neither output.
 
 The capability advertises availability, not a delivery guarantee; these facts
 use the sparse lane and the normal capture and recording budgets. Minor-version

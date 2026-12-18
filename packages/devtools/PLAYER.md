@@ -138,20 +138,27 @@ metric's last recorded value until its next record. A recording without
 `metric_encoding` holds every sample and reads the same way. The panel still
 receives every sample.
 
-With the `player-events` capability, each `stall`, `stall_recovered`,
-`quality_switching`, `quality_switched`, `quality_switch_failed`,
-`recovery_action` and `gap_jump` event becomes a `stall`, `quality_switch`,
-`recovery_action` or `gap_jump` fact at the time the player emitted it, on the
-same path as live facts. A stall's onset is the fact time minus `durationMs`.
-A stall cancelled by pause, seek or destroy has no `recovered` fact. A stall or
-gap jump with a non-finite or negative number is skipped and counted in
-`diagnostic_limit_events`. A `terminate` recovery `reason` becomes `[redacted]`
-because it carries decoder error text, and a failed switch's error is dropped.
-The quality switch `reason`, which the stats report already exposes, and the
-other recovery reasons, fixed labels such as `stall` and `repeated gaps
-detected` or those of a custom RecoveryController, are kept, truncated to 64
-UTF-16 code units. Freezes are not recorded as events; the stats report counts
-them.
+With `player-events`, the first attachment installs seven listeners and the
+last detach removes them. Live batches and recordings share the same facts
+at emission time. Each fact fits in 512 bytes of compact JSON. Each source
+admits 16 events per rolling second across all listeners. Reattaching keeps
+the window until a new run. Excess events, invalid start groups and skipped
+stalls or jumps with negative or non-finite values increment `diagnostic_limit_events`.
+
+- `stall` and `stall_recovered` produce `stall` facts with elapsed time at
+  detection or full duration at recovery. Only `media-gap` retains a cause.
+  Pause, seek or destroy can cancel a stall without recovery.
+- `quality_switching`, `quality_switched` and `quality_switch_failed` produce
+  `quality_switch` facts with already announced IDs for exact matches or null.
+  Reasons are `manual`, `bandwidth`, `recovery` or `other`. Errors are omitted.
+- `recovery_action` retains the action label or `other`, known trigger, method
+  and media type labels, numeric details and a valid uint64 start group.
+  Invalid groups become null. Supplied reasons become `[redacted]`, absent ones null.
+- `gap_jump` records the playhead positions, hole width and wait.
+
+Event facts never publish track names or namespaces. The stats report counts
+freezes. See [Player events](../devtools-protocol/PROTOCOL.md#player-events-minor-4)
+for all fields and labels.
 
 The baseline contains session, request and track state, not earlier media
 receipts. An output observed during recording may refer to an input received

@@ -13,23 +13,36 @@ const kinds = new Set(['stall', 'quality_switch', 'recovery_action', 'gap_jump']
 interface Timed { readonly time: number; readonly fact: Fact }
 const messages = (frames: readonly string[]) => frames.map(frame => { const r = decodeMessage(frame); if (!r.ok) throw new Error(r.error.message); return r.message; });
 
+// Synthetic player callbacks, real attachment, capture and trace export.
+const eventKeys = new Set(['stall', 'stall_recovered', 'quality_switching', 'quality_switched', 'quality_switch_failed', 'recovery_action', 'gap_jump']);
 function fixture(tracks: readonly PlayerDiagnosticTrack[] = []) {
   vi.useFakeTimers();
   const origin = Date.now(), clock = { id: 'test', now: () => Date.now() - origin };
   const engine = new MoqtPlayer({ url: 'https://relay.example/moq', namespace: 'live' });
   const snapshot = engine.diagnosticSnapshot.bind(engine);
   if (tracks.length) vi.spyOn(engine, 'diagnosticSnapshot').mockImplementation(() => ({ ...snapshot(), tracks }));
-  const listeners = new Map<string, (event: never) => void>();
+  const listeners = new Map<string, Set<(event: never) => void>>();
+  const count = () => [...eventKeys].reduce((n, key) => n + (listeners.get(key)?.size ?? 0), 0);
+  let disposeOn: keyof PlayerEventMap | undefined;
   const on = engine.on.bind(engine);
   vi.spyOn(engine, 'on').mockImplementation((event, listener) => {
-    listeners.set(event, listener);
-    return on(event, listener);
+    const callbacks = listeners.get(event) ?? new Set<(event: never) => void>();
+    listeners.set(event, callbacks);
+    callbacks.add(listener);
+    const off = on(event, listener);
+    if (event === disposeOn) installed.dispose();
+    return () => { callbacks.delete(listener); off(); };
   });
   const registry = new DiagnosticRegistry(), owner = registry.open('owner');
   const installed = installPlayerDiagnostics(engine, { registry, exposure: 'production', clock });
-  const attached = messages(owner.request(encodeMessage({ ...common, kind: 'attach', requestId: 'attach',
-    target: { ownerId: 'owner', sourceId: installed.source.sourceId, runId: installed.source.runId } }))).find(m => m.kind === 'snapshot');
-  if (!attached || attached.kind !== 'snapshot') throw new Error('attach');
+  const beforeAttach = count();
+  function attach(connection = owner, ownerId = 'owner') {
+    const reply = messages(connection.request(encodeMessage({ ...common, kind: 'attach', requestId: 'attach',
+      target: { ownerId, sourceId: installed.source.sourceId, runId: installed.source.runId } }))).find(m => m.kind === 'snapshot');
+    if (!reply || reply.kind !== 'snapshot') throw new Error('attach');
+    return reply;
+  }
+  let attached = attach();
   const request = (message: Record<string, unknown>) => messages(owner.request(encodeMessage({ ...common, target: attached.target, ...message } as Message)));
   const live: Timed[] = [];
   const drain = () => {
@@ -40,9 +53,13 @@ function fixture(tracks: readonly PlayerDiagnosticTrack[] = []) {
   };
   let started: Extract<Message, { kind: 'record.started' }> | undefined;
   return {
-    installed, live, drain,
+    installed, live, drain, beforeAttach, count,
+    secondOwner() { const second = registry.open('second'); attach(second, 'second'); return second; },
+    detach() { request({ kind: 'detach', requestId: 'detach' }); },
+    reattach(disposeDuring?: keyof PlayerEventMap) { disposeOn = disposeDuring; attached = attach(); },
+    destroy: () => engine.destroy(),
     fire<K extends keyof PlayerEventMap>(type: K, event: Omit<PlayerEventMap[K], 'type'>) {
-      listeners.get(type)!({ type, ...event } as never);
+      for (const listener of listeners.get(type) ?? []) listener({ type, ...event } as never);
     },
     advance: (ms: number) => vi.advanceTimersByTimeAsync(ms),
     start() {
@@ -90,33 +107,34 @@ it('records each player event as a fact at its emission time', async () => {
     expect(events(h.exported().facts)).toEqual([
       { time: 200, fact: { kind: 'stall', phase: 'started', durationMs: 250, cause: null } },
       { time: 300, fact: { kind: 'stall', phase: 'recovered', durationMs: 900, cause: null } },
-      { time: 400, fact: { kind: 'quality_switch', phase: 'switching', ...switchTracks, fromTrackName: 'video-720p', toTrackName: 'video-360p', reason: 'abr' } },
-      { time: 500, fact: { kind: 'quality_switch', phase: 'switched', ...switchTracks, fromTrackName: 'video-720p', toTrackName: 'video-360p', reason: 'abr' } },
-      { time: 600, fact: { kind: 'quality_switch', phase: 'failed', ...switchTracks, fromTrackName: 'video-360p', toTrackName: 'video-1080p', reason: 'manual' } },
+      { time: 400, fact: { kind: 'quality_switch', phase: 'switching', ...switchTracks, reason: 'other' } },
+      { time: 500, fact: { kind: 'quality_switch', phase: 'switched', ...switchTracks, reason: 'other' } },
+      { time: 600, fact: { kind: 'quality_switch', phase: 'failed', ...switchTracks, reason: 'manual' } },
       { time: 700, fact: { kind: 'recovery_action', action: 'jump_to_live', trigger: 'stalls', rung: null, method: null, byMs: 4000,
-        mediaType: null, trackName: null, attempt: null, startGroup: null, reason: null } },
+        mediaType: null, attempt: null, startGroup: null, reason: null } },
       { time: 800, fact: { kind: 'stall', phase: 'started', durationMs: 400, cause: 'media-gap' } },
       { time: 800, fact: { kind: 'gap_jump', fromSec: 10.2, toSec: 10.6, holeSec: 0.4, waitedMs: 300 } },
     ]);
   } finally { await h.close(); }
 });
 
-it('redacts terminate reasons, keeps other recovery reasons and drops the switch error', async () => {
+it('redacts all recovery reasons and suppresses failed switch secrets live and in exports', async () => {
   const h = fixture();
   try {
     h.start();
     h.fire('recovery_action', { action: { type: 'terminate', reason: 'repeated decode error: decoder-secret' } });
     h.fire('recovery_action', { action: { type: 'reduce_quality', reason: 'stall' } });
-    h.fire('recovery_action', { action: { type: 'pause_subscription', reason: 'p'.repeat(70) } });
-    h.fire('quality_switch_failed', { fromTrackName: 'a', toTrackName: 'b', reason: 'manual', error: new Error('switch-secret') });
+    h.fire('recovery_action', { action: { type: 'pause_subscription', reason: '?token=probe43' } });
+    h.fire('quality_switch_failed', { fromTrackName: 'a', toTrackName: 'b', reason: '?token=probe42', error: new Error('switch-secret') });
     h.stop();
     const { data, facts } = h.exported();
-    expect(data).not.toContain('decoder-secret');
-    expect(data).not.toContain('switch-secret');
-    const recorded = events(facts).map(entry => entry.fact);
-    expect(recorded).toContainEqual(expect.objectContaining({ kind: 'recovery_action', action: 'terminate', reason: '[redacted]' }));
-    expect(recorded).toContainEqual(expect.objectContaining({ kind: 'recovery_action', action: 'reduce_quality', reason: 'stall' }));
-    expect(recorded).toContainEqual(expect.objectContaining({ kind: 'recovery_action', action: 'pause_subscription', reason: 'p'.repeat(64) }));
+    const live = h.drain();
+    for (const text of [data, JSON.stringify(live)]) expect(text).not.toMatch(/decoder-secret|switch-secret|probe42|probe43/);
+    for (const output of [live, facts]) expect(events(output).map(e => e.fact)).toEqual([
+      ...['terminate', 'reduce_quality', 'pause_subscription'].map(action =>
+        expect.objectContaining({ kind: 'recovery_action', action, reason: '[redacted]' })),
+      expect.objectContaining({ kind: 'quality_switch', phase: 'failed', reason: 'other' }),
+    ]);
   } finally { await h.close(); }
 });
 
@@ -155,15 +173,97 @@ it('references the announced track without announcing it again', async () => {
   } finally { await h.close(); }
 });
 
-it('caps the quality switch reason at 64 characters', async () => {
+it('never publishes an unannounced track from a player event', async () => {
   const h = fixture();
   try {
-    h.start(); h.drain();
-    h.fire('quality_switched', { fromTrackName: 'a', toTrackName: 'b', reason: 'r'.repeat(100) });
-    await h.advance(0); h.stop();
-    const reasons = (facts: readonly Timed[]) => events(facts).map(entry => entry.fact.kind === 'quality_switch' ? entry.fact.reason : null);
-    expect(reasons(h.exported().facts)).toEqual(['r'.repeat(64)]);
-    expect(reasons(h.drain())).toEqual(['r'.repeat(64)]);
+    h.start();
+    h.fire('quality_switched', { fromTrackName: 'private', toTrackName: 'hidden', fromNamespace: ['secret'], toNamespace: ['secret'], reason: 'bandwidth' });
+    h.fire('recovery_action', { action: { type: 'track_restart', trackName: 'hidden', mediaType: 'video', attempt: 1 } });
+    h.stop();
+    const { data, facts, baseline } = h.exported(), live = h.drain();
+    for (const text of [data, JSON.stringify(live)]) expect(text).not.toMatch(/private|hidden|secret|70726976617465|68696464656e|736563726574/);
+    expect([...baseline, ...facts.map(e => e.fact), ...live.map(e => e.fact)].some(f => f.kind === 'track')).toBe(false);
+    for (const output of [live, facts]) expect(events(output)[0]?.fact).toEqual({
+      kind: 'quality_switch', phase: 'switched', fromTrackId: null, toTrackId: null, reason: 'bandwidth',
+    });
+  } finally { await h.close(); }
+});
+
+it('projects unfamiliar player labels to safe defaults', async () => {
+  const h = fixture();
+  try {
+    h.start();
+    // Simulate an emitter with labels newer than the local player types.
+    h.fire('stall', { durationMs: 1, cause: 'future' as 'media-gap' });
+    h.fire('recovery_action', { action: { type: 'future', trigger: 'future', method: 'future', mediaType: 'future' } as unknown as PlayerEventMap['recovery_action']['action'] });
+    h.stop();
+    for (const output of [h.exported().facts, h.drain()]) expect(events(output).map(e => e.fact)).toEqual([
+      expect.objectContaining({ kind: 'stall', cause: null }),
+      expect.objectContaining({ action: 'other', trigger: null, method: null, mediaType: null }),
+    ]);
+  } finally { await h.close(); }
+});
+
+it.each([-1n, 1n << 64n])('counts invalid startGroup %s once and preserves the action without it', async startGroup => {
+  const h = fixture();
+  try {
+    h.start();
+    h.fire('recovery_action', { action: { type: 'resubscribe', startGroup } });
+    await h.advance(250); h.stop();
+    for (const output of [h.exported().facts, h.drain()]) {
+      expect(events(output).map(e => e.fact)).toEqual([expect.objectContaining({ action: 'resubscribe', startGroup: null })]);
+      expect(output.filter(e => e.fact.kind === 'metric' && e.fact.name === 'diagnostic_limit_events').at(-1)?.fact).toMatchObject({ value: 1 });
+    }
+  } finally { await h.close(); }
+});
+
+it('limits mixed player events to 16 per rolling second across attachments', async () => {
+  const h = fixture();
+  try {
+    await h.advance(900);
+    for (let i = 0; i < 15; i++) h.fire('stall', { durationMs: i });
+    expect(events(h.drain())).toHaveLength(15);
+    h.detach(); h.reattach(); h.live.length = 0; h.start();
+    await h.advance(200);
+    h.fire('stall_recovered', { durationMs: 200 });
+    h.fire('gap_jump', { from: 1, to: 2, holeSec: 1, waitedMs: 200 });
+    await h.advance(800);
+    h.fire('stall', { durationMs: 1000 });
+    h.stop();
+    for (const output of [h.exported().facts, h.drain()]) {
+      expect(events(output).map(e => e.fact.kind)).toEqual(['stall', 'stall']);
+      expect(output.filter(e => e.fact.kind === 'metric' && e.fact.name === 'diagnostic_limit_events').at(-1)?.fact).toMatchObject({ value: 1 });
+    }
+  } finally { await h.close(); }
+});
+
+it('removes listeners when on() disposes the installation during attachment', async () => {
+  const h = fixture();
+  try {
+    h.detach();
+    expect(() => h.reattach('quality_switched')).toThrow('attach');
+    expect(h.count()).toBe(0);
+  } finally { await h.close(); }
+});
+
+it.each(['dispose', 'destroy'])('owns seven listeners only while attached through %s', async end => {
+  const h = fixture();
+  try {
+    expect(h.beforeAttach).toBe(0);
+    expect(h.count()).toBe(7);
+    const second = h.secondOwner();
+    expect(h.count()).toBe(7);
+    second.close();
+    expect(h.count()).toBe(7);
+    h.detach();
+    expect(h.count()).toBe(0);
+    h.reattach();
+    expect(h.count()).toBe(7);
+    h.fire('stall', { durationMs: 1 });
+    expect(events(h.drain())).toHaveLength(1);
+    if (end === 'dispose') h.installed.dispose();
+    else { await h.destroy(); await h.advance(1000); }
+    expect(h.count()).toBe(0);
   } finally { await h.close(); }
 });
 
