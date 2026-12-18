@@ -4033,7 +4033,7 @@ export class MseMediaSource implements MediaSourceLike {
     // A decoder stopped inside media both tracks hold: readyState 2 with no
     // hole under the playhead and frames flat. No witnessed crossing is
     // needed; the native coverage itself shows nothing is missing.
-    const stoppedInside = !postHole && !wideHole && this.decoderStoppedInside(ct, aheadSec, qualitySampled);
+    const stoppedInside = !postHole && !wideHole && this.decoderStoppedInside(ct, aheadSec, qualitySampled, forwardSec);
     if (v.paused || (v.seeking && !ownSeek) || !this.playbackIntent || (wideHole && (!postHole || (v.readyState ?? 0) < 2))
         || ((v.readyState ?? 0) < 3 && !postHole && !stoppedInside) || aheadSec < MseMediaSource.GAP_EDGE_WINDOW_SEC
         || forwardSec <= minAheadSec) {
@@ -4067,8 +4067,12 @@ export class MseMediaSource implements MediaSourceLike {
    * crossed video-only hole leaves this shape; data is not what is missing.
    * A hidden document is excluded: browsers may stop decoding background video.
    */
-  private decoderStoppedInside(ct: number, aheadSec: number, framesSampled: boolean): boolean {
-    const v = this.video, min = MseMediaSource.WEDGE_STOPPED_INSIDE_MIN_SEC;
+  private decoderStoppedInside(ct: number, aheadSec: number, framesSampled: boolean, forwardSec = aheadSec): boolean {
+    const v = this.video;
+    // Media that continues past narrow holes beyond the containing range needs
+    // only the edge window inside it: the stop is not at a range end.
+    const min = forwardSec > MseMediaSource.WEDGE_STOPPED_INSIDE_MIN_SEC
+      ? MseMediaSource.GAP_EDGE_WINDOW_SEC : MseMediaSource.WEDGE_STOPPED_INSIDE_MIN_SEC;
     if (v.readyState !== 2 || !this.stallDetected || !framesSampled || !this.firstFrameFired || this.isDocumentHidden()
         || v.ended || v.error !== null || aheadSec < min || !this.videoBuffer) return false;
     try {

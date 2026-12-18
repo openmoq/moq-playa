@@ -113,3 +113,22 @@ it('pending native work defers the first rung, which fires once it drains', asyn
     expect(f.rungs).toEqual([1]);
   } finally { f.adapter.destroy(); }
 });
+
+// Lab shape (Chrome): the playhead stopped 0.75 s before the end of its range,
+// with video continuing past narrow holes (0.2 s) and audio continuous. The stop
+// is not at a range end, so no gap path owns it; the edge window inside the
+// range is enough when the media continues. A wide hole after the range does not
+// count as continuing.
+it.each([
+  ['continues past narrow holes', [[0, 0.1], [6, 6.6], [7, 10.3], [10.5, 11.3], [11.5, 61]], [1]],
+  ['ends at a wide hole', [[0, 0.1], [6, 6.6], [7, 10.3], [13, 61]], []],
+] as const)('a stop under 1 s before its range end when the media %s', async (_label, video, expected) => {
+  const element = video.filter(([, end]) => end > 6.003).map(([start, end]) => [Math.max(start, 6.003), end] as [number, number]);
+  const f = await stopped({ audio: [[6.003, 61]], element });
+  source.videoBuffer.buffered = makeTimeRanges(video.map(([s, e]) => [s, e] as [number, number]));
+  try {
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(f.rungs).toEqual(expected); expect(f.video.seekCount).toBe(expected.length);
+    expect(f.errors).toEqual([]);
+  } finally { f.adapter.destroy(); }
+});
