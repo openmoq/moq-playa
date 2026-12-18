@@ -2,8 +2,8 @@
  * UniPairTopology — draft-18 control + request streams, exercised with the
  * deterministic stream simulator (no timers, no races).
  */
-import { describe, it, expect } from 'vitest';
-import { createUniPairTopology, RequestGoawayError } from './uni-pair.js';
+import { describe, it, expect, vi } from 'vitest';
+import { createUniPairTopology, isStreamCreditError, RequestCancelledError, RequestGoawayError } from './uni-pair.js';
 import { TransportSim, SimStream, flush } from '../testkit/stream-sim.js';
 import type { WebTransportLike } from '../types.js';
 import {
@@ -1204,5 +1204,84 @@ describe('UniPairTopology — draft-18 GOAWAY (§10.4)', () => {
     session.handleControlMessage(rB, { requestId: hB.requestId });
     expect(session.getSubscription(b.requestId)?.trackAlias).toBe(20n);
     expect(streamError).toBeUndefined();
+  });
+});
+
+describe('UniPairTopology — waiting for bidi stream credit', () => {
+  const noCredit = (): Error => new DOMException('Failed to create bidirectional stream.', 'NetworkError');
+
+  it('tells a missing-credit rejection apart from other failures', () => {
+    expect(isStreamCreditError(noCredit())).toBe(true);
+    expect(isStreamCreditError(new DOMException('no stream available', 'QuotaExceededError'))).toBe(true);
+    expect(isStreamCreditError(new DOMException('closed', 'InvalidStateError'))).toBe(false);
+    expect(isStreamCreditError(new Error('boom'))).toBe(false);
+    expect(isStreamCreditError(undefined)).toBe(false);
+  });
+
+  it('a request cancelled while its first open is in flight is torn down unsent', async () => {
+    const session = established();
+    const topo = createUniPairTopology(session);
+    const a = session.subscribe(ns('a'), nm('1'));
+    const stream = new SimStream();
+    let deliver!: (s: SimStream) => void;
+    const transport = {
+      createBidirectionalStream: () => new Promise<SimStream>((resolve) => { deliver = resolve; }),
+    } as unknown as WebTransportLike;
+
+    const opening = topo.openRequest(transport, reqMessage(a), () => {});
+    await flush();
+    await topo.cancelRequest(a.requestId);
+    deliver(stream);
+    await expect(opening).rejects.toBeInstanceOf(RequestCancelledError);
+    await flush();
+    expect(stream.written).toEqual([]);
+    expect(stream.writeAborted).toBe(true);
+    expect(stream.readCancelled).toBe(true);
+    expect(topo.hasRequestStream(a.requestId)).toBe(false);
+  });
+
+  it('a SUBSCRIBE_NAMESPACE waits for credit, and closing it while it waits sends nothing', async () => {
+    const session = established();
+    const topo = createUniPairTopology(session);
+    const sim = new TransportSim();
+    let credit = 0;
+    let attempts = 0;
+    const transport = {
+      createBidirectionalStream: async () => {
+        attempts++;
+        if (credit <= 0) throw noCredit();
+        credit--;
+        return sim.createBidirectionalStream();
+      },
+    } as unknown as WebTransportLike;
+
+    const first = session.subscribeNamespace([new Uint8Array([1])]);
+    const second = session.subscribeNamespace([new Uint8Array([2])]);
+    const p1 = topo.openContinuingRequest(transport, nsRequestMessage(first), () => {});
+    const p2 = topo.openContinuingRequest(transport, nsRequestMessage(second), () => {});
+    await vi.waitFor(() => expect(attempts).toBeGreaterThanOrEqual(2));
+
+    await topo.closeContinuingRequest(first.requestId);
+    await expect(p1).rejects.toBeInstanceOf(RequestCancelledError);
+    credit = 1;
+    await expect(p2).resolves.toMatchObject({ requestId: second.requestId });
+    expect(sim.bidi).toHaveLength(1);
+    expect(sim.bidi[0]!.written.length).toBeGreaterThan(0);
+  });
+
+  it('shutdown stops every waiter', async () => {
+    const session = established();
+    const topo = createUniPairTopology(session);
+    let attempts = 0;
+    const transport = {
+      createBidirectionalStream: async () => { attempts++; throw noCredit(); },
+    } as unknown as WebTransportLike;
+    const opening = topo.openRequest(transport, reqMessage(session.subscribe(ns('a'), nm('1'))), () => {});
+    await vi.waitFor(() => expect(attempts).toBeGreaterThanOrEqual(2));
+    topo.shutdown();
+    await expect(opening).rejects.toThrow(/session termination/);
+    const settled = attempts;
+    await new Promise((r) => setTimeout(r, 150));
+    expect(attempts).toBe(settled); // no retry after shutdown
   });
 });
