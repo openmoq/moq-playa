@@ -5366,10 +5366,76 @@ describe.each(['audio', 'video'] as const)('MSE %s append scheduling', mediaType
                 vi.advanceTimersByTime(100);
                 h.adapter.appendChunk(mediaType, tail, 'track', 1n, token); await flush(); await flush();
                 expect(h.buffer.appendedPayloads.slice(h.initial)).toEqual(gap > 90 ? [prefix, tail, head] : [prefix, head]);
+                // Audio group 1 stays appendable while playback has not reached group 2,
+                // so its hidden tail meets the replay check, as with head group 1.
                 expect(events).toEqual([{ token, state: gap > 90 ? 'appended' : 'discarded',
-                    reason: gap > 90 ? null : headGroup === 2n ? 'stale group' : 'treated as a replay' }]);
+                    reason: gap > 90 ? null : headGroup === 2n && mediaType === 'video' ? 'stale group' : 'treated as a replay' }]);
             } finally { h.adapter.destroy(); vi.useRealTimers(); }
         }
+    });
+    describe('a group older than the committed floor', () => {
+        const second = 90000;
+        const group = (index: number) => makeSegment({ bmd: index * second, defaultDur: second, sampleCount: 1 });
+        const commitAround = async (h: Awaited<ReturnType<typeof ready>>) => {
+            h.adapter.appendChunk(mediaType, group(0), 'track', 1n); await flush();
+            h.adapter.appendChunk(mediaType, group(2), 'track', 3n); await flush();
+            await vi.advanceTimersByTimeAsync(3_000);
+            expect(h.buffer.appendedPayloads.slice(h.initial)).toEqual([group(0), group(2)]);
+            expect(h.adapter.getCommittedGroupFloor(mediaType, 'track')).toBe(3n);
+        };
+        it(`is ${mediaType === 'audio' ? 'appended' : 'stale'} while playback has not reached the later group`, async () => {
+            vi.useFakeTimers(); const h = await ready({}, second); const token = {}, events: unknown[] = [];
+            h.adapter.observeAppends(event => { events.push(event); });
+            try {
+                await commitAround(h);
+                h.video.currentTime = 0.5;
+                expect(h.adapter.isStaleGroup(mediaType, 'track', 2n)).toBe(mediaType === 'video');
+                h.adapter.appendChunk(mediaType, group(1), 'track', 2n, token); await flush(); await flush();
+                expect(events.at(-1)).toEqual(mediaType === 'audio'
+                    ? { token, state: 'appended', reason: null } : { token, state: 'discarded', reason: 'stale group' });
+                expect(h.buffer.appendedPayloads.slice(h.initial)).toEqual(
+                    mediaType === 'audio' ? [group(0), group(2), group(1)] : [group(0), group(2)]);
+                expect(h.adapter.getCommittedGroupFloor(mediaType, 'track')).toBe(3n);
+            } finally { h.adapter.destroy(); vi.useRealTimers(); }
+        });
+        it('is stale once playback reaches a later committed group', async () => {
+            vi.useFakeTimers(); const h = await ready({}, second); const token = {}, events: unknown[] = [];
+            h.adapter.observeAppends(event => { events.push(event); });
+            try {
+                await commitAround(h);
+                h.video.currentTime = 2;
+                expect(h.adapter.isStaleGroup(mediaType, 'track', 2n)).toBe(true);
+                expect(h.adapter.isStaleGroup(mediaType, 'track', 3n)).toBe(false);
+                h.adapter.appendChunk(mediaType, group(1), 'track', 2n, token); await flush(); await flush();
+                expect(events.at(-1)).toEqual({ token, state: 'discarded', reason: 'stale group' });
+                expect(h.buffer.appendedPayloads.slice(h.initial)).toEqual([group(0), group(2)]);
+            } finally { h.adapter.destroy(); vi.useRealTimers(); }
+        });
+        it.each([0.5, 2.5])('treats a late segment inside a skipped gap of one group with the playhead at %s', async position => {
+            vi.useFakeTimers(); const h = await ready({}, second); const token = {}, events: unknown[] = [];
+            h.adapter.observeAppends(event => { events.push(event); });
+            try {
+                h.adapter.appendChunk(mediaType, group(0), 'track', 1n); await flush();
+                h.adapter.appendChunk(mediaType, group(2), 'track', 1n); await flush();
+                await vi.advanceTimersByTimeAsync(3_000);
+                expect(h.buffer.appendedPayloads.slice(h.initial)).toEqual([group(0), group(2)]);
+                h.video.currentTime = position;
+                h.adapter.appendChunk(mediaType, group(1), 'track', 1n, token); await flush(); await flush();
+                const kept = mediaType === 'audio' && position < 2;
+                expect(events.at(-1)).toEqual(kept
+                    ? { token, state: 'appended', reason: null } : { token, state: 'discarded', reason: 'late segment' });
+            } finally { h.adapter.destroy(); vi.useRealTimers(); }
+        });
+        it('is stale for another track or after the timeline is cleared', async () => {
+            vi.useFakeTimers(); const h = await ready({}, second);
+            try {
+                await commitAround(h);
+                h.video.currentTime = 0.5;
+                expect(h.adapter.isStaleGroup(mediaType, 'other', 2n)).toBe(false);
+                h.adapter.clearTimeline(mediaType, 'track');
+                expect(h.adapter.isStaleGroup(mediaType, 'track', 2n)).toBe(true);
+            } finally { h.adapter.destroy(); vi.useRealTimers(); }
+        });
     });
     it('follows the latest init timescale across same-codec changes', async () => {
         const h = await ready();

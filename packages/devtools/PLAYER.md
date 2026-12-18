@@ -203,6 +203,11 @@ The shared outcome vocabulary currently contains:
 - Unavailable evidence: `completion unproven`, which is not a media discard.
 
 `decoder reset` names a reset of the media processing path, including MSE.
+
+Under MSE, `stale group` and `late segment` refuse audio only once playback has
+passed it. An audio group older than the committed group, or late audio inside a
+skipped gap, is still appended while playback has not reached a later committed
+group or the media's end. Video keeps both refusals unconditionally.
 Reasons describe an observed local outcome; they do not infer publisher age or
 prove that every copy of an Object was lost.
 
