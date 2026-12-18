@@ -19,7 +19,7 @@ export const expectedPayloads = [Uint8Array.of(41, 42, 43, 44), Uint8Array.of(51
 
 export const soundInit = buildInit({ trackId: 2, timescale: 1000, handler: 'soun' });
 function objects(initial = init, trackId = 1, first = 4000n) {
-  const encoder = new LocmafEncoder(), state = new LocmafGroupState(), context = parseLocmafTrackContext(initial);
+  const encoder = new LocmafEncoder({ version: '0.3' }), state = new LocmafGroupState(), context = parseLocmafTrackContext(initial);
   return [0n, 2000n, 4000n, 6000n].map((offset, index) => {
     const bmdt = first + offset;
     const cmaf = buildChunk({ trackId, bmdt, samples: [{ duration: 2000, size: 4, flags: index ? NON_SYNC_FLAGS : SYNC_FLAGS }], mdat: expectedPayloads[index]! });
@@ -120,6 +120,7 @@ export async function fixture(draft: 18 | 22, live: boolean, indexed: Index = lo
   async function send(alias: bigint, bytes: Uint8Array, group = 0n) {
     const stream = await server.openSubgroup(alias, group, 0n, { publisherPriority: 128 }); streams.push(stream);
     await server.sendObject(stream, 0n, bytes); published.set(alias, { group, object: 0n }); await flush(256);
+    return stream;
   }
   try {
     await player.load(); await connected; await flush(256);
@@ -142,7 +143,7 @@ export async function fixture(draft: 18 | 22, live: boolean, indexed: Index = lo
       ...(options.audioTimeline ? [{ name: 'audio-timeline', packaging: 'mediatimeline', isLive: live, mimeType: 'application/json', depends: ['audio'] }] : []),
     ] };
     options.catalog?.(document);
-    await send(100n, enc.encode(JSON.stringify(document)));
+    const catalogStream = await send(100n, enc.encode(JSON.stringify(document)));
     expect(subscriptions.find(sub => sub.name === 'video'), JSON.stringify({ subscriptions, errors }, (_key, value) => typeof value === 'bigint' ? value.toString() : value)).toBeDefined();
     await server.acceptSubscribe(subscriptions.find(sub => sub.name === 'video')!.id, 200n);
     await server.acceptSubscribe(subscriptions.find(sub => sub.name === 'timeline')!.id, 300n);
@@ -165,7 +166,7 @@ export async function fixture(draft: 18 | 22, live: boolean, indexed: Index = lo
       await server.closeFetchStream(stream);
     }
     return { player, client, server, a, b, draft, subscriptions, joins, headers, wire, opened, fetches, errors, submissions, nativeBytes, resources, placements, seeked, ended, source, terminals, nativeByResource,
-      accept, begin, close, setNow: (value: number) => { now = value; },
+      accept, begin, close, catalogStream, document, setNow: (value: number) => { now = value; },
       async updateIndex(next: Index, group = 1n, alias = 300n) { await send(alias, enc.encode(JSON.stringify(next)), group); },
       advance(time: number) { nativeTime = time; },
       publishHead(head: {group:bigint;object:bigint}) { published.set(200n,head); },

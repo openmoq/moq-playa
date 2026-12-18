@@ -304,7 +304,7 @@ describe('LOCMAF bootstrap (draft-einarsson-moq-locmaf-01 §5, §6) — same CMA
 
   /** One MOQT group of single-sample LOCMAF video objects (full header first, deltas after). */
   function locmafGroup(bmdt: number, count: number, firstFlags = SYNC_FLAGS): Uint8Array[] {
-    const encoder = new LocmafEncoder();
+    const encoder = new LocmafEncoder({ version: '0.3' });
     const state = new LocmafGroupState();
     return Array.from({ length: count }, (_, i) => serializeLocmafObject(encoder.encode(
       buildChunk({ bmdt: bmdt + i * 3000, samples: [{ duration: 3000, size: 10 + i, flags: i === 0 ? firstFlags : NON_SYNC_FLAGS }] }),
@@ -313,7 +313,7 @@ describe('LOCMAF bootstrap (draft-einarsson-moq-locmaf-01 §5, §6) — same CMA
 
   /** The canonical chunks an independent decoder reconstructs from the same objects. */
   function canonical(groupId: bigint, objects: Uint8Array[]): Uint8Array[] {
-    const decoder = new LocmafTrackDecoder(locmafInit);
+    const decoder = new LocmafTrackDecoder(locmafInit, { version: '0.3' });
     return objects.map((payload, i) => {
       const r = decoder.push(groupId, BigInt(i), payload);
       if (r.kind !== 'chunk') throw new Error(`expected a chunk, got ${r.kind}`);

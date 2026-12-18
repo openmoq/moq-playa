@@ -22,7 +22,7 @@ const diagnosticsInstalled = (player: object) => (player as unknown as { mediaDi
 const payloadOf = (k: number) => Uint8Array.of(80 + k, 81 + k, 82 + k, 83 + k);
 const EXPECTED = [Uint8Array.of(41, 42, 43, 44), Uint8Array.of(51, 52, 53, 54), Uint8Array.of(61, 62, 63, 64), Uint8Array.of(71, 72, 73, 74)];
 function continuation(from: number, count: number): Uint8Array[] {
-  const encoder = new LocmafEncoder(), state = new LocmafGroupState(), context = parseLocmafTrackContext(init);
+  const encoder = new LocmafEncoder({ version: '0.3' }), state = new LocmafGroupState(), context = parseLocmafTrackContext(init);
   const encode = (index: number, mdat: Uint8Array, full: boolean) => serializeLocmafObject(encoder.encode(
     buildChunk({ trackId: 1, bmdt: BigInt(4000 + index * 2000), samples: [{ duration: 2000, size: 4, flags: full ? SYNC_FLAGS : NON_SYNC_FLAGS }], mdat }), state, context, false, BigInt(index)));
   for (let i = 0; i < from; i++) encode(i, EXPECTED[i] ?? payloadOf(i), i === 0);

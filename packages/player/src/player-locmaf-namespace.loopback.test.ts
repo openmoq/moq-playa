@@ -27,8 +27,8 @@ const b64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64');
 function sequence(media: Media, init = headers[media]) {
   const context = parseLocmafTrackContext(init);
   const state = new LocmafGroupState();
-  const encoder = new LocmafEncoder();
-  const decoder = new LocmafTrackDecoder(init);
+  const encoder = new LocmafEncoder({ version: '0.3' });
+  const decoder = new LocmafTrackDecoder(init, { version: '0.3' });
   return [0n, 1n].map(id => {
     const source = buildChunk({ trackId: context.trackId,
       bmdt: BigInt(context.timescale) + id * BigInt(context.defaultSampleDuration),

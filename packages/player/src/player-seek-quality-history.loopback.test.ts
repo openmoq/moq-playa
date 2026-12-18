@@ -142,7 +142,7 @@ async function fixture(draft: 18 | 22, options: {
   }
   function payload(name: string, group: bigint, id: bigint, pts: bigint, duration = 2000) {
     const key = name + '/' + group, objectKey = key + '/' + id, cached = payloadCache.get(objectKey); if (cached) return cached;
-    const state = states.get(key) ?? new LocmafGroupState(), encoder = encoders.get(key) ?? new LocmafEncoder(); states.set(key, state); encoders.set(key, encoder);
+    const state = states.get(key) ?? new LocmafGroupState(), encoder = encoders.get(key) ?? new LocmafEncoder({ version: '0.3' }); states.set(key, state); encoders.set(key, encoder);
     const kind = role(name), bytes = buildChunk({ trackId: kind === 'video' ? 1 : 2, bmdt: pts,
       samples: [{ duration, size: 4, flags: id === 0n ? SYNC_FLAGS : NON_SYNC_FLAGS }], mdat: Uint8Array.of(marker(name), Number(id), 3, 4) });
     const encoded = encoder.encode(bytes, state, parseLocmafTrackContext(inits[kind]), false, id);
@@ -192,8 +192,8 @@ async function fixture(draft: 18 | 22, options: {
     await publish('old-video', 200n, 900n, 0n, payload('old-video', 900n, 0n, 3600000n));
     await publish('audio', 201n, 900n, 0n, payload('audio', 900n, 0n, 3600000n, 1250));
     const target0 = payload('new-video', 4n, 0n, 6000n), target1 = payload('new-video', 4n, 1n, 8000n);
-    expect(new LocmafTrackDecoder(inits.video).push(4n, 1n, target1).kind).toBe('rejected');
-    const targetDecoder = new LocmafTrackDecoder(inits.video);
+    expect(new LocmafTrackDecoder(inits.video, { version: '0.3' }).push(4n, 1n, target1).kind).toBe('rejected');
+    const targetDecoder = new LocmafTrackDecoder(inits.video, { version: '0.3' });
     for (const [id, bytes, pts] of [[0n, target0, 6000n], [1n, target1, 8000n]] as const) {
       const decoded = targetDecoder.push(4n, id, bytes);
       if (decoded.kind !== 'chunk') throw new Error('Target fixture did not decode with its retained reference');
@@ -383,7 +383,7 @@ describe.each([18, 22] as const)('public historical quality draft %i', draft => 
       expect(f.player.selection.video?.name).toBe('old-video'); expect(f.switched).not.toHaveBeenCalled();
       await f.close(first);
       const second = f.request('new-video', 4n, 1n), delta = f.payload('new-video', 4n, 1n, 8000n);
-      expect(new LocmafTrackDecoder(inits.video).push(4n, 1n, delta).kind).toBe('rejected');
+      expect(new LocmafTrackDecoder(inits.video, { version: '0.3' }).push(4n, 1n, delta).kind).toBe('rejected');
       await f.open(second, { group: 5n, object: 0n }); await f.send(second, 4n, 1n, 8000n);
       expect(f.player.selection.video?.name).toBe('old-video');
       await f.send(second, 5n, 0n, 10000n); await f.completeNative();
@@ -402,12 +402,12 @@ describe.each([18, 22] as const)('public historical quality draft %i', draft => 
       // waits for the actual head to be within five seconds of its end.
       f.advance(7.125); await flush(512);
       const third = f.request('new-video', 5n, 1n), laterDelta = f.payload('new-video', 5n, 1n, 12000n);
-      expect(new LocmafTrackDecoder(inits.video).push(5n, 1n, laterDelta).kind).toBe('rejected');
+      expect(new LocmafTrackDecoder(inits.video, { version: '0.3' }).push(5n, 1n, laterDelta).kind).toBe('rejected');
       await f.open(third, { group: 5n, object: 1n }); await f.send(third, 5n, 1n, 12000n); await f.completeNative();
       expect(f.appends).toContainEqual(expect.objectContaining({ owner: native.resource, name: 'new-video', marker: 22, start: 12, end: 14, completed: true }));
       await f.close(history.audio);
       const nextAudio = f.request('audio', 4n, 1n), audioDelta = f.payload('audio', 4n, 1n, 8000n);
-      expect(new LocmafTrackDecoder(inits.audio).push(4n, 1n, audioDelta).kind).toBe('rejected');
+      expect(new LocmafTrackDecoder(inits.audio, { version: '0.3' }).push(4n, 1n, audioDelta).kind).toBe('rejected');
       await f.open(nextAudio, { group: 4n, object: 1n });
       await f.send(nextAudio, 4n, 1n, 8000n); await f.completeNative(); f.advance(7.375);
       expect(f.player.playbackPositionMs).toBe(7375); expect(f.player.selection.audio?.name).toBe('audio');
@@ -437,7 +437,7 @@ describe.each([18, 22] as const)('public historical quality draft %i', draft => 
       await f.send(history.audio, 4n, 0n, 6000n); await f.completeNative();
       await f.close(history.audio);
       const next = f.request('audio', 4n, 1n), data = f.payload('audio', 4n, 1n, 8000n);
-      expect(new LocmafTrackDecoder(inits.audio).push(4n, 1n, data).kind).toBe('rejected');
+      expect(new LocmafTrackDecoder(inits.audio, { version: '0.3' }).push(4n, 1n, data).kind).toBe('rejected');
       await f.open(next, { group: 4n, object: 1n }); await f.send(next, 4n, 1n, 8000n); await f.completeNative(); f.advance(5.25);
       expect(f.appends.slice(before)).toEqual([
         expect.objectContaining({ role: 'audio', name: 'audio', marker: 33, completed: true, start: 6, end: 8, owner: history.resource.resource }),

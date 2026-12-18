@@ -55,7 +55,7 @@ describe.each([18, 22] as const)('live media position draft %i', draft => {
     try {
       const chunk = buildChunk({ trackId: 1, bmdt: 15_000n,
         samples: [{ duration: 2000, size: 4, flags: SYNC_FLAGS }], mdat: Uint8Array.of(1, 2, 3, 4) });
-      const encoded = new LocmafEncoder().encode(chunk, new LocmafGroupState(), parseLocmafTrackContext(init), false, 0n);
+      const encoded = new LocmafEncoder({ version: '0.3' }).encode(chunk, new LocmafGroupState(), parseLocmafTrackContext(init), false, 0n);
       const stream = await f.server.openSubgroup(200n, 10n, 0n, { publisherPriority: 128 });
       await f.server.sendObject(stream, 0n, serializeLocmafObject(encoded));
       await f.server.closeSubgroup(stream); await flush(256);
@@ -99,7 +99,7 @@ describe.each([18, 22] as const)('live media position draft %i', draft => {
       expect(facades.at(-1)!.currentTime).toBe(7500);
       const chunk = buildChunk({ trackId: 1, bmdt: 15_000n,
         samples: [{ duration: 2000, size: 4, flags: SYNC_FLAGS }], mdat: Uint8Array.of(1, 2, 3, 4) });
-      const encoded = new LocmafEncoder().encode(chunk, new LocmafGroupState(), parseLocmafTrackContext(init), false, 0n);
+      const encoded = new LocmafEncoder({ version: '0.3' }).encode(chunk, new LocmafGroupState(), parseLocmafTrackContext(init), false, 0n);
       await send(10n, 0n, serializeLocmafObject(encoded));
       expect(facades.at(-1)!.currentTime).toBe(15_000);
     } finally { pushes.mockRestore(); await f.destroy(); }

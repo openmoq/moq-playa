@@ -23,12 +23,13 @@ export class PreparedOutputEvidence {
     }
   }
 
-  constructor(private readonly packaging: TrackPackaging, private readonly role: 'video' | 'audio' = 'audio', private readonly codec?: string) {}
+  constructor(private readonly packaging: TrackPackaging, private readonly role: 'video' | 'audio' = 'audio', private readonly codec?: string,
+    private readonly locmaf?: import('@openmoq/locmaf').LocmafReconstructorOptions) {}
 
   setInit(bytes: Uint8Array): void {
     if (this.packaging === 'loc') return;
     this.context = parseLocmafTrackContext(bytes);
-    if (this.packaging === 'locmaf') this.decoder = new LocmafTrackDecoder(bytes);
+    if (this.packaging === 'locmaf') this.decoder = new LocmafTrackDecoder(bytes, this.locmaf);
   }
 
   inspect(obj: MoqtObject, headers?: LocHeaders): boolean {

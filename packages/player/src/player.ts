@@ -55,7 +55,7 @@ import { buildCatalogSelection, resolveSelection } from './catalog-selection.js'
 import { composeSelection } from './selection-composition.js';
 import { selectionIntentFromConfig } from './configured-selection.js';
 import type { LocHeaders } from '@openmoq/loc';
-import { LocmafFormatError, LocmafTrackDecoder, deserializeLocmafObject, readVi64, LocmafFrameReader, LocmafFrameReadError, LocmafReadLimitError, codecDescriptionFromInit, isCmafHeader, isSyncSampleFlags, readCmafChunkSamples, parseLocmafTrackContext, parseEmsgBoxes } from '@openmoq/locmaf';
+import { type LocmafReconstructorOptions, LocmafFormatError, LocmafTrackDecoder, deserializeLocmafObject, readVi64, LocmafFrameReader, LocmafFrameReadError, LocmafReadLimitError, codecDescriptionFromInit, isCmafHeader, isSyncSampleFlags, readCmafChunkSamples, parseLocmafTrackContext, parseEmsgBoxes } from '@openmoq/locmaf';
 import type { LocmafFrameHeader, EmsgEvent, LocmafEffectiveSamples, GenBox, LocmafTrackContext } from '@openmoq/locmaf';
 import { resolveTrackDependencies, groupByAlt, parseSapTimeline, parseEventTimeline, parseMediaTimeline, CMSF_SAP_EVENT_TYPE, isTrackPackagingSupported, locmafVersionOf,
   fieldsFromCatalogText, identityKey, namespaceFieldsOf, sameNamespaceFields } from '@openmoq/msf';
@@ -1160,7 +1160,7 @@ export class MoqtPlayer {
    * carrier keeps its original wire Location and admits one typed sample batch;
    * the Header belongs to that reader's current reconstruction lifetime.
    */
-  private locmafFrameReaders = new Map<string, { reader: LocmafFrameReader; header: LocmafFrameHeader | null }>();
+  private locmafFrameReaders = new Map<string, { reader: LocmafFrameReader; options: LocmafReconstructorOptions; header: LocmafFrameHeader | null }>();
   /**
    * Playback intent as declared through play()/pause()/destroy(), or `null`
    * when the embedder has never declared one. A media source created later
@@ -2769,7 +2769,55 @@ export class MoqtPlayer {
   private configuredCatalogKeys = new Set<string>();
   private catalogPlaybackEpoch = {};
 
-  /** MSF-02 §5.2.4 updates replace the playing declaration, not its old decoder. */
+  /** LOCMAF-02 §§5–6. A reference belongs to one packaging version and CMAF Header. */
+  private invalidateLocmafDeclarations(state: CatalogState, prep?: CandidatePrep): Set<string> {
+    const previous = this._catalogState;
+    const keys = new Set([...this.locmafDecoders.keys(), ...this.locmafFrameReaders.keys(),
+      ...this.locmafBadInit, ...this.locmafHealth.keys()]);
+    for (const sub of this.activeSubscriptions.values()) keys.add(identityKey(sub.namespace ?? namespaceFields(this.config.namespace), sub.trackName));
+    for (const attempt of [this.preparingMseSeek, this.activeMseSeek]) {
+      if (attempt) for (const track of attempt.tracks.values()) keys.add(track.sourceKey);
+    }
+    for (const attempt of [this.preparingLocSeek, this.activeLocSeek]) {
+      if (attempt) for (const track of attempt.tracks) keys.add(identityKey(track.namespace, track.name));
+    }
+    const changed = new Set<string>();
+    for (const key of keys) {
+      const before = previous?.tracks.find(track => this.initKey(track) === key);
+      const after = state.tracks.find(track => this.initKey(track) === key);
+      if (before?.packaging !== 'locmaf' && after?.packaging !== 'locmaf') continue;
+      let sameHeader = before && after && before.initTrack === after.initTrack
+        && this.resolveInlineInitData(before, previous ?? undefined) === this.resolveInlineInitData(after, state);
+      if (sameHeader && prep && after && (['video', 'audio'] as const).some(role => {
+        const selected = prep.selection?.[role];
+        return selected && this.initKey(selected) === key;
+      })) {
+        // An init track can serve different bytes under the same name in a new session.
+        const current = this.locmafDecoderInit.get(key) ?? this.locmafFrameReaders.get(key)?.header?.bytes
+          ?? [...this.activeMseSeek?.tracks.values() ?? []].find(track => track.sourceKey === key)?.init
+          ?? this.initSegmentByTrack.get(key);
+        const incoming = this.preparedInitBytes(prep, after, state);
+        sameHeader = current && incoming && MoqtPlayer.sameBytes(current, incoming);
+      }
+      if (sameHeader && before && after && before.packaging === after.packaging
+          && locmafVersionOf(before) === locmafVersionOf(after)) continue;
+      changed.add(key);
+      if (!sameHeader) this.initSegmentByTrack.delete(key);
+      this.locmafDecoders.delete(key);
+      this.locmafDecoderInit.delete(key);
+      this.locmafBadInit.delete(key);
+      this.locmafHealth.delete(key);
+      this.clearLocmafFrameReader(key);
+    }
+    for (const sub of this.activeSubscriptions.values()) {
+      if (sub.trackAlias !== null && changed.has(identityKey(sub.namespace ?? namespaceFields(this.config.namespace), sub.trackName))) {
+        this.subscriptionManager?.resetMediaConsumer(sub.trackAlias);
+      }
+    }
+    return changed;
+  }
+
+  /** MSF-02 §5.1.6 permits an update to replace the playing declaration. */
   private adoptUpdatedCatalog(state: CatalogState): void {
     const previous = this._catalogState;
     const changed = previous?.msfDraft === 'draft-02' && state.msfDraft === 'draft-02'
@@ -2782,8 +2830,27 @@ export class MoqtPlayer {
         return before && after && (!this.catalogTrackAllowed(after, state) || (['codec', 'packaging', 'initData', 'initRef', 'role', 'altGroup', 'renderGroup', 'keyframeSpacing', 'samplerate', 'channelConfig'] as const)
           .some(field => before[field] !== after[field]));
       });
+    const connection = this.connection;
+    // MSF-02 §5.1.3 and §11.4: a sealed empty catalog offers no replacement. Drain accepted output.
+    const draining = state.isComplete === true && state.tracks.length === 0;
+    const replaced = draining ? new Set<string>() : this.invalidateLocmafDeclarations(state);
+    const mse = [this.preparingMseSeek, this.activeMseSeek].filter((attempt): attempt is MseSeekAttempt =>
+      !!attempt && [...attempt.tracks.values()].some(track => replaced.has(track.sourceKey)));
+    const frames = [this.preparingLocSeek, this.activeLocSeek].filter((attempt): attempt is LocSeekAttempt =>
+      !!attempt && attempt.tracks.some(track => replaced.has(identityKey(track.namespace, track.name))));
+    const running = mse.some(attempt => attempt === this.activeMseSeek) || frames.some(attempt => attempt === this.activeLocSeek);
+    const bridges = (changed || running) && connection ? this.seekBridgesFor(connection) : [];
     this.refusedVideoTargets.clear();
     this._catalogState = state;
+    const currentCatalog = () => !this._destroyed && this.connection === connection && this._catalogState === state;
+    for (const attempt of mse) {
+      this.retireMseSeek(attempt);
+      if (!currentCatalog()) return;
+    }
+    for (const attempt of frames) {
+      this.retireLocSeek(attempt);
+      if (!currentCatalog()) return;
+    }
     // Retire excluded routes synchronously, before observers can deliver more media.
     if (state.msfDraft === 'draft-02' && this.connection) {
       const excluded = buildCatalogSelection(state, { catalogNamespace: this.config.namespace }).excluded;
@@ -2792,13 +2859,14 @@ export class MoqtPlayer {
           === identityKey(sub.namespace ?? namespaceFields(this.config.namespace), sub.trackName));
         if (declared && !this.catalogTrackAllowed(declared, state)) {
           this.retireMediaSubscription(id, this.connection);
+          if (!currentCatalog()) return;
           void this.connection.unsubscribe(varint(id)).catch(() => {});
           const reason = excluded.find(item => identityKey(item.id.namespaceFields, item.id.name) === this.initKey(declared))?.reason;
           this.log.warn('Catalog update excludes "%s": %s', sub.trackName, reason);
         }
       }
     }
-    if (changed) {
+    if (changed || running) {
       this.catalogReselection?.cancel();
       let cancel!: () => void;
       const cancelled = new Promise<void>(resolve => { cancel = resolve; });
@@ -2809,7 +2877,7 @@ export class MoqtPlayer {
       // Publish the complete catalog before callbacks can observe the new graph.
       queueMicrotask(() => {
         if (!current()) return;
-        void this.reselectUpdatedCatalog(current, cancelled).catch(error => {
+        void this.reselectUpdatedCatalog(current, cancelled, bridges).catch(error => {
           if (!current()) return;
           this.catalogPlaybackEpoch = {}; // Retire late authorization from the failed attempt.
           this.log.warn('Catalog replacement needs delivery recovery: %s', String(error));
@@ -2826,7 +2894,7 @@ export class MoqtPlayer {
   }
 
   /** Remove the old presentation before adding a new one, retaining the session and user intent. */
-  private async reselectUpdatedCatalog(current: () => boolean, cancelled: Promise<void>): Promise<void> {
+  private async reselectUpdatedCatalog(current: () => boolean, cancelled: Promise<void>, bridges: readonly SeekLiveBridge[] = []): Promise<void> {
     const conn = this.connection;
     if (!conn || !current()) return;
     this.catalogPlaybackEpoch = {};
@@ -2895,10 +2963,15 @@ export class MoqtPlayer {
     if (!current() || !this._catalogState) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await Promise.race([cancelled, this.subscribeToMediaTracks(this._catalogState, current, retainedVideo, true), new Promise<never>((_, reject) => {
+      const deadline = new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error('Catalog replacement subscription deadline exceeded')),
           this.config.connectionTimeoutMs || SWITCH_STAGING_TIMEOUT_MS);
-      })]);
+      });
+      if (bridges.length) {
+        await Promise.race([cancelled, deadline, Promise.all(bridges.map(bridge => bridge.cancellation))]);
+        if (!current()) return;
+      }
+      await Promise.race([cancelled, deadline, this.subscribeToMediaTracks(this._catalogState, current, retainedVideo, true)]);
     } finally { if (timer !== undefined) clearTimeout(timer); }
   }
 
@@ -3529,12 +3602,13 @@ export class MoqtPlayer {
     let state = this.locmafFrameReaders.get(key);
     let samples: readonly PlaybackSample[];
     try {
+      const options = state?.options ?? locmafOptions(this._catalogState?.tracks.find(t => this.initKey(t) === key));
       if (!state) {
         const reader = new LocmafFrameReader(this.locmafInitBytes(trackName, BigInt(obj.trackAlias), mediaType), {
           maxGroups: MoqtPlayer.LOCMAF_TRACKED_GROUPS, maxSamples: 512, maxEntries: 65536,
           maxBytes: MoqtPlayer.MAX_STAGED_BYTES,
-        }, 'committed');
-        state = { reader, header: reader.snapshotInitialization() };
+        }, 'committed', options);
+        state = { reader, options, header: reader.snapshotInitialization() };
         this.locmafFrameReaders.set(key, state);
       }
       const raw = readVi64(obj.payload, 0).value === 4n;
@@ -3543,8 +3617,8 @@ export class MoqtPlayer {
         const reader = new LocmafFrameReader(result.header.bytes, {
           maxGroups: MoqtPlayer.LOCMAF_TRACKED_GROUPS, maxSamples: 512, maxEntries: 65536,
           maxBytes: MoqtPlayer.MAX_STAGED_BYTES,
-        }, 'committed');
-        state = { reader, header: result.header };
+        }, 'committed', options);
+        state = { reader, options, header: result.header };
         this.locmafFrameReaders.set(key, state);
         this.initSegmentByTrack.set(key, result.header.bytes);
         // The validated Header owns the new epoch even if later media in the
@@ -3748,7 +3822,8 @@ export class MoqtPlayer {
       return null;
     }
     try {
-      const decoder = new LocmafTrackDecoder(init);
+      const track = this._catalogState?.tracks.find(t => this.initKey(t) === key);
+      const decoder = new LocmafTrackDecoder(init, locmafOptions(track));
       this.locmafDecoders.set(key, decoder);
       this.locmafDecoderInit.set(key, init);
       return decoder;
@@ -4038,9 +4113,11 @@ export class MoqtPlayer {
     // Packaging: draft-ietf-moq-msf-00 §5.1.12; draft-ietf-moq-msf-01/02 §5.2.4.
     // draft-einarsson-moq-locmaf-02 §5: MUST NOT subscribe to a missing or unsupported LOCMAF version.
     if (!isTrackPackagingSupported(targetTrack)) {
-      const version = locmafVersionOf(targetTrack);
+      const version = locmafVersionOf(targetTrack) ?? (targetTrack.packagingMetadata?.['version'] === undefined
+        ? targetTrack.locmafVersion : undefined);
       const reason = targetTrack.packaging === 'locmaf'
-        ? (version === undefined ? 'no LOCMAF version (LOCMAF §5)' : `unsupported LOCMAF version "${version}" (LOCMAF §5)`)
+        ? version === '0.4' ? 'LOCMAF 0.4 requires a packagingMetadata version key (LOCMAF §5)'
+          : version === undefined ? 'no LOCMAF version validly signaled (LOCMAF §5)' : `unsupported LOCMAF version "${version}" (LOCMAF §5)`
         : `unsupported packaging "${targetTrack.packaging}" (MSF-00 §5.1.12; MSF-01/02 §5.2.4)`;
       throw new Error(`Cannot switch to "${trackName}": ${reason}`);
     }
@@ -6989,7 +7066,7 @@ export class MoqtPlayer {
           timingSink: role === 'audio' ? this.audioPipeline : null,
           timingSource: role === 'audio' ? this.createMappedAudioTiming(sync, capturedOffset) : undefined,
           ...(role === 'video' ? { videoTimingSource: this.createMappedVideoTiming(sync, capturedOffset) } : {}) },
-        evidence: new PreparedOutputEvidence(mediaTrackPackaging(target.packaging), role, target.codec),
+        evidence: new PreparedOutputEvidence(mediaTrackPackaging(target.packaging), role, target.codec, locmafOptions(target)),
         staged: [], serial: Promise.resolve(), checked: 0 };
       outputs.set(role, output); prep.awaiting.add(`usable-${role}`);
     }
@@ -7160,7 +7237,7 @@ export class MoqtPlayer {
       role: 'audio', target: track,
       oldRequestId: previous?.[0] ?? null, oldSubscription: previous?.[1] ?? null, oldIdentity: selected, oldIsCurrent,
       timing: { presentationOffsetUs, liveOutput, mappedTiming, presentationMapper, timingSink, timingSource },
-      evidence: new PreparedAudioEvidence(mediaTrackPackaging(track.packaging)),
+      evidence: new PreparedAudioEvidence(mediaTrackPackaging(track.packaging), 'audio', undefined, locmafOptions(track)),
       staged: [], serial: Promise.resolve(), checked: 0,
     };
     const txn: MediaSelectionTxn = {
@@ -7362,7 +7439,8 @@ export class MoqtPlayer {
       }
       const current = this.catalogTrackFor(output.target.name, trackNamespaceFields(output.target, this.config.namespace), output.role);
       const fields = ['packaging', 'codec', 'width', 'height', 'samplerate', 'channelConfig', 'renderGroup', 'altGroup', 'initData', 'initRef', 'initTrack'] as const;
-      if (!current || fields.some(key => current[key] !== output.target[key])) throw new Error('Audio target changed during preparation');
+      if (!current || locmafVersionOf(current) !== locmafVersionOf(output.target)
+          || fields.some(key => current[key] !== output.target[key])) throw new Error('Audio target changed during preparation');
       const before = this.decodeResolvedInlineInitData(output.target, txn.catalog);
       const now = this.decodeResolvedInlineInitData(current);
       if ((before === undefined) !== (now === undefined) || before && now && !bytesEqual(before, now)) {
@@ -7409,7 +7487,7 @@ export class MoqtPlayer {
       if (obj.kind === 'data' && isMsePackaging(output.target.packaging)) {
         let bytes = obj.payload;
         if (output.target.packaging === 'locmaf') {
-          const parsed = deserializeLocmafObject(bytes);
+          const parsed = deserializeLocmafObject(bytes, undefined, locmafOptions(output.target).version);
           if (parsed.kind === 'rawBoxes') bytes = parsed.boxes;
         }
         if (isCmafHeader(bytes)) {
@@ -7641,7 +7719,7 @@ export class MoqtPlayer {
         this.validatePreparedMediaOutputs(txn);
         const packaging = output.target.packaging;
         if (packaging !== 'cmaf' && packaging !== 'locmaf') throw new Error('Unsupported MSE object packaging');
-        mseOutputs.push({ role: output.role, trackName: output.target.name, sourceKey: output.mse.sourceKey, packaging, init,
+        mseOutputs.push({ role: output.role, trackName: output.target.name, sourceKey: output.mse.sourceKey, packaging, init, locmaf: locmafOptions(output.target),
           anchor: output.mse.anchor, objects: output.staged.map(item => item.obj), startLocation: start });
         continue;
       }
@@ -8808,7 +8886,16 @@ export class MoqtPlayer {
       this.catalogSlots = prepared;
       // Live playback's view of the catalog becomes the replacement's, with no
       // second `catalog_received` — the session changed, the broadcast did not.
+      const replaced = prep.state ? this.invalidateLocmafDeclarations(prep.state, prep) : new Set<string>();
       if (prep.state !== null) this._catalogState = prep.state;
+      const seek = this.activeMseSeek;
+      if (seek && [...seek.tracks.values()].some(track => replaced.has(track.sourceKey))) {
+        this.retireMseSeek(seek);
+        if (this._destroyed || this.connection !== newConnection || this.isTerminalState()) {
+          txn.terminated = true;
+          return;
+        }
+      }
       if (!hadCatalog && prep.state !== null) {
         // ...unless there was no catalog before: then this IS the player's
         // first one, and everything waiting on that — the watchdog, the
@@ -8914,8 +9001,15 @@ export class MoqtPlayer {
       // may not deliver on an alias the replacement took over — is exactly
       // what matters when the replacement reused every one of them.
       if (retiring !== null && retiring !== newConnection) this.supersededConns.add(retiring);
+      const reconfigured = new Set(prep.reconfigured.keys());
+      for (const sub of previousSubscriptions) {
+        if ((sub.mediaType === 'video' || sub.mediaType === 'audio')
+            && replaced.has(identityKey(sub.namespace ?? namespaceFields(this.config.namespace), sub.trackName))) {
+          reconfigured.add(sub.mediaType);
+        }
+      }
       this.supersededRouting = retiring !== null && retiring !== newConnection
-        ? { conn: retiring, aliases: new Set(supersededAliases), reconfigured: new Set(prep.reconfigured.keys()) }
+        ? { conn: retiring, aliases: new Set(supersededAliases), reconfigured }
         : null;
       this.pendingAliasBinds.clear();
       this.mseCompletions = null;
@@ -17345,7 +17439,7 @@ export class MoqtPlayer {
           validate();
           const config = target.packaging === 'locmaf' && init ? codecDescriptionFromInit(init) : init;
           if (config === null) throw new Error('Target frame initialization has no video codec description');
-          const track: LocVideoRoleTrack = { role: 'video', info: { packaging: target.packaging as TrackPackaging,
+          const track: LocVideoRoleTrack = { locmaf: locmafOptions(target), role: 'video', info: { packaging: target.packaging as TrackPackaging,
             ...(target.codec === undefined ? {} : { codec: target.codec }), ...(target.width === undefined ? {} : { width: target.width }),
             ...(target.height === undefined ? {} : { height: target.height }),
             ...(config === undefined ? {} : { initData: btoa(String.fromCharCode(...config)) }) },
@@ -17539,7 +17633,7 @@ export class MoqtPlayer {
     const indexUs = BigInt(plan.indexedPts) * 1000n;
     const placement = placePresentationAnchor(reference, indexUs, indexUs, offset, offset);
     if (!placement || !current() || !this.switchIsCurrent(sw)) throw new Error('Historical video placement changed');
-    const track: SeekTrack = { role: 'video', name: target.name, namespace: [...namespace],
+    const track: SeekTrack = { locmaf: locmafOptions(target), role: 'video', name: target.name, namespace: [...namespace],
       sourceKey: identityKey(namespace, target.name), codec: target.codec, init: sw.initData.slice(),
       packaging: target.packaging === 'locmaf' ? 'locmaf' : 'cmaf' };
     let phase: 'preparing' | 'committing' | 'adopted' | 'retired' = 'preparing';
@@ -18157,7 +18251,7 @@ export class MoqtPlayer {
       }
       tracks.push({ role, name: track.name, namespace: [...trackNamespaceFields(track, this.config.namespace)] });
       const frameInit = this.locSeekFrameInit(track);
-      const source = frameInit === undefined ? {} : { frameInit };
+      const source = { locmaf: locmafOptions(track), ...(frameInit === undefined ? {} : { frameInit }) };
       const format = seed.format;
       const values = { requested: seed.requested, configured: seed.configured, format };
       if (format.mediaType === 'video') outputs.push({ role: 'video', seed: values, ...source, info: { codec: format.codec, packaging: track.packaging,
@@ -18526,7 +18620,7 @@ export class MoqtPlayer {
         throw new Error('Seek admission was superseded');
       }
       tracks.push({ role, name: track.name, namespace, sourceKey: identityKey(namespace, track.name),
-        init: init.slice(), codec: track.codec, packaging: track.packaging === 'locmaf' ? 'locmaf' : 'cmaf' });
+        init: init.slice(), codec: track.codec, locmaf: locmafOptions(track), packaging: track.packaging === 'locmaf' ? 'locmaf' : 'cmaf' });
       const issued = context.mediaSubscriptions.find(([, sub]) => sub.mediaType === role
         && sub.trackName === track.name && sameNamespaceFields(sub.namespace ?? namespaceFields(this.config.namespace), namespace));
       if (issued?.[1].trackAlias !== null && issued?.[1].trackAlias !== undefined) aliases.set(role, issued[1].trackAlias);
@@ -18884,4 +18978,9 @@ export class MoqtPlayer {
 
 
 
+}
+
+function locmafOptions(track: CatalogTrack | undefined): LocmafReconstructorOptions {
+  const version = track && locmafVersionOf(track);
+  return version === '0.3' || version === '0.4' ? { version } : {};
 }

@@ -89,14 +89,17 @@ const PACKAGING_METADATA_KEYS: Readonly<Record<string, readonly string[]>> = {
 export function parsePackagingMetadata(raw: unknown, packaging: unknown): Readonly<Record<string, string>> {
     const result: Record<string, string> = {};
     const keys = packaging === undefined ? Object.values(PACKAGING_METADATA_KEYS).flat()
-        : typeof packaging === 'string' ? PACKAGING_METADATA_KEYS[packaging] : undefined;
+        : typeof packaging === 'string' && Object.hasOwn(PACKAGING_METADATA_KEYS, packaging) ? PACKAGING_METADATA_KEYS[packaging] : undefined;
     if (keys === undefined) return result;
     if (typeof raw === 'string') {
         for (const pair of raw.split(';')) {
             const equals = pair.indexOf('=');
             if (equals < 1) continue;
             const key = pair.slice(0, equals), value = pair.slice(equals + 1);
-            if (keys.includes(key) && !(key in result) && value && !/[\s=;]/.test(value)) result[key] = value;
+            if (!keys.includes(key) || key in result) continue;
+            if (value && !/[\s=;]/.test(value)) result[key] = value;
+            // MSF-02 §5.2.5 and LOCMAF-02 §5: an invalid first version still reserves the key.
+            else if (key === 'version') result[key] = '';
         }
     }
     if (packaging === 'loc') result['streamMapping'] ??= 'group';

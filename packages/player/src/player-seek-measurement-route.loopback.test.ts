@@ -25,7 +25,7 @@ async function warm(draft: 18 | 22) {
     await retainedHandoff(f, false); f.complete(3); await flush(512); exactRetainedOutput(f);
     for (let index = 0; index < 13; index++) {
       f.setNow(600_000 + index * 500_000); f.advance(10 + index * 0.5); f.player.tick(); await flush(512);
-      const encoder = new LocmafEncoder(), group = new LocmafGroupState();
+      const encoder = new LocmafEncoder({ version: '0.3' }), group = new LocmafGroupState();
       const chunk = buildChunk({ trackId: 1, bmdt: BigInt(12000 + index * 500),
         samples: [{ duration: 500, size: 1000, flags: SYNC_FLAGS }], mdat: new Uint8Array(1000) });
       const payload = serializeLocmafObject(encoder.encode(chunk, group, parseLocmafTrackContext(init), false, 0n));

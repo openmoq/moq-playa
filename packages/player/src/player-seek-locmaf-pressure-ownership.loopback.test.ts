@@ -12,7 +12,7 @@ const idr = Uint8Array.of(0, 0, 0, 2, 0x65, 0x88), delta = Uint8Array.of(0, 0, 0
 function packet(count: number) {
   const chunk = buildChunk({ bmdt: 90000n, samples: Array.from({ length: count }, (_, i) => ({ duration: 9000,
     size: 6, flags: i === 0 ? SYNC_FLAGS : NON_SYNC_FLAGS })), mdat: concat(...Array.from({ length: count }, (_, i) => i === 0 ? idr : delta)) });
-  return serializeLocmafObject(new LocmafEncoder().encode(chunk, new LocmafGroupState(), parseLocmafTrackContext(videoInit()), false, 0n));
+  return serializeLocmafObject(new LocmafEncoder({ version: '0.3' }).encode(chunk, new LocmafGroupState(), parseLocmafTrackContext(videoInit()), false, 0n));
 }
 async function send(f: Awaited<ReturnType<typeof locSeekFixture>>, count = 12) {
   const id = f.fetchIds[0]!;

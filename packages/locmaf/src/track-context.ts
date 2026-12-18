@@ -42,8 +42,8 @@ export interface LocmafTrackContext {
     readonly defaultSampleFlags: number;
     /** hdlr.handler_type, e.g. `vide` or `soun` (empty without hdlr). */
     readonly handlerType: string;
-    /** The trak carries an EditListBox (edts with elst); decides the canonical trun version (section 15.6). */
-    readonly hasEditList: boolean;
+    /** The trak carries an EditListBox (edts with elst), false when omitted. This decides the canonical trun version (section 15.6). */
+    readonly hasEditList?: boolean;
     /** Type of the first sample entry, e.g. `avc1` or `encv`, or null when stsd has none. */
     readonly sampleEntryType: string | null;
     /** Sample entry type, or the frma original format for encv/enca; null without a sample entry. */

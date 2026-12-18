@@ -18,7 +18,7 @@ export function inspectLocmafTrack(track: LoadedTrack, objectGroups?: readonly (
     const chunks = source.cmafChunksForGroup(groupId);
     if (objects.length !== chunks.length) throw new Error(`${track.meta.name}: LOCMAF object count differs from CMAF`);
     return objects.map((bytes, objectId) => {
-      const object = deserializeLocmafObject(bytes);
+      const object = deserializeLocmafObject(bytes, undefined, PUBLISHED_LOCMAF_VERSION);
       if (object.kind !== 'moof' || (objectId === 0 && !object.header.full)) {
         throw new Error(`${track.meta.name}: expected moof Objects with a full group start`);
       }
@@ -43,5 +43,5 @@ export function inspectLocmafTrack(track: LoadedTrack, objectGroups?: readonly (
     });
   });
   if (full < groups.length || delta === 0) throw new Error(`${track.meta.name}: fixture does not exercise full and delta headers`);
-  return { name: track.meta.name, timescale: decoder.context.timescale, full, delta, groups: evidence };
+  return { name: track.meta.name, version: PUBLISHED_LOCMAF_VERSION, timescale: decoder.context.timescale, full, delta, groups: evidence };
 }

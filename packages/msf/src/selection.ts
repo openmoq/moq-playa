@@ -41,12 +41,14 @@ export function isTrackPackagingSupported(track: CatalogTrack, _options?: { read
 /**
  * The LOCMAF version a locmaf track signals: its packagingMetadata `version`
  * key (draft-einarsson-moq-locmaf-02 §5), else the draft-01 `locmafVersion`
- * field, which 0.3 publishers still send. Undefined for any other packaging, or
+ * field only for 0.3. Undefined for any other packaging, an invalid key, or
  * when the track signals neither.
  */
 export function locmafVersionOf(track: Pick<CatalogTrack, 'packaging' | 'packagingMetadata' | 'locmafVersion'>): string | undefined {
     if (track.packaging !== 'locmaf') return undefined;
-    return track.packagingMetadata?.['version'] ?? track.locmafVersion;
+    const metadata = track.packagingMetadata;
+    if (metadata && Object.hasOwn(metadata, 'version')) return metadata['version'] || undefined;
+    return track.locmafVersion === '0.3' ? '0.3' : undefined;
 }
 
 /**

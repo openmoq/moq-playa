@@ -31,7 +31,7 @@ export interface LocSeekResume {
 type DecoderSeed = Pick<InstalledDecoderConfiguration, 'requested' | 'configured' | 'format'>;
 export type LocSeekTrack = ({ readonly role: 'video'; readonly info: NonNullable<TrackInfo['video']>; readonly seed: DecoderSeed }
   | { readonly role: 'audio'; readonly info: NonNullable<TrackInfo['audio']>; readonly seed: DecoderSeed })
-  & { readonly frameInit?: Uint8Array };
+  & { readonly frameInit?: Uint8Array; readonly locmaf?: import('@openmoq/locmaf').LocmafReconstructorOptions };
 export type LocVideoRoleTrack = Omit<Extract<LocSeekTrack, { role: 'video' }>, 'seed'> & { readonly seed?: DecoderSeed };
 type ActorTrack = LocSeekTrack | LocVideoRoleTrack;
 /** Exact actor-local video candidate. Retrieval remains engine-owned. */
@@ -212,7 +212,7 @@ export class LocSeekPlayback {
         ...(resume ? { resume } : {}),
         maxObjects: 512, maxBytes: 8 * 1024 * 1024, onDiscard: options.onDiscard }),
       group: index.location.groupId, groupClosed: false, prepared: false, prefix: [], samplePrefix: [],
-      frameReader: track.info.packaging === 'locmaf' ? new LocmafFrameReader(track.frameInit, frameReadLimits) : null,
+      frameReader: track.info.packaging === 'locmaf' ? new LocmafFrameReader(track.frameInit, frameReadLimits, 'attempted', track.locmaf) : null,
       frameConfig: null, page: null, live: null,
       anchor: null, placement: null, resume,
       mapping: options.resume?.[track.role === 'video' ? 'videoMapping' : 'audioMapping'] === undefined ? undefined
@@ -907,7 +907,7 @@ export class LocSeekPlayback {
     let result = state.frameReader!.push(object.groupId, object.objectId, object.payload);
     if (result.kind === 'reconfigure') {
       this.validateFrameHeader(state, result.header);
-      const successor = new LocmafFrameReader(result.header.bytes, frameReadLimits);
+      const successor = new LocmafFrameReader(result.header.bytes, frameReadLimits, 'attempted', state.track.locmaf);
       state.frameReader = successor;
       result = successor.push(result.location.groupId, result.location.objectId, result.replay);
       if (result.kind !== 'batch') throw new Error('Historical Header replay did not stay in its initialization epoch');

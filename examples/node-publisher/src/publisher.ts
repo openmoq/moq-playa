@@ -121,7 +121,7 @@ export async function publishObjects(
  * init). Both are built with the same @openmoq/msf `buildCatalog`.
  *
  * `packaging` `locmaf` signals every track as `packaging: "locmaf"` with
- * `locmafVersion` (draft-einarsson-moq-locmaf-01 section 5); the init is
+ * a `packagingMetadata` version key (draft-einarsson-moq-locmaf-02 §5); the init is
  * referenced through the CMSF initDataList/initRef form required by section 6.
  */
 export function buildFixtureCatalog(
@@ -135,7 +135,7 @@ export function buildFixtureCatalog(
   const common = (t: LoadedTrack) => ({
     name: t.meta.name,
     ...(packaging === 'locmaf'
-      ? { packaging: 'locmaf' as const, locmafVersion: PUBLISHED_LOCMAF_VERSION }
+      ? { packaging: 'locmaf' as const, packagingMetadata: `version=${PUBLISHED_LOCMAF_VERSION}` }
       : { packaging: t.meta.packaging }),
     isLive: true as const,
     role: t.meta.role,

@@ -10,6 +10,7 @@ export interface SeekTrack {
   readonly codec: string;
   readonly init: Uint8Array;
   readonly packaging: 'cmaf' | 'locmaf';
+  readonly locmaf?: import('@openmoq/locmaf').LocmafReconstructorOptions | undefined;
 }
 
 export interface SeekInputReceiver {

@@ -92,10 +92,14 @@ export class SeekLiveBridge {
   private done = false;
   private drained = false;
   private prefixDrained = false;
-  private unsubscribeSent = false;
+  private unsubscribeSent: Promise<void> | null = null;
+
   private accepted = false;
   private stopLiveObservation: (() => void) | null = null;
   private liveReceipts: WeakMap<ObjectReceipt, { boundary: Boundary; captured: object }> | null = null;
+
+  /** Local cancellation must precede a replacement SUBSCRIBE (drafts 16/18 §5.1). */
+  get cancellation(): Promise<void> | null { return this.unsubscribeSent; }
 
   /** Stable accepted identity, available while the prefix still drains. */
   get acceptedLiveSubscription(): TrackSubscription | null {
@@ -342,8 +346,8 @@ export class SeekLiveBridge {
   private unsubscribe(): void {
     if (this.unsubscribeSent || this.requestId === null) return;
     if (failedConnections.has(this.connection)) return;
-    this.unsubscribeSent = true;
-    try { void this.connection.unsubscribe(this.requestId).catch(() => {}); } catch { /* already closed */ }
+    this.unsubscribeSent = Promise.resolve();
+    try { this.unsubscribeSent = this.connection.unsubscribe(this.requestId).catch(() => {}); } catch { /* already closed */ }
   }
   private ownerCurrent(): boolean {
     try { return this.options.isCurrent(); } catch { return false; }

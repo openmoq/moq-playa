@@ -5,7 +5,8 @@
  */
 import { describe, expect, it } from 'vitest';
 import { deserializeLocmafObject } from './deserializer.js';
-import { LocmafEncoder } from './encoder.js';
+import { LocmafFrameReader } from './frame-reader.js';
+import { LocmafEncoder, deltaFields } from './encoder.js';
 import { LocmafFormatError } from './errors.js';
 import { LocmafElementType, LocmafFieldId as F } from './fields.js';
 import { LocmafGroupState } from './group-state.js';
@@ -43,7 +44,7 @@ function sequences(headers: LocmafHeader[], context: LocmafTrackContext = video)
         const out = reconstructor.reconstruct(moof(header), state, context, BigInt(i));
         if (out.kind !== 'chunk') throw new Error('expected a chunk');
         expect(out.effective.sequenceNumber).toBe(inspectChunk(out.bytes).mfhdSequence);
-        return out.effective.sequenceNumber;
+        return out.effective.sequenceNumber!;
     });
 }
 
@@ -215,5 +216,69 @@ describe('LOCMAF 0.4 canonical trun version (section 15.6)', () => {
         expect(new LocmafEncoder().encode(source, new LocmafGroupState(), video, true, 0n).kind).toBe('rawBoxes');
         expect(new LocmafEncoder({ version: '0.3' }).encode(source, new LocmafGroupState(), video, true, 0n).kind).toBe('moof');
         expect(new LocmafEncoder().encode(source, new LocmafGroupState(), videoWithEdits, true, 0n).kind).toBe('moof');
+    });
+});
+
+describe('LOCMAF-01 §7.3 unknown sequence fields', () => {
+    const full = wireHeader(true, [[10, 0n], [14, 1n]]);
+    const dependent = wireHeader(false, []);
+    const withStep = setScalar(setScalar(delta(1).copy(true), 10, 0), 14, 1);
+    const withNumber = setScalar(delta().copy(true), 18, 1).copy(false);
+
+    it.each([
+        ['full with step', withStep, '12.3'],
+        ['delta with number', withNumber, '10.1'],
+        ['number overflow', seq(2 ** 32), '10.1'],
+        ['step overflow', delta(2 ** 31), '12.3'],
+    ] as const)('skips %s only in 0.3 and recovers at a full header', (_, header, section) => {
+        const bytes = serializeLocmafObject(moof(header));
+        for (const version of ['0.4', '0.3'] as const) {
+            const decoder = new LocmafTrackDecoder(videoInit(), { version });
+            expect(decoder.push(0n, 0n, full).kind).toBe('chunk');
+            const accepted = { kind: 'chunk', effective: { sequenceNumber: 0 } };
+            expect(decoder.push(0n, 1n, bytes)).toMatchObject(version === '0.3' ? accepted : { kind: 'rejected', error: { section } });
+            expect(decoder.push(0n, 2n, dependent).kind).toBe(version === '0.3' ? 'chunk' : 'rejected');
+            expect(decoder.push(0n, 3n, full)).toMatchObject(accepted);
+
+            const state = new LocmafGroupState();
+            const reader = new LocmafReconstructor({ version });
+            reader.reconstruct(moof(seq(0)), state, video, 0n);
+            const read = () => reader.reconstruct(moof(header), state, video, 1n);
+            if (version === '0.4') expect(sectionOf(read)).toBe(section);
+            else expect(read()).toMatchObject(accepted);
+            expect(state.hasReference).toBe(version === '0.3');
+            expect(state.sequenceStep).toBe(0);
+        }
+    });
+
+    it.each([[18, seq(7)], [20, withStep]] as const)('omits field %i from the 0.3 reference and its successor', (id, header) => {
+        const state = new LocmafGroupState();
+        const reader = new LocmafReconstructor({ version: '0.3' });
+        for (const [index, input] of [header, delta()].entries()) {
+            const out = reader.reconstruct(moof(input), state, video, BigInt(index));
+            expect(out).toMatchObject({ kind: 'chunk', effective: { sequenceNumber: 0 } });
+            expect(state.sequenceStep).toBe(0);
+            expect(header.has(id)).toBe(true);
+            expect(state.reference!.has(18)).toBe(false);
+            expect(state.reference!.has(20)).toBe(false);
+        }
+    });
+
+    it.each([18, 20])('rejects duplicate field %i even when skipped in 0.3', id => {
+        const bytes = Uint8Array.of(2, 4, id, 1, id, 2, 0);
+        expect(sectionOf(() => deserializeLocmafObject(bytes, undefined, '0.3'))).toBe('7.3');
+    });
+
+    it('reads a 0.3 frame with field 20', () => {
+        const limits = { maxSamples: 10, maxEntries: 10000, maxBytes: 100000, maxGroups: 2 };
+        const reader = new LocmafFrameReader(videoInit(), limits, 'attempted', { version: '0.3' });
+        expect(reader.push(0n, 0n, Uint8Array.of(2, 6, 10, 0, 14, 1, 20, 2, 0)).kind).toBe('batch');
+    });
+
+    it('excludes sequence fields from delta values and deletions', () => {
+        expect(deltaFields(fullHeader(1, 0), seq(1)).ids()).toEqual([]);
+        expect(deltaFields(seq(1), fullHeader(1, 0)).ids()).toEqual([]);
+        expect(deltaFields(withStep, fullHeader(1, 0)).ids()).toEqual([]);
+        expect(deltaFields(fullHeader(1, 0), withStep).ids()).toEqual([]);
     });
 });

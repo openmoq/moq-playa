@@ -74,9 +74,10 @@ export class LocmafEncoder {
             || objectId !== state.lastObjectId + 1n
             || effective.baseMediaDecodeTime !== state.baseMediaDecodeTime + totalDuration(previous);
         const header = full || reference === null ? represented.copy(true) : deltaFields(represented, reference);
-        const step = full || previous === null ? 0 : Number(BigInt.asIntN(32, BigInt(effective.sequenceNumber) - BigInt(previous.sequenceNumber)));
-        if (full && effective.sequenceNumber !== 0) {
-            header.set(F.MFHD_SEQUENCE_NUMBER, { kind: 'scalar', value: BigInt(effective.sequenceNumber) });
+        const sequenceNumber = effective.sequenceNumber ?? 0;
+        const step = full || previous === null ? 0 : Number(BigInt.asIntN(32, BigInt(sequenceNumber) - BigInt(previous.sequenceNumber ?? 0)));
+        if (full && sequenceNumber !== 0) {
+            header.set(F.MFHD_SEQUENCE_NUMBER, { kind: 'scalar', value: BigInt(sequenceNumber) });
         } else if (!full && step !== state.sequenceStep) {
             // Section 12.3: field 20 carries the change of the step, never a deletion (15.9).
             header.set(F.MFHD_SEQUENCE_NUMBER_STEP, { kind: 'scalar', value: zigzagEncode(BigInt(step - state.sequenceStep)) });
@@ -143,12 +144,14 @@ export function representedFields(e: LocmafEffectiveSamples, sencPerSampleIvSize
  */
 export function deltaFields(represented: LocmafHeader, reference: LocmafHeader): LocmafHeader {
     const delta = new LocmafHeader(false);
-    const deleted = reference.ids().filter((id) => id !== F.TFDT_BASE_MEDIA_DECODE_TIME && !represented.has(id));
+    const derived = (id: number) => id === F.TFDT_BASE_MEDIA_DECODE_TIME
+        || id === F.MFHD_SEQUENCE_NUMBER || id === F.MFHD_SEQUENCE_NUMBER_STEP;
+    const deleted = reference.ids().filter((id) => !derived(id) && !represented.has(id));
     if (deleted.length > 0) {
         delta.set(F.DELTA_DELETED_LOCMAF_IDS, { kind: 'list', values: deleted.map((id) => BigInt(id)) });
     }
     for (const id of represented.ids()) {
-        if (id === F.TFDT_BASE_MEDIA_DECODE_TIME) continue;
+        if (derived(id)) continue;
         const current = represented.get(id)!;
         const previous = reference.get(id);
         if (current.kind === 'scalar') {

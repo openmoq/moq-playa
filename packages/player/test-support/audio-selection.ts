@@ -138,6 +138,8 @@ export function audioPeer(draft: AudioDraft) {
 
 export interface AudioFixtureOptions {
   readonly path?: AudioPath;
+  readonly locmafVersion?: '0.3' | '0.4';
+  readonly separateInit?: boolean;
   readonly crossSet?: boolean;
   readonly badTargetInit?: boolean;
   readonly finite?: boolean;
@@ -248,8 +250,9 @@ export async function audioSelectionFixture(draft: AudioDraft, options: AudioFix
       : kind === 'english' || !options.crossSet ? 3 : kind === 'spanish' ? 4 : 5,
     isLive: !options.finite, lang: kind === 'english' ? 'en' : kind === 'spanish' ? 'es' : 'fr',
     codec: packaging === 'loc' ? 'opus' : 'mp4a.40.2', samplerate: 48000, channelConfig: '2',
-    ...(packaging === 'loc' ? {} : { initData: b64(kind === 'spanish' && options.badTargetInit ? Uint8Array.of(1, 2, 3) : headers[kind]) }),
-    ...(packaging === 'locmaf' ? { locmafVersion: '0.3' } : {}),
+    ...(packaging === 'loc' ? {} : options.separateInit && kind === 'english' ? { initTrack: 'init-en' } : { initData: b64(kind === 'spanish' && options.badTargetInit ? Uint8Array.of(1, 2, 3) : headers[kind]) }),
+    ...(packaging === 'locmaf' ? options.locmafVersion
+      ? { packagingMetadata: `version=${options.locmafVersion}` } : { locmafVersion: '0.3' } : {}),
   });
   const catalog = enc.encode(JSON.stringify({ version: 1, tracks: [
     { name: refs.video.name, namespace: refs.video.namespace.join('/'), role: 'video', packaging: 'loc', isLive: !options.finite,
@@ -307,7 +310,7 @@ export async function audioSelectionFixture(draft: AudioDraft, options: AudioFix
         const stream = JSON.stringify([kind, String(group), peers.indexOf(peer)]);
         let state = locmafStates.get(stream);
         if (!state) { state = new LocmafGroupState(); locmafStates.set(stream, state); }
-        payload = serializeLocmafObject(new LocmafEncoder().encode(bytes, state, context, object === 0n, object));
+        payload = serializeLocmafObject(new LocmafEncoder({ version: options.locmafVersion ?? '0.3' }).encode(bytes, state, context, object === 0n, object));
       }
       receipt = await send(ref, payload, group, object);
     }
@@ -329,6 +332,11 @@ export async function audioSelectionFixture(draft: AudioDraft, options: AudioFix
   try {
     await player.load(); await wire.accept(refs.catalog, 100n); await wire.send(refs.catalog, catalog, 1n);
     await wire.accept(refs.video, 200n); await wire.accept(refs.english, 201n);
+    if (options.separateInit) {
+      const init = { ...refs.english, name: 'init-en' };
+      await wire.accept(init, 202n);
+      await wire.send(init, headers.english, 1n);
+    }
     // Establish output at 10.02s; a subsequent 10.04s aligned candidate must
     // arrive on time instead of being made artificially late by this fixture.
     const origin = options.originUs ?? 10_000_000n;

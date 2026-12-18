@@ -264,7 +264,7 @@ export class MseSeekPlayback {
       const index = options.index.get(track.role)!;
       this.outputs.set(track.role, { track, work: inputWork(), retainedRawObjects: 0, retainedRawBytes: 0, highestEnteredGroup: null, placement: null, offset: null, lifetime: new AbortController(), candidate: null, hold: null, retired: false, nativeRetired: false, submitting: false, prepared: false, covered: false, ended: false, page: null, live: null,
         queued: [], queuedBytes: 0, preparationObjects: 0, preparationBytes: 0, input: new SeekCmafInput({
-        init: track.init, packaging: track.packaging, role: track.role, location: index.location, mediaPts: index.mediaPts, timestampRounding: options.timestampRounding,
+        init: track.init, packaging: track.packaging, locmaf: track.locmaf, role: track.role, location: index.location, mediaPts: index.mediaPts, timestampRounding: options.timestampRounding,
         maxObjects: options.maxObjects, maxBytes: options.maxBytes,
         ...(options.onDiscard ? { onDiscard: options.onDiscard } : {}),
       }) });
@@ -430,7 +430,7 @@ export class MseSeekPlayback {
     const output: Output = { track: snapshot.track, work: inputWork(), retainedRawObjects: 0, retainedRawBytes: 0, highestEnteredGroup: null, placement: freezePlacement(snapshot.placement), offset, lifetime: new AbortController(), candidate, hold: null,
       retired: false, nativeRetired: false, submitting: false, prepared: false, covered: false, ended: false,
       page: null, live: null, queued: [], queuedBytes: 0, preparationObjects: 0, preparationBytes: 0,
-      input: new SeekCmafInput({ init: snapshot.track.init, packaging: snapshot.track.packaging, role: snapshot.track.role,
+      input: new SeekCmafInput({ init: snapshot.track.init, packaging: snapshot.track.packaging, locmaf: snapshot.track.locmaf, role: snapshot.track.role,
         location: snapshot.location, mediaPts: snapshot.mediaPts, timestampRounding: snapshot.timestampRounding,
         retainTiming: boundaryMode, retainIntervals: groupMode, indexedGroupStart: groupMode,
         maxObjects: this.options.maxObjects, maxBytes: this.options.maxBytes,

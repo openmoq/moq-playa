@@ -11,7 +11,7 @@ beforeEach(() => vi.stubGlobal('document', { hidden: false, addEventListener() {
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 const idr = Uint8Array.of(0, 0, 0, 2, 0x65, 0x88), dependent = Uint8Array.of(0, 0, 0, 2, 0x41, 0x88);
 function history(raw = false, header = false) {
-  const context = parseLocmafTrackContext(videoInit()), encoder = new LocmafEncoder(), state = new LocmafGroupState();
+  const context = parseLocmafTrackContext(videoInit()), encoder = new LocmafEncoder({ version: '0.3' }), state = new LocmafGroupState();
   const first = buildChunk({ bmdt: 90000n, samples: [
     { duration: 9000, size: 6, flags: SYNC_FLAGS, cto: 0 },
     { duration: 9000, size: 6, flags: NON_SYNC_FLAGS, cto: 108000 },
@@ -110,7 +110,7 @@ describe.each([18, 22] as const)('LOCMAF historical sample output draft%i', draf
         const context = parseLocmafTrackContext(audioInit()), media = buildChunk({ trackId: context.trackId, bmdt: 48000n,
           samples: [{ duration: 52800, size: 2, flags: SYNC_FLAGS }, { duration: 9600, size: 2, flags: SYNC_FLAGS },
             { duration: 9600, size: 2, flags: SYNC_FLAGS }], mdat: Uint8Array.of(1, 2, 3, 4, 5, 6) });
-        packets = [{ payload: serializeLocmafObject(new LocmafEncoder().encode(media, new LocmafGroupState(), context, false, 0n)) }];
+        packets = [{ payload: serializeLocmafObject(new LocmafEncoder({ version: '0.3' }).encode(media, new LocmafGroupState(), context, false, 0n)) }];
       } else packets = [1000n, 2100n, 2300n].map((timestamp, index) => {
         const extensions = encodeLocHeaders({ timestamp, timescale: 1000n,
           ...(role === 'video' ? { videoFrameMarking: { independent: index === 0, startOfFrame: true, endOfFrame: true,
@@ -134,4 +134,41 @@ describe.each([18, 22] as const)('LOCMAF historical sample output draft%i', draf
       expect(f.update).not.toHaveBeenCalled();
     } finally { await f.destroy(); }
   });
+});
+
+it('keeps an unrelated frame seek and replaces it for a 0.4 to 0.3 video update', async () => {
+  const video = { name: 'video', packaging: 'locmaf', packagingMetadata: 'version=0.4', initRef: 'v', role: 'video',
+    isLive: false, altGroup: 1, renderGroup: 1, codec: 'avc1.640028', width: 640, height: 360, bitrate: 500000 };
+  const catalogDocument = { version: 'draft-02', initDataList: [{ id: 'v', type: 'inline', data: Buffer.from(videoInit()).toString('base64') }],
+    tracks: [video, { ...video, name: 'alternate-video', bitrate: 100000 },
+      { name: 'timeline', packaging: 'mediatimeline', isLive: false, mimeType: 'application/json', depends: ['video'] }] };
+  const f = await fixture(18, false, true, { frameVideo: true, producingOutput: true, reorderVideoOutput: true,
+    alternative: true, catalogDocument });
+  try {
+    await f.player.seek(2000); await flush(128);
+    await sendHistory(f, history());
+    f.advance(100000); await flush(128);
+    expect(f.seeked).toHaveBeenCalledOnce();
+    const old = f.outputs[0]!;
+    const subscriptions = () => f.requests.filter(request => request.name === 'video');
+    const initial = subscriptions().length;
+    await f.updateCatalog([{ parentName: 'alternate-video', packagingMetadata: 'version=0.3' }]);
+    expect(old.decoder.destroy).not.toHaveBeenCalled();
+    expect(subscriptions()).toHaveLength(initial);
+    await f.updateCatalog([{ parentName: 'video', packagingMetadata: 'version=0.3' }]);
+    expect(subscriptions()).toHaveLength(initial + 1);
+    expect(old.decoder.destroy).toHaveBeenCalledOnce();
+    await f.server.acceptSubscribe(subscriptions().at(-1)!.id, 202n); await flush(256);
+    const stream = await f.server.openSubgroup(202n, 5n, 0n, { publisherPriority: 128 });
+    const chunk = buildChunk({ bmdt: 270000, samples: [{ duration: 9000, size: idr.length, flags: SYNC_FLAGS }], mdat: idr });
+    const bytes = serializeLocmafObject(new LocmafEncoder({ version: '0.3' }).encode(chunk, new LocmafGroupState(),
+      parseLocmafTrackContext(videoInit()), true, 0n));
+    const end = 2 + bytes[1]!;
+    await f.server.sendObject(stream, 0n, concat(Uint8Array.of(2, end), bytes.subarray(2, end), Uint8Array.of(20, 2), bytes.subarray(end)));
+    await flush(512); f.advance(1000000); await flush(256);
+    expect(f.decoder.decode).toHaveBeenCalledOnce();
+    expect(old.decoder.decode).toHaveBeenCalledTimes(4);
+    expect(f.player.stats.locmafObjectsRejected).toBe(0);
+    expect(f.errors).toEqual([]);
+  } finally { await f.destroy(); }
 });

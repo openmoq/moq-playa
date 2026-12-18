@@ -8956,6 +8956,11 @@ describe('MoqtPlayer', () => {
       },
       {
         packaging: 'locmaf',
+        locmafVersion: '0.4',
+        message: 'LOCMAF 0.4 requires a packagingMetadata version key (LOCMAF §5)',
+      },
+      {
+        packaging: 'locmaf',
         locmafVersion: '99.0',
         message: 'unsupported LOCMAF version "99.0" (LOCMAF §5)',
       },

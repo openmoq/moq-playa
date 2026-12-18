@@ -33,6 +33,7 @@ export interface SeekCmafChunk {
 interface Options {
   readonly init: Uint8Array;
   readonly packaging: 'cmaf' | 'locmaf';
+  readonly locmaf?: import('@openmoq/locmaf').LocmafReconstructorOptions | undefined;
   readonly role: 'video' | 'audio';
   readonly location: { readonly groupId: bigint; readonly objectId: bigint };
   readonly mediaPts: number;
@@ -67,7 +68,7 @@ export class SeekCmafInput {
     if (![options.maxObjects, options.maxBytes].every(value => Number.isSafeInteger(value) && value > 0)) throw new RangeError('Invalid seek preparation budget');
     if (options.timestampRounding !== 'nearest' && options.timestampRounding !== 'floor') throw new Error('Unknown media timeline timestamp rounding');
     this.context = parseLocmafTrackContext(options.init);
-    this.decoder = options.packaging === 'locmaf' ? new LocmafTrackDecoder(options.init) : null;
+    this.decoder = options.packaging === 'locmaf' ? new LocmafTrackDecoder(options.init, options.locmaf) : null;
     this.captureIntervals = options.retainIntervals === true;
   }
 

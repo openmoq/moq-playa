@@ -296,8 +296,8 @@ export interface CatalogDelta {
     readonly addTracks?: readonly CatalogTrack[];
     /** @see draft-ietf-moq-msf-00 §5.1.4 */
     readonly removeTracks?: readonly RemoveTrackRef[];
-    /** @see draft-ietf-moq-msf-00 §5.1.5 — each entry MUST include parentName */
-    readonly cloneTracks?: readonly CatalogTrack[];
+    /** Each entry names its parent and inherits omitted attributes. @see draft-ietf-moq-msf-00 §5.1.5, §5.2 */
+    readonly cloneTracks?: readonly (Pick<CatalogTrack, 'name'> & Partial<CatalogTrack>)[];
 }
 
 /**

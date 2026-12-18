@@ -19,7 +19,7 @@ const entries = locations.map(([mediaPts, location, wallclockTime]) => ({ mediaP
 const expectedPayloads = [Uint8Array.of(41, 42, 43, 44), Uint8Array.of(51, 52, 53, 54)];
 
 function objects() {
-  const encoder = new LocmafEncoder(), state = new LocmafGroupState(), context = parseLocmafTrackContext(init);
+  const encoder = new LocmafEncoder({ version: '0.3' }), state = new LocmafGroupState(), context = parseLocmafTrackContext(init);
   return [4000n, 6000n].map((bmdt, index) => {
     const cmaf = buildChunk({ trackId: 1, bmdt, samples: [{ duration: 2000, size: 4, flags: index ? NON_SYNC_FLAGS : SYNC_FLAGS }], mdat: expectedPayloads[index]! });
     const object = encoder.encode(cmaf, state, context, false, BigInt(index));
@@ -192,9 +192,9 @@ async function fixture(draft: 14 | 16 | 18 | 22, live: boolean, indexed: readonl
 }
 
 it('fixture full+delta preserves exact indexed media time; the delta cannot start a fresh decoder', () => {
-  const isolated = new LocmafTrackDecoder(init);
+  const isolated = new LocmafTrackDecoder(init, { version: '0.3' });
   expect(isolated.push(3n, 1n, payloads[1]!).kind).toBe('rejected');
-  const retained = new LocmafTrackDecoder(init);
+  const retained = new LocmafTrackDecoder(init, { version: '0.3' });
   for (let index = 0; index < 2; index++) {
     const decoded = retained.push(3n, BigInt(index), payloads[index]!);
     expect(decoded.kind).toBe('chunk');

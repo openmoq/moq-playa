@@ -15,10 +15,21 @@ function track(): LoadedTrack {
 describe('LOCMAF acceptance fixture proof', () => {
   it('preserves coded samples, variable durations and composition offsets across loop groups', () => {
     const proof = inspectLocmafTrack(track());
-    expect(proof).toMatchObject({ full: 2, delta: 4, timescale: 90000 });
+    expect(proof).toMatchObject({ version: '0.4', full: 2, delta: 4, timescale: 90000 });
     expect(proof.groups).toHaveLength(2);
     expect(proof.groups[0]![0]!.canonicalSha256).not.toBe(proof.groups[1]![0]!.canonicalSha256);
     expect(proof.groups.flat().every((object) => object.samples === 2 && /^[0-9a-f]{64}$/.test(object.objectSha256))).toBe(true);
+  });
+
+  it('rejects field 20 in a published 0.4 full header', () => {
+    const input = track(), source = new TrackObjectSource(input, 'locmaf');
+    const groups = [[...source.objectsForGroup(0)], [...source.objectsForGroup(1)]];
+    const bytes = groups[0]![0]!;
+    const end = 2 + bytes[1]!;
+    expect(bytes[0]).toBe(2);
+    expect(end).toBeLessThan(128);
+    groups[0]![0] = Uint8Array.of(2, end, ...bytes.subarray(2, end), 20, 2, ...bytes.subarray(end));
+    expect(() => inspectLocmafTrack(input, groups)).toThrow(/field 20 in a full header/);
   });
 
   it('rejects a changed coded sample rather than accepting decodability as equivalence', () => {

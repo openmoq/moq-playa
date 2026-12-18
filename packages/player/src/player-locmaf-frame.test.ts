@@ -23,7 +23,8 @@ import { ObjectStatus, varint } from '@openmoq/transport';
 import type { PlaybackPipeline, ClockSource } from '@openmoq/playback';
 import type { AudioChunkInit, VideoChunkInit } from '@openmoq/loc';
 import { LocmafEncoder, LocmafGroupState, parseLocmafTrackContext, serializeLocmafObject, ticksToMicros } from '@openmoq/locmaf';
-import { NON_SYNC_FLAGS, SYNC_FLAGS, audioInit, buildChunk, cencVideoInit, videoInit } from '../../locmaf/test-support/cmaf.js';
+import { inspectChunk } from '../../locmaf/test-support/inspect.js';
+import { buildInit, NON_SYNC_FLAGS, SYNC_FLAGS, audioInit, buildChunk, cencVideoInit, videoInit } from '../../locmaf/test-support/cmaf.js';
 import { concat, fullBox, isoBox, u32 } from '../../locmaf/test-support/bytes.js';
 import { childBoxes } from '../../locmaf/src/iso-box.js';
 import { malformedRawInits } from '../test-support/locmaf.js';
@@ -72,7 +73,7 @@ function mockVideoDecoder() {
 }
 
 function mockRenderer() {
-  return { enqueue: vi.fn(), clear: vi.fn(), destroy: vi.fn(), onFrameRendered: null, onFirstFrame: null, queueDepth: 0 };
+  return { enqueue: vi.fn(), flush: vi.fn(), clear: vi.fn(), destroy: vi.fn(), onFrameRendered: null, onFirstFrame: null, queueDepth: 0 };
 }
 
 const b64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
@@ -89,6 +90,7 @@ async function bootPlayer(catalogJson: string, cfg: Partial<MoqtPlayerConfig> = 
   const videoDecoder = mockVideoDecoder();
   const audioDecoder = { configure: vi.fn(), decode: vi.fn<(chunk: AudioChunkInit, renderTimeUs: number) => void>(), flush: vi.fn(async () => {}), reset: vi.fn(), destroy: vi.fn(), queueDepth: 0, onData: null, onError: null };
   const renderer = mockRenderer();
+  const push = vi.fn();
   const mockMs = { initialize: vi.fn(), appendChunk: vi.fn(), endOfStream: vi.fn(), reset: vi.fn(), mediaElement: null, destroy: vi.fn(), changeType: vi.fn(async () => {}), onFirstFrame: null, onError: null, onStall: null };
   let clockTime = 1_000_000;
   const clock: ClockSource = { now: () => clockTime };
@@ -102,7 +104,7 @@ async function bootPlayer(catalogJson: string, cfg: Partial<MoqtPlayerConfig> = 
     createAudioDecoder: () => audioDecoder,
     createRenderer: () => renderer as any,
     createMediaSource: () => mockMs as any,
-    createCmafAssembler: () => ({ push: vi.fn(), getEpoch: () => null, reset: vi.fn(), destroy: vi.fn(), setInitSegment: vi.fn(), clearPending: vi.fn() }) as any,
+    createCmafAssembler: () => ({ push, getEpoch: () => null, reset: vi.fn(), destroy: vi.fn(), setInitSegment: vi.fn(), clearPending: vi.fn() }) as any,
     catalogBootstrap: 'subscribe',
     clock,
     logger: { debug: () => {}, info: () => {}, warn: (m: string) => warnings.push(m), error: () => {} } as any,
@@ -135,7 +137,7 @@ async function bootPlayer(catalogJson: string, cfg: Partial<MoqtPlayerConfig> = 
     return idx >= 0 ? await adapter.subscribe.mock.results[idx]?.value : undefined;
   };
   const advance = (ms: number) => { clockTime += ms * 1000; };
-  return { player, adapter, videoDecoder, audioDecoder, renderer, mockMs, errors, warnings, subscribedNames, reqIdFor, advance };
+  return { player, push, adapter, videoDecoder, audioDecoder, renderer, mockMs, errors, warnings, subscribedNames, reqIdFor, advance };
 }
 
 function sendLocmaf(adapter: any, alias: unknown, groupId: number, objectId: number, payload: Uint8Array): void {
@@ -201,7 +203,7 @@ describe('LOCMAF frame-path regressions', () => {
         { duration: 2251, cto: 1350, size: P_SLICE.length, flags: NON_SYNC_FLAGS },
       ];
       const chunk = buildChunk({ trackId: context.trackId, bmdt: context.timescale, samples, mdat: concat(IDR, P_SLICE, P_SLICE) });
-      const payload = serializeLocmafObject(new LocmafEncoder().encode(chunk, new LocmafGroupState(), context, false, 0n));
+      const payload = serializeLocmafObject(new LocmafEncoder({ version: '0.3' }).encode(chunk, new LocmafGroupState(), context, false, 0n));
       sendLocmaf(h.adapter, await h.reqIdFor(mediaType), 5, 0, payload);
       for (let i = 0; i < 20; i++) {
         h.advance(40);
@@ -286,7 +288,7 @@ describe('LOCMAF frame-path regressions', () => {
         // §8: a pre-moof uuid is a genBox (usertype first in the payload), not a
         // reason to fall back to rawBoxes. The chunk is still sent as rawBoxes
         // below, which §9 permits for any chunk.
-        const encoded = new LocmafEncoder().encode(chunk, new LocmafGroupState(), parseLocmafTrackContext(init), false, 0n);
+        const encoded = new LocmafEncoder({ version: '0.3' }).encode(chunk, new LocmafGroupState(), parseLocmafTrackContext(init), false, 0n);
         expect(encoded.kind).toBe('moof');
         if (encoded.kind !== 'moof') return;
         expect(encoded.genBoxes.map((b) => b.type)).toEqual(['uuid']);
@@ -326,7 +328,7 @@ describe('LOCMAF frame-path regressions', () => {
         ...extra,
       });
       // §9: such a chunk rides verbatim; the encoder confirms it is outside the model.
-      const encoded = new LocmafEncoder().encode(chunk, new LocmafGroupState(), parseLocmafTrackContext(init), false, 0n);
+      const encoded = new LocmafEncoder({ version: '0.3' }).encode(chunk, new LocmafGroupState(), parseLocmafTrackContext(init), false, 0n);
       expect(encoded.kind).toBe('rawBoxes');
       const alias = await h.reqIdFor('video');
       sendLocmaf(h.adapter, alias, 5, 0, serializeLocmafObject({ kind: 'rawBoxes', boxes: chunk }));
@@ -434,7 +436,7 @@ describe('LOCMAF frame-path regressions', () => {
  */
 function locmafGroup(init: Uint8Array, bmdt: number, chunks: number) {
   const context = parseLocmafTrackContext(init);
-  const encoder = new LocmafEncoder();
+  const encoder = new LocmafEncoder({ version: '0.3' });
   const state = new LocmafGroupState();
   const objects: Uint8Array[] = [];
   const samples: Array<{ data: Uint8Array; sync: boolean; decodeTime: number }> = [];
@@ -557,7 +559,7 @@ describe('LOCMAF frame path (draft-einarsson-moq-locmaf-01 §16) — locmafDecod
     );
     const alias = await reqIdFor('video');
     const context = parseLocmafTrackContext(protectedInit);
-    const encoder = new LocmafEncoder();
+    const encoder = new LocmafEncoder({ version: '0.3' });
     const state = new LocmafGroupState();
     const chunk = buildChunk({
       bmdt: 0,
@@ -640,5 +642,120 @@ describe('LOCMAF event-only tracks (draft-einarsson-moq-locmaf-01 §14)', () => 
     ));
     expect(subscribedNames()).not.toContain('events');
     await player.destroy();
+  });
+});
+
+describe.each(['mse', 'frame'] as const)('LOCMAF catalog version on %s', (locmafDecoding) => {
+  const init = videoInit();
+  const catalog = (version: '0.3' | '0.4', label?: string) => JSON.stringify({ version: 'draft-02',
+    tracks: [{ ...LOCMAF_VIDEO, locmafVersion: undefined, initRef: 'v', packagingMetadata: `version=${version}`, label }],
+    initDataList: [{ id: 'v', type: 'inline', data: b64(init) }] });
+  const boot = (version: '0.3' | '0.4') => bootPlayer(cmsfCatalog([{
+    ...LOCMAF_VIDEO, initRef: 'v', packagingMetadata: version === '0.4' ? 'version=0.4' : undefined,
+  }], [{ id: 'v', type: 'inline', data: b64(init) }]), { locmafDecoding });
+
+  function packet(version: '0.3' | '0.4', cto: number) {
+    const chunk = buildChunk({ bmdt: 90000, sequenceNumber: 77, trunVersion: version === '0.4' ? 1 : 0,
+      samples: [{ duration: 3000, size: IDR.length, flags: SYNC_FLAGS, cto }], mdat: IDR });
+    const object = new LocmafEncoder({ version }).encode(chunk, new LocmafGroupState(), parseLocmafTrackContext(init), false, 0n);
+    if (object.kind !== 'moof') throw new Error('Expected a full header');
+    const bytes = serializeLocmafObject(object);
+    if (version === '0.4' || cto) return bytes;
+    // LOCMAF-01 §7.3 skips the unknown scalar at the end of the property block.
+    const end = 2 + bytes[1]!;
+    return concat(Uint8Array.of(2, end), bytes.subarray(2, end), Uint8Array.of(20, 2), bytes.subarray(end));
+  }
+
+  it.each([0, 0x80000000])('delivers 0.3 video with offset %i before and after header replacement', async cto => {
+    const h = await boot('0.3');
+    try {
+      const alias = await h.reqIdFor('video');
+      for (const group of [1, 2]) {
+        if (group === 2) sendLocmaf(h.adapter, alias, group, 0, serializeLocmafObject({ kind: 'rawBoxes',
+          boxes: buildInit({ trackId: 1, timescale: 90000, handler: 'vide', headerVersion: 1 }) }));
+        sendLocmaf(h.adapter, alias, group, group - 1, packet('0.3', cto));
+        await vi.waitFor(() => {
+          h.advance(40);
+          h.player.tick();
+          expect(h.player.stats.locmafObjectsRejected).toBe(0);
+          if (locmafDecoding === 'frame') {
+            expect(h.videoDecoder.decode.mock.calls.at(-1)?.[0].timestamp).toBe(Number(ticksToMicros(BigInt(90000 + cto), 90000)));
+            expect(h.videoDecoder.decode.mock.calls.length).toBeGreaterThanOrEqual(group);
+          } else {
+            expect(inspectChunk(h.push.mock.calls[group - 1]![3]).trun.version).toBe(0);
+          }
+        });
+      }
+    } finally { await h.player.destroy(); }
+  });
+
+  it.each(['0.3', '0.4'] as const)('drains a live %s delta after a sealed empty catalog', async version => {
+    const h = await bootPlayer(catalog(version), { locmafDecoding });
+    try {
+      const alias = await h.reqIdFor('video');
+      const delivered = locmafDecoding === 'frame' ? h.videoDecoder.decode : h.push;
+      sendLocmaf(h.adapter, alias, 1, 0, packet(version, 0));
+      await vi.waitFor(() => { h.advance(40); h.player.tick(); expect(delivered).toHaveBeenCalledOnce(); });
+
+      const updated = vi.fn();
+      h.player.on('catalog_updated', updated);
+      const end = JSON.stringify({ version: 'draft-02', isComplete: true, tracks: [] });
+      sendLocmaf(h.adapter, await h.reqIdFor('catalog'), 1, 0, new TextEncoder().encode(end));
+      await vi.waitFor(() => expect(updated).toHaveBeenCalledOnce());
+
+      sendLocmaf(h.adapter, alias, 1, 1, concat(Uint8Array.of(3, 0), IDR));
+      await vi.waitFor(() => {
+        h.advance(40);
+        h.player.tick();
+        expect(h.player.stats.locmafObjectsRejected).toBe(0);
+        expect(delivered).toHaveBeenCalledTimes(2);
+      });
+    } finally { await h.player.destroy(); }
+  });
+
+  it('replaces a 0.4 decoder when only the version key changes to 0.3', async () => {
+    const h = await bootPlayer(catalog('0.4'), { locmafDecoding });
+    try {
+      const alias = await h.reqIdFor('video');
+      sendLocmaf(h.adapter, alias, 1, 0, packet('0.4', 0));
+      const delivered = locmafDecoding === 'frame' ? h.videoDecoder.decode : h.push;
+      await vi.waitFor(() => { h.advance(40); h.player.tick(); expect(delivered).toHaveBeenCalled(); });
+      delivered.mockClear();
+      const updated = vi.fn();
+      h.player.on('catalog_updated', updated);
+      const catalogAlias = await h.reqIdFor('catalog');
+      sendLocmaf(h.adapter, catalogAlias, 1, 0, new TextEncoder().encode(catalog('0.4', 'main')));
+      await vi.waitFor(() => expect(updated).toHaveBeenCalledOnce());
+      sendLocmaf(h.adapter, alias, 1, 1, concat(Uint8Array.of(3, 0), IDR));
+      await vi.waitFor(() => { h.advance(40); h.player.tick(); expect(delivered).toHaveBeenCalled(); });
+      delivered.mockClear();
+      sendLocmaf(h.adapter, catalogAlias, 2, 0, new TextEncoder().encode(catalog('0.3', 'main')));
+      await vi.waitFor(() => expect(updated).toHaveBeenCalledTimes(2));
+      sendLocmaf(h.adapter, alias, 2, 0, packet('0.3', 0));
+      await vi.waitFor(() => {
+        h.advance(40);
+        h.player.tick();
+        expect(h.player.stats.locmafObjectsRejected).toBe(0);
+        expect(delivered).toHaveBeenCalled();
+        expect(h.subscribedNames().filter((name: string) => name === 'video')).toHaveLength(1);
+      });
+    } finally { await h.player.destroy(); }
+  });
+
+  it('delivers 0.4 video and rejects field 18 in a delta', async () => {
+    const h = await boot('0.4');
+    try {
+      const alias = await h.reqIdFor('video');
+      sendLocmaf(h.adapter, alias, 1, 0, packet('0.4', 0));
+      await vi.waitFor(() => {
+        h.advance(40);
+        h.player.tick();
+        if (locmafDecoding === 'frame') expect(h.videoDecoder.decode).toHaveBeenCalled();
+        else expect(inspectChunk(h.push.mock.calls[0]![3])).toMatchObject({ mfhdSequence: 77, trun: { version: 1 } });
+      });
+      expect(h.player.stats.locmafObjectsRejected).toBe(0);
+      sendLocmaf(h.adapter, alias, 1, 1, Uint8Array.of(3, 2, 18, 1, 0));
+      await vi.waitFor(() => expect(h.player.stats.locmafObjectsRejected).toBe(1));
+    } finally { await h.player.destroy(); }
   });
 });

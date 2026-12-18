@@ -9,7 +9,7 @@
  */
 
 import { LocmafFormatError } from './errors.js';
-import { LocmafElementType, LocmafFieldId, fieldKind } from './fields.js';
+import { LOCMAF_VERSION, type LocmafVersion, LocmafElementType, LocmafFieldId, fieldKind } from './fields.js';
 import { LocmafHeader, type GenBox, type LocmafObject } from './model.js';
 import type { LocmafReadBudget } from './read-budget.js';
 import { readVi64 } from './vi64.js';
@@ -19,12 +19,15 @@ export const MAX_GEN_BOX_SIZE = 0xfffffffbn;
 
 /**
  * Parse one LOCMAF Object payload (section 7.1).
+ * The third argument defaults to 0.4. LOCMAF-01 §7.3 skips fields 18 and 20
+ * by parity in 0.3. LOCMAF-02 §§10.1, 12.3 enforce their placement in 0.4.
+ * Pass the same version to the reconstructor.
  * An optional budget charges metadata records/list values as they are consumed;
  * borrowed payload bytes and later sample expansion are charged by the caller.
  * @throws {LocmafFormatError} for any structural violation.
  * @throws {import('./read-budget.js').LocmafReadLimitError} for a local allocation refusal.
  */
-export function deserializeLocmafObject(payload: Uint8Array, budget?: LocmafReadBudget): LocmafObject {
+export function deserializeLocmafObject(payload: Uint8Array, budget?: LocmafReadBudget, version: LocmafVersion = LOCMAF_VERSION): LocmafObject {
     if (payload.length === 0) {
         throw new LocmafFormatError('7.1', 0, 'empty payload');
     }
@@ -52,7 +55,7 @@ export function deserializeLocmafObject(payload: Uint8Array, budget?: LocmafRead
             case BigInt(LocmafElementType.FULL_HEADER):
             case BigInt(LocmafElementType.DELTA_HEADER): {
                 const full = type.value === BigInt(LocmafElementType.FULL_HEADER);
-                const { header, end } = readHeader(payload, pos, full, elementStart, budget);
+                const { header, end } = readHeader(payload, pos, full, elementStart, version, budget);
                 return { kind: 'moof', genBoxes, header, mdat: payload.subarray(end) };
             }
             default:
@@ -111,6 +114,7 @@ function readHeader(
     pos: number,
     full: boolean,
     elementStart: number,
+    version: LocmafVersion,
     budget?: LocmafReadBudget,
 ): { header: LocmafHeader; end: number } {
     const length = readVi64(payload, pos);
@@ -137,7 +141,9 @@ function readHeader(
         if ((idv.value & 1n) === 0n) {
             const value = readVi64(block, pos);
             pos += value.bytesRead;
-            if (known === undefined) continue;
+            // LOCMAF-01 §7.3: consume unknown even fields as scalars.
+            if (known === undefined || (version === '0.3' &&
+                (id === LocmafFieldId.MFHD_SEQUENCE_NUMBER || id === LocmafFieldId.MFHD_SEQUENCE_NUMBER_STEP))) continue;
             checkRestriction(full, id, fieldStart);
             header.set(id, { kind: 'scalar', value: value.value });
             continue;

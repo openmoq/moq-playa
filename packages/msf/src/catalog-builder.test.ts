@@ -6,11 +6,24 @@
  */
 
 import { describe, it, expect } from 'vitest';
+import { locmafVersionOf } from './selection.js';
 import { buildCatalog } from './catalog-builder.js';
 import { parseMsfCatalog } from './catalog-msf00.js';
 import { parseCatalogAuto } from './catalog-detect.js';
 
 describe('buildCatalog', () => {
+  it('writes packaging metadata verbatim only on tracks that declare it', () => {
+    const packagingMetadata = 'extra=value;version=0.4';
+    const plain = { name: 'plain', packaging: 'cmaf', isLive: true } as const;
+    const bytes = buildCatalog({ tracks: [
+      { name: 'video', packaging: 'locmaf', isLive: true, packagingMetadata }, plain,
+    ] });
+    const { tracks } = JSON.parse(new TextDecoder().decode(bytes));
+    expect(tracks[1]).toEqual(plain);
+    expect(tracks[0].packagingMetadata).toBe(packagingMetadata);
+    expect(locmafVersionOf(parseCatalogAuto(bytes).tracks[0]!)).toBe('0.4');
+  });
+
   it('round-trips alternative, language and label fields without changing defaults', () => {
     for (const version of [1, '1'] as const) {
       const catalog = parseCatalogAuto(buildCatalog({ version, tracks: [

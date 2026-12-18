@@ -60,8 +60,11 @@ export type LocmafSampleReconstruction =
 export interface LocmafReconstructorOptions {
     /**
      * Packaging version whose canonical form to reconstruct (default
-     * {@link LOCMAF_VERSION}). It only decides the trun version of a video
-     * track without an edit list (section 15.6); both versions decode the same.
+     * {@link LOCMAF_VERSION}). Controls sequence fields and the canonical trun
+     * version (LOCMAF-02 §§10.1, 12.3, 15.6).
+     * Pair `deserializeLocmafObject(payload, budget, version)` with
+     * `new LocmafReconstructor({ version })`. LocmafTrackDecoder and
+     * LocmafFrameReader pass the selected version through both stages.
      */
     readonly version?: LocmafVersion;
 }
@@ -147,7 +150,13 @@ export class LocmafReconstructor {
         }
         try {
             const represented = header.full ? header.copy(true, budget) : this.applyDelta(header, state, budget);
-            const { sequenceNumber, step } = sequenceOf(header, state);
+            // LOCMAF-01 §7.3 also excludes unknown fields from a hand-built reference.
+            if (this.version === '0.3' && header.full) {
+                represented.delete(F.MFHD_SEQUENCE_NUMBER);
+                represented.delete(F.MFHD_SEQUENCE_NUMBER_STEP);
+            }
+            const { sequenceNumber, step } = this.version === '0.3'
+                ? { sequenceNumber: 0, step: 0 } : sequenceOf(header, state);
             const effective = this.effectiveValues(represented, object.mdat.length, state, context, header.full, budget, sequenceNumber);
             return { represented, effective, step };
         } catch (e) {
@@ -367,12 +376,14 @@ export class LocmafReconstructor {
  */
 function sequenceOf(header: LocmafHeader, state: LocmafGroupState): { sequenceNumber: number; step: number } {
     if (header.full) {
+        if (header.has(F.MFHD_SEQUENCE_NUMBER_STEP)) throw new LocmafFormatError('12.3', 0, 'field 20 in a full header');
         const value = header.has(F.MFHD_SEQUENCE_NUMBER) ? header.scalar(F.MFHD_SEQUENCE_NUMBER) : 0n;
         if (value > U32_MAX) {
             throw new LocmafFormatError('10.1', 0, `mfhdSequenceNumber ${value} exceeds 0xFFFFFFFF`);
         }
         return { sequenceNumber: Number(value), step: 0 };
     }
+    if (header.has(F.MFHD_SEQUENCE_NUMBER)) throw new LocmafFormatError('10.1', 0, 'field 18 in a delta header');
     let step = BigInt(state.sequenceStep);
     if (header.has(F.DELTA_DELETED_LOCMAF_IDS) && header.list(F.DELTA_DELETED_LOCMAF_IDS).includes(BigInt(F.MFHD_SEQUENCE_NUMBER_STEP))) {
         step = 0n;
@@ -626,7 +637,7 @@ export function buildCanonicalChunk(
     w.u32(16);
     w.fourcc('mfhd');
     w.u32(0);
-    w.u32(version === '0.3' ? 0 : e.sequenceNumber >>> 0); // sequence_number (15.3); always 0 in 0.3
+    w.u32(version === '0.3' ? 0 : (e.sequenceNumber ?? 0) >>> 0); // sequence_number (15.3); always 0 in 0.3
 
     w.u32(trafSize);
     w.fourcc('traf');

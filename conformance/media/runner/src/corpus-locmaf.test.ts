@@ -9,21 +9,19 @@ import {
     serializeLocmafObject,
     sliceFrames,
     parseEmsgBoxes,
-    LOCMAF_VERSIONS,
-    type LocmafVersion,
 } from '@openmoq/locmaf';
 import { effectiveProjection, loadLocmafCorpus, locmafVectorsDir, rawProjection, splitFramed } from './locmaf-exec.js';
 
 // Version 0.3 (draft-01) and 0.4 (draft-02) corpora; each decodes and encodes
 // with the packaging version its manifest records.
 const CORPORA = [
-    { dir: 'locmaf', cases: 14, objects: 38 },
-    { dir: 'locmaf-0.4', cases: 20, objects: 68 },
+    { dir: 'locmaf', version: '0.3', cases: 14, objects: 38 },
+    { dir: 'locmaf-0.4', version: '0.4', cases: 20, objects: 68 },
 ] as const;
 
 for (const listed of CORPORA) {
     const corpus = loadLocmafCorpus(locmafVectorsDir(listed.dir));
-    const version = corpus.manifest.provenance.locmafVersion as LocmafVersion;
+    const version = listed.version;
 
     describe(`corpus/${listed.dir} — Eyevinn golden vectors, version ${version} (third-party, interop)`, () => {
         it(`loads ${listed.cases} verified cases with ${listed.objects} objects, pinned to a source commit under MIT`, () => {
@@ -32,7 +30,7 @@ for (const listed of CORPORA) {
             expect(corpus.manifest.source.commit).toMatch(/^[0-9a-f]{40}$/);
             expect(corpus.manifest.source.license).toBe('MIT');
             expect(corpus.manifest.provenance.class).toBe('third-party');
-            expect(LOCMAF_VERSIONS).toContain(version);
+            expect(corpus.manifest.provenance.locmafVersion).toBe(version);
         });
 
         for (const c of corpus.cases) {
@@ -47,7 +45,7 @@ for (const listed of CORPORA) {
                             group = o.group;
                             state = new LocmafGroupState();
                         }
-                        const object = deserializeLocmafObject(o.payload);
+                        const object = deserializeLocmafObject(o.payload, undefined, version);
                         const out = reconstructor.reconstruct(object, state, context, BigInt(o.object));
                         expect(out.bytes, `${o.file} canonical`).toEqual(o.canonical);
                         const projection = out.kind === 'raw' || object.kind === 'rawBoxes'

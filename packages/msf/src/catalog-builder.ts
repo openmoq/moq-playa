@@ -18,7 +18,9 @@ export interface CatalogBuilderTrack {
   readonly name: string;
   /** Packaging format. @see §5.1.12 */
   readonly packaging: 'loc' | 'cmaf' | 'locmaf' | 'mediatimeline' | 'eventtimeline';
-  /** LOCMAF packaging version; present iff packaging is "locmaf". @see draft-einarsson-moq-locmaf-01 §5 */
+  /** Verbatim packaging parameters, including LOCMAF's version key. Omitted from JSON when absent. @see draft-ietf-moq-msf-02 §5.2.5, draft-einarsson-moq-locmaf-02 §5 */
+  readonly packagingMetadata?: string;
+  /** Legacy LOCMAF 0.3 version field. @see draft-einarsson-moq-locmaf-01 §5 */
   readonly locmafVersion?: string;
   /** Whether this is a live track. @see §5.1.15 */
   readonly isLive: boolean;
@@ -99,6 +101,7 @@ export function buildCatalog(options: BuildCatalogOptions): Uint8Array {
       packaging: t.packaging,
       isLive: t.isLive,
     };
+    if (t.packagingMetadata !== undefined) track.packagingMetadata = t.packagingMetadata;
     if (t.locmafVersion !== undefined) track.locmafVersion = t.locmafVersion;
     if (t.role !== undefined) track.role = t.role;
     if (t.codec !== undefined) track.codec = t.codec;

@@ -1,7 +1,8 @@
+import type { LocmafVersion } from './fields.js';
 import { deserializeLocmafObject } from './deserializer.js';
 import { LocmafFormatError } from './errors.js';
 import { LocmafGroupState } from './group-state.js';
-import { LocmafReconstructor } from './reconstruct.js';
+import { LocmafReconstructor, type LocmafReconstructorOptions } from './reconstruct.js';
 import { LocmafReadBudget, type LocmafReadBudgetLimits } from './read-budget.js';
 import { parseLocmafTrackContext, type LocmafTrackContext } from './track-context.js';
 import { codecDescriptionFromInit, sliceFrames, type LocmafFrame } from './frame.js';
@@ -88,18 +89,24 @@ function headerEnd(top: readonly IsoBoxHeader[]): number | null {
 export class LocmafFrameReader {
     private readonly limits: LocmafFrameReaderLimits;
     private readonly groups = new Map<bigint, Group>();
-    private readonly reconstructor = new LocmafReconstructor();
+    private readonly reconstructor: LocmafReconstructor;
+    private readonly version: LocmafVersion | undefined;
     private initialization: Header | null = null;
     private retired = false;
     private busy = false;
 
     /**
+     * The fourth argument selects the packaging version for parsing and
+     * reconstruction (default 0.4).
      * Attempted inputs are the default conservative seek-reader policy.
      * Committed consumers suppress stale copies without destroying their
      * reference; failed work still loses its reference, never the last accepted Location.
      */
     constructor(init: Uint8Array | undefined, limits: Readonly<LocmafFrameReaderLimits>,
-        private readonly inputPolicy: 'attempted' | 'committed' = 'attempted') {
+        private readonly inputPolicy: 'attempted' | 'committed' = 'attempted',
+        options: LocmafReconstructorOptions = {}) {
+        this.version = options.version;
+        this.reconstructor = new LocmafReconstructor(options);
         if (inputPolicy !== 'attempted' && inputPolicy !== 'committed') throw new TypeError('Invalid frame input policy');
         const { maxSamples, maxEntries, maxBytes, maxGroups } = limits;
         for (const value of [maxSamples, maxEntries, maxBytes, maxGroups]) {
@@ -142,7 +149,7 @@ export class LocmafFrameReader {
             else { budget.claimEntries(1); state = new LocmafGroupState(); }
             const continuity: LocmafFrameContinuity = !prior ? 'first'
                 : prior.loss || objectId !== prior.frontier + 1n ? 'gap' : 'contiguous';
-            const object = deserializeLocmafObject(bytes, budget);
+            const object = deserializeLocmafObject(bytes, budget, this.version);
             let initialization = this.initialization;
             let header: LocmafFrameHeader | undefined;
             const units: LocmafFrameUnit[] = [];

@@ -7,7 +7,7 @@
  *   - connects the PUBLISHER and publishes the fixture, paced, with `packaging: locmaf`
  *     (CMSF-01 catalog, init by reference);
  *   - the subscriber then parses the catalog, asserts every track is
- *     `packaging: "locmaf"` with a supported `locmafVersion` and that its referenced
+ *     `packaging: "locmaf"` with a supported LOCMAF version and that its referenced
  *     CMAF Header is the fixture's init, and feeds every received media object to a
  *     `LocmafTrackDecoder` seeded from that header, asserting object
  *     ids, a sync first sample on video, increasing decode times, and an mdat payload
@@ -17,7 +17,7 @@
  *   pnpm --filter @moqt/example-node-publisher prepare-fixture   (once)
  *   pnpm --filter @moqt/example-node-publisher smoke:locmaf [fixture-dir]
  *
- * @see draft-einarsson-moq-locmaf-01 sections 3, 5, 6, 15
+ * @see draft-einarsson-moq-locmaf-02 sections 3, 5, 6, 15
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -115,25 +115,28 @@ async function main(): Promise<number> {
     // 1. Catalog: every track LOCMAF, supported version, init by reference = fixture init.
     const catObjs = await catalogObjects;
     const catalog = parseCatalogAuto(catObjs[0]!.payload);
-    const inits = new Map<string, Uint8Array>();
+    const decoders = new Map<string, LocmafTrackDecoder>();
     for (const t of fixture.tracks) {
       const ct = catalog.tracks.find((c) => c.name === t.meta.name);
       if (!ct) throw new Error(`catalog is missing track ${t.meta.name}`);
       if (ct.packaging !== 'locmaf') throw new Error(`${t.meta.name}: packaging ${ct.packaging}, want locmaf`);
-      if (!isTrackPackagingSupported(ct)) throw new Error(`${t.meta.name}: unsupported LOCMAF version ${locmafVersionOf(ct) ?? '(none)'}`);
+      const version = locmafVersionOf(ct);
+      if (!isTrackPackagingSupported(ct) || (version !== '0.3' && version !== '0.4')) {
+        throw new Error(`${t.meta.name}: unsupported LOCMAF version ${version ?? '(none)'}`);
+      }
       const entry = catalog.initDataList?.find((e) => e.id === ct.initRef);
       const b64 = entry?.data ?? ct.initData;
       if (b64 === undefined) throw new Error(`${t.meta.name}: no CMAF Header in the catalog`);
       const init = new Uint8Array(Buffer.from(b64, 'base64'));
       if (Buffer.compare(init, t.initData) !== 0) throw new Error(`${t.meta.name}: catalog CMAF Header differs from the fixture init`);
-      inits.set(t.meta.name, init);
+      decoders.set(t.meta.name, new LocmafTrackDecoder(init, { version }));
     }
-    log(`catalog ✓ (${fixture.tracks.length} locmaf tracks, locmafVersion + CMAF Header round-trip)`);
+    log(`catalog ✓ (${fixture.tracks.length} locmaf tracks, version + CMAF Header round-trip)`);
 
     // 2. Every media track: reconstruct each object and compare its media bytes.
     for (const { track: t, objects } of collections) {
       const objs = await objects;
-      const decoder = new LocmafTrackDecoder(inits.get(t.meta.name)!);
+      const decoder = decoders.get(t.meta.name)!;
       let previousBmdt: bigint | null = null;
       objs.forEach((o, i) => {
         if (o.groupId !== 0n || o.objectId !== BigInt(i)) {

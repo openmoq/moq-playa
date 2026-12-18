@@ -21,7 +21,7 @@ it.each([{size:1,contradiction:false},{size:2,contradiction:false},{size:4,contr
   const admitted=vi.spyOn(pipeline,'pushSampleObject');
   try{
     h.player.play();const [audio]=sequence('audio');await h.send('audio',0n,audio!.payload,7n);
-    const state=new LocmafGroupState(),encoder=new LocmafEncoder(),context=parseLocmafTrackContext(init);
+    const state=new LocmafGroupState(),encoder=new LocmafEncoder({ version: '0.3' }),context=parseLocmafTrackContext(init);
     const packets=[0n,2n,3n].map((id,index)=>{
       const declaredKey=index<2,bytes=nal(size,declaredKey&&!(contradiction&&index===1));
       const encoded=encoder.encode(buildChunk({trackId:11,bmdt:90000n+id*3000n,

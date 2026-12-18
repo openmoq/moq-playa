@@ -14,6 +14,7 @@
  * @module
  */
 
+import type { LocmafVersion } from './fields.js';
 import { deserializeLocmafObject } from './deserializer.js';
 import { isSyncSampleFlags, type LocmafEffectiveSamples } from './effective.js';
 import { LocmafFormatError } from './errors.js';
@@ -57,6 +58,7 @@ export const MAX_TRACKED_GROUPS = 8;
 export class LocmafTrackDecoder {
     /** Constants from the CMAF Header. */
     readonly context: LocmafTrackContext;
+    private readonly version: LocmafVersion | undefined;
     private readonly reconstructor: LocmafReconstructor;
     /** In-group reference per MOQT group, in first-seen order. */
     private readonly states = new Map<bigint, LocmafGroupState>();
@@ -68,6 +70,7 @@ export class LocmafTrackDecoder {
      */
     constructor(init: Uint8Array, options: LocmafReconstructorOptions = {}) {
         this.context = parseLocmafTrackContext(init);
+        this.version = options.version;
         this.reconstructor = new LocmafReconstructor(options);
     }
 
@@ -93,7 +96,7 @@ export class LocmafTrackDecoder {
             }
         }
         try {
-            const object = deserializeLocmafObject(payload);
+            const object = deserializeLocmafObject(payload, undefined, this.version);
             const out = this.reconstructor.reconstruct(object, state, this.context, objectId);
             if (out.kind === 'raw' || object.kind !== 'moof') return { kind: 'raw', bytes: out.bytes };
             const effective = out.effective;

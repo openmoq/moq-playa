@@ -25,7 +25,7 @@ describe.each([18,22] as const)('adopted MSE receipt rate draft%i', draft => {
       expect(receipts).toHaveLength(1);
       for(let index=0;index<13;index++) {
         now=600_000+index*500_000; f.setNow(now); f.advance(10+index*0.5); f.player.tick(); await flush(512);
-        const group=BigInt(4+index), encoder=new LocmafEncoder(), state=new LocmafGroupState();
+        const group=BigInt(4+index), encoder=new LocmafEncoder({ version: '0.3' }), state=new LocmafGroupState();
         const chunk=buildChunk({trackId:1,bmdt:BigInt(12000+index*500),samples:[{duration:500,size:1000,flags:SYNC_FLAGS}],mdat:new Uint8Array(1000)});
         const payload=serializeLocmafObject(encoder.encode(chunk,state,parseLocmafTrackContext(init),false,0n));
         const stream=await f.server.openSubgroup(201n,group,0n,{publisherPriority:128,endOfGroup:true});

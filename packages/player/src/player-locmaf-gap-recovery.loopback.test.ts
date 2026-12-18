@@ -5,8 +5,8 @@ import { buildChunk, SYNC_FLAGS, NON_SYNC_FLAGS } from '../../locmaf/test-suppor
 import { fixture, sequence, headers } from '../test-support/locmaf-gap-fixture.js';
 
 function packets(gap: boolean, independent: boolean) {
-  const context = parseLocmafTrackContext(headers.video), state = new LocmafGroupState(), encoder = new LocmafEncoder();
-  const decoder = new LocmafTrackDecoder(headers.video);
+  const context = parseLocmafTrackContext(headers.video), state = new LocmafGroupState(), encoder = new LocmafEncoder({ version: '0.3' });
+  const decoder = new LocmafTrackDecoder(headers.video, { version: '0.3' });
   const ids = gap ? [0n, 2n, 3n] : [0n, 1n, 2n];
   return ids.map((id, index) => {
     const key = index === 0 || index === 1 && independent;

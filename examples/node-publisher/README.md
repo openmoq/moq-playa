@@ -93,9 +93,9 @@ pnpm --filter @moqt/example-node-publisher publish-fixture --loop --catalog-form
 ```
 
 `--packaging locmaf` (alias `--locmaf`) sends every media chunk as a **LOCMAF**
-Object (draft-einarsson-moq-locmaf-01) instead of raw CMAF: same groups and object
+Object (draft-einarsson-moq-locmaf-02) instead of raw CMAF: same groups and object
 IDs, a full header on each group's first object, deltas after it, and the catalog
-signals `packaging: "locmaf"` with `locmafVersion: "0.3"`. All objects in a
+signals `packaging: "locmaf"` with `packagingMetadata: "version=0.4"`. All objects in a
 LOCMAF group share subgroup zero and one ordered stream, followed by FIN
 (LOCMAF section 3). This differs from CMAF's one-stream-per-object mapping.
 LOCMAF defaults to the CMSF-01 catalog with root `initDataList` and per-track

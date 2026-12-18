@@ -1,6 +1,7 @@
 import type { MoqtObject } from '@openmoq/transport';
 import type { MoqtConnection } from '@openmoq/webtransport';
-import { deserializeLocmafObject } from '../../../packages/locmaf/src/index.js';
+import { locmafVersionOf, parseCatalogAuto } from '../../../packages/msf/src/index.js';
+import { deserializeLocmafObject, LOCMAF_VERSION } from '../../../packages/locmaf/src/index.js';
 
 /** Preserve mutable callback ownership, including a saved handler being restored. */
 export function observeConnectionObjects(connection: { onObject?: MoqtConnection['onObject'] },
@@ -42,8 +43,8 @@ export function observeLocmafDelivery() {
         try {
           const value = JSON.parse(new TextDecoder().decode(payload));
           if (Array.isArray(value.tracks)) {
-            catalog = { version: value.version, tracks: value.tracks.map((track: Record<string, unknown>) => ({
-              name: String(track.name), packaging: track.packaging, locmafVersion: track.locmafVersion, initRef: track.initRef,
+            catalog = { version: value.version, tracks: parseCatalogAuto(payload).tracks.map((track) => ({
+              name: String(track.name), packaging: track.packaging, locmafVersion: locmafVersionOf(track), initRef: track.initRef,
               initResolved: Array.isArray(value.initDataList) && value.initDataList.some((entry: Record<string, unknown>) =>
                 entry.id === track.initRef && entry.type === 'inline' && typeof entry.data === 'string' && entry.data.length > 0),
             })) };
@@ -54,7 +55,7 @@ export function observeLocmafDelivery() {
       // FETCH has no media alias/subgroup identity, but can carry the catalog.
       if (!media) return;
       try {
-        const decoded = deserializeLocmafObject(payload);
+        const decoded = deserializeLocmafObject(payload, undefined, LOCMAF_VERSION);
         if (decoded.kind !== 'moof') throw new Error(`Expected full/delta moof, got ${decoded.kind}`);
         const alias = String(object.trackAlias);
         const group = String(object.groupId);
@@ -78,7 +79,7 @@ export function observeLocmafDelivery() {
 export function assessLocmafDelivery(observed: ReturnType<ReturnType<typeof observeLocmafDelivery>['snapshot']>): string[] {
   const failures: string[] = [];
   if (observed.catalog?.version !== '1' || observed.catalog.tracks.length !== 2
-    || observed.catalog.tracks.some((track) => track.packaging !== 'locmaf' || track.locmafVersion !== '0.3'
+    || observed.catalog.tracks.some((track) => track.packaging !== 'locmaf' || track.locmafVersion !== LOCMAF_VERSION
       || typeof track.initRef !== 'string' || !track.initResolved)) failures.push('locmaf-catalog');
   const aliases = new Set(observed.groups.map((group) => group.alias));
   if (aliases.size !== 2 || [...aliases].some((alias) =>

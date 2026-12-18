@@ -43,7 +43,7 @@ export type { LocmafTrackContext } from './track-context.js';
 // ─── Reconstruction ─────────────────────────────────────────────────
 
 export { LocmafGroupState } from './group-state.js';
-export { LocmafReconstructor, MAX_SAMPLE_COUNT, buildCanonicalChunk, trackTrunVersionOne } from './reconstruct.js';
+export { LocmafReconstructor, MAX_SAMPLE_COUNT, buildCanonicalChunk } from './reconstruct.js';
 export type { LocmafReconstruction, LocmafReconstructorOptions, LocmafSampleReconstruction } from './reconstruct.js';
 export { SAMPLE_IS_NON_SYNC, isSyncSampleFlags, totalDuration } from './effective.js';
 export type { LocmafCencSamples, LocmafEffectiveSamples } from './effective.js';

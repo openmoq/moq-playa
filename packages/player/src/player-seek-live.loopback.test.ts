@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { varint } from '@openmoq/transport';
-import { LocmafTrackDecoder } from '@openmoq/locmaf';
+import { inspectChunk } from '../../locmaf/test-support/inspect.js';
+import { buildChunk, SYNC_FLAGS } from '../../locmaf/test-support/cmaf.js';
+import { LocmafTrackDecoder, LocmafEncoder, LocmafGroupState, parseLocmafTrackContext, serializeLocmafObject } from '@openmoq/locmaf';
 import { readFirstSamplePresentationTime } from '../../browser/src/mp4-box.js';
 import { flush } from '../../webtransport/src/testkit/loopback.js';
 import { fixture, landHistory, freshLiveSubscription, acknowledgeLive, retainedHandoff, exactRetainedOutput,
@@ -9,9 +11,9 @@ const enc = new TextEncoder();
 afterEach(() => vi.useRealTimers());
 
 it('valid MSF01 initRef fixture has one full object and three dependent deltas at exact indexed/raw times', () => {
-  const retained = new LocmafTrackDecoder(init);
+  const retained = new LocmafTrackDecoder(init, { version: '0.3' });
   for (let i=0;i<4;i++) {
-    if (i) expect(new LocmafTrackDecoder(init).push(3n,BigInt(i),payloads[i]!).kind).toBe('rejected');
+    if (i) expect(new LocmafTrackDecoder(init, { version: '0.3' }).push(3n,BigInt(i),payloads[i]!).kind).toBe('rejected');
     const decoded = retained.push(3n,BigInt(i),payloads[i]!); expect(decoded.kind).toBe('chunk');
     if(decoded.kind!=='chunk') throw new Error('Invalid LOCMAF fixture');
     expect(readFirstSamplePresentationTime(decoded.bytes)).toBe(BigInt(4000+2000*i));
@@ -240,4 +242,49 @@ it('earlier DONE2 intent survives acceptance of a non-EOT JOIN ending at saved J
     f.source.onStall!(517);
     expect(stalled,'a non-EOT prefix ACK must not erase the earlier terminal subscription intent').not.toHaveBeenCalled();
   } finally { await f.destroy(); }
+});
+
+describe.each(['full', 'delta'])('LOCMAF retained MSE seek with a %s catalog', mode => {
+  it.each([
+    ['version', '0.3'], ['version', '0.4'],
+    ['keyframeSpacing', '0.3'], ['keyframeSpacing', '0.4'],
+  ] as const)('retires the old route after a %s change for LOCMAF %s', async (field, version) => {
+    const initial = field === 'keyframeSpacing' ? version : version === '0.3' ? '0.4' : '0.3';
+    const f = await fixture(18, true, locations, { catalog(document) {
+      document.version = 'draft-02';
+      document.tracks[0]!.packagingMetadata = `version=${initial}`;
+    } });
+    try {
+      await retainedHandoff(f, false);
+      f.complete(3); await flush(512);
+      f.advance(10); f.player.tick(); await flush(512);
+      const fields = field === 'keyframeSpacing' ? { keyframeSpacing: 1 } : { packagingMetadata: `version=${version}` };
+      const update = mode === 'full'
+        ? { ...f.document, tracks: f.document.tracks.map(t => t.name === 'video' ? { ...t, ...fields } : t) }
+        : { generatedAt: 1, deltaUpdate: [{ op: 'update', tracks: [{ parentName: 'video', ...fields }] }] };
+      const encoded = enc.encode(JSON.stringify(update));
+      if (mode === 'full') {
+        // MSF-02 §5 reserves Object 0 of each Group for the full catalog.
+        const fresh = await f.server.openSubgroup(100n, 1n, 0n, { publisherPriority: 128 });
+        await f.server.sendObject(fresh, 0n, encoded);
+        await f.server.closeSubgroup(fresh);
+      } else {
+        await f.server.sendObject(f.catalogStream, 1n, encoded);
+      }
+      await flush(1024);
+      const video = f.subscriptions.filter(s => s.name === 'video');
+      expect(video, f.errors.join('\n')).toHaveLength(3);
+      await f.server.acceptSubscribe(video[2]!.id, 202n); await flush(256);
+      const stream = await f.server.openSubgroup(202n, 4n, 0n, { publisherPriority: 128 });
+      const chunk = buildChunk({ bmdt: 12000, sequenceNumber: 77, trunVersion: version === '0.4' ? 1 : 0,
+        samples: [{ duration: 2000, size: 4, flags: SYNC_FLAGS }], mdat: expectedPayloads[0]! });
+      const object = new LocmafEncoder({ version }).encode(chunk, new LocmafGroupState(), parseLocmafTrackContext(init), true, 0n);
+      await f.server.sendObject(stream, 0n, serializeLocmafObject(object)); await flush(512);
+      expect(f.submissions).toHaveLength(4);
+      expect(f.source.appendChunk).toHaveBeenCalledOnce();
+      const bytes = vi.mocked(f.source.appendChunk).mock.calls[0]![1];
+      expect(inspectChunk(bytes)).toMatchObject({ mfhdSequence: version === '0.4' ? 77 : 0, trun: { version: version === '0.4' ? 1 : 0 } });
+      expect(f.errors).toEqual([]);
+    } finally { await f.destroy(); }
+  });
 });

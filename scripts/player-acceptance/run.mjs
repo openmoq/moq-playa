@@ -454,7 +454,7 @@ try {
       video: 'H.264', audio: 'Opus', output: 'canvas/Web Audio', properties: 'd18-delta-vi64' }
       : { packaging: scenario.locmaf ? 'locmaf' : 'cmaf', video: 'H.264', audio: 'AAC',
           output: scenario.locmaf === 'frame' ? 'canvas/Web Audio' : 'MSE',
-          ...(scenario.locmaf ? { locmafVersion: '0.3', decoding: scenario.locmaf } : {}) };
+          ...(scenario.locmaf ? { locmafVersion: result.fixtures[scenario.fixture].locmaf[0].version, decoding: scenario.locmaf } : {}) };
     result.cases.push(caseResult);
     try {
       if (scenario.manualSwitch) {

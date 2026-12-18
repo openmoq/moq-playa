@@ -9,8 +9,10 @@ import { namespaceDisplay, referenceIdentityKey, resolveTrackNamespace, trackIde
 import type { CatalogNamespaceContext } from './track-identity.js';
 import type { CatalogDelta, CatalogState, CatalogTrack, RemoveTrackRef } from './types.js';
 import { assertFiniteCatalogDelta, assertFiniteCatalogNumbers } from './catalog-validate.js';
-import { validateLocmafVersion } from './catalog-msf00.js';
+import { extractRecognizedOptionalFields, validateLocmafVersion, validateReferences } from './catalog-msf00.js';
 import { parsePackagingMetadata } from './catalog-msf02.js';
+
+type CloneTrack = NonNullable<CatalogDelta['cloneTracks']>[number];
 
 /** Fields allowed in a removeTracks entry per §5.1.4. */
 const REMOVE_TRACK_ALLOWED_FIELDS = new Set<string>(['name', 'namespace']);
@@ -75,7 +77,7 @@ export function parseDeltaUpdate(
     }
 
     // Validate cloneTracks entries (§5.1.5)
-    let cloneTracks: CatalogTrack[] | undefined;
+    let cloneTracks: CloneTrack[] | undefined;
     if (hasClone) {
         cloneTracks = (obj['cloneTracks'] as unknown[]).map(
             (entry, i) => validateCloneTrackEntry(entry, i),
@@ -86,7 +88,7 @@ export function parseDeltaUpdate(
     let addTracks: CatalogTrack[] | undefined;
     if (hasAdd) {
         addTracks = (obj['addTracks'] as unknown[]).map(
-            (entry, i) => parseTrackFromRaw(entry, `addTracks[${i}]`),
+            (entry, i) => ({ packaging: 'loc', isLive: true, ...parseTrackFromRaw(entry, `addTracks[${i}]`) }),
         );
     }
 
@@ -165,6 +167,7 @@ export function applyCatalogUpdate(
 
     // 3. Clone tracks
     if (delta.cloneTracks) {
+        const checkRefs: CatalogTrack[] = [];
         for (const clone of delta.cloneTracks) {
             const parentName = clone.parentName!;
             // §5.1.36 identifies the parent by NAME ONLY, and §5.1.11 makes a
@@ -205,7 +208,9 @@ export function applyCatalogUpdate(
             }
 
             tracks.push(cloned);
+            if (clone.initRef !== undefined || clone.contentProtectionRefIDs !== undefined) checkRefs.push(cloned);
         }
+        if (checkRefs.length) validateReferences({ ...state, tracks: checkRefs, publishTracks: [] });
     }
 
     const generatedAt = delta.generatedAt ?? state.generatedAt;
@@ -295,7 +300,7 @@ function validateRemoveTrackRef(raw: unknown, index: number): RemoveTrackRef {
 /**
  * Validate a cloneTracks entry per §5.1.5: MUST include parentName.
  */
-function validateCloneTrackEntry(raw: unknown, index: number): CatalogTrack {
+function validateCloneTrackEntry(raw: unknown, index: number): CloneTrack {
     if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
         throw new Error(`cloneTracks[${index}] must be a JSON object`);
     }
@@ -308,26 +313,28 @@ function validateCloneTrackEntry(raw: unknown, index: number): CatalogTrack {
         );
     }
 
-    // Clone entries may have partial track fields (overrides), but must have name
     if (typeof obj['name'] !== 'string') {
-        throw new Error(
-            `cloneTracks[${index}]: name is required`,
-        );
+        throw new Error(`cloneTracks[${index}]: name is required`);
     }
 
-    return parseTrackFromRaw(raw, `cloneTracks[${index}]`, true);
+    const fields = extractRecognizedOptionalFields(obj, obj['name']);
+    const metadata = fields.packagingMetadata;
+    return {
+        name: obj['name'],
+        parentName: obj['parentName'],
+        ...(typeof obj['namespace'] === 'string' ? { namespace: obj['namespace'] } : {}),
+        ...(typeof obj['packaging'] === 'string' ? { packaging: obj['packaging'] as CatalogTrack['packaging'] } : {}),
+        ...(typeof obj['isLive'] === 'boolean' ? { isLive: obj['isLive'] } : {}),
+        ...fields,
+        // MSF-00 §5.1 ignores MSF-02 streamMapping. An explicit empty replacement still overrides the parent (§5.2).
+        ...(obj['packaging'] === undefined && metadata
+            ? { packagingMetadata: Object.hasOwn(metadata, 'version') ? { version: metadata['version']! } : {} }
+            : {}),
+    };
 }
 
-/**
- * Parse a track-like object from raw JSON.
- * For clone tracks, required fields (packaging, isLive) are relaxed since
- * they can be inherited from the parent.
- */
-function parseTrackFromRaw(
-    raw: unknown,
-    label: string,
-    _allowPartial = false,
-): CatalogTrack {
+/** MSF-00 §5.2: only adds get defaults. Clones inherit omitted fields. */
+function parseTrackFromRaw(raw: unknown, label: string): CloneTrack {
     if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
         throw new Error(`${label} must be a JSON object`);
     }
@@ -338,10 +345,10 @@ function parseTrackFromRaw(
         throw new Error(`${label}: name is required`);
     }
 
-    const track: CatalogTrack = {
+    return {
         name: obj['name'],
-        packaging: (typeof obj['packaging'] === 'string' ? obj['packaging'] : 'loc') as CatalogTrack['packaging'],
-        isLive: typeof obj['isLive'] === 'boolean' ? obj['isLive'] : true,
+        ...(typeof obj['packaging'] === 'string' ? { packaging: obj['packaging'] as CatalogTrack['packaging'] } : {}),
+        ...(typeof obj['isLive'] === 'boolean' ? { isLive: obj['isLive'] } : {}),
         ...(typeof obj['namespace'] === 'string' ? { namespace: obj['namespace'] } : {}),
         ...(typeof obj['role'] === 'string' ? { role: obj['role'] } : {}),
         ...(typeof obj['renderGroup'] === 'number' ? { renderGroup: obj['renderGroup'] } : {}),
@@ -372,8 +379,6 @@ function parseTrackFromRaw(
             ? { packagingMetadata: parsePackagingMetadata(obj['packagingMetadata'], 'locmaf') } : {}),
         ...(typeof obj['parentName'] === 'string' ? { parentName: obj['parentName'] } : {}),
     };
-
-    return track;
 }
 
 /**
@@ -383,7 +388,7 @@ function parseTrackFromRaw(
  */
 function cloneTrack(
     parent: CatalogTrack,
-    overrides: CatalogTrack,
+    overrides: CloneTrack,
     catalogNamespace?: CatalogNamespaceContext,
 ): CatalogTrack {
     // Start with all parent attributes
@@ -431,7 +436,22 @@ function cloneTrack(
     if (overrides.trackDuration !== undefined) result['trackDuration'] = overrides.trackDuration;
     if (overrides.eventType !== undefined) result['eventType'] = overrides.eventType;
     if (overrides.locmafVersion !== undefined) result['locmafVersion'] = overrides.locmafVersion;
-    if (overrides.packagingMetadata !== undefined) result['packagingMetadata'] = overrides.packagingMetadata;
+    // MSF-00 §5.2 and CMSF-00 §3.5.2: restated attributes replace the entire inherited value.
+    if (overrides.initTrack !== undefined) result['initTrack'] = overrides.initTrack;
+    if (overrides.buffers !== undefined) result['buffers'] = overrides.buffers;
+    if (overrides.maxGrpSapStartingType !== undefined) result['maxGrpSapStartingType'] = overrides.maxGrpSapStartingType;
+    if (overrides.maxObjSapStartingType !== undefined) result['maxObjSapStartingType'] = overrides.maxObjSapStartingType;
+    if (overrides.initRef !== undefined) result['initRef'] = overrides.initRef;
+    if (overrides.template !== undefined) result['template'] = overrides.template;
+    if (overrides.contentProtectionRefIDs !== undefined) result['contentProtectionRefIDs'] = overrides.contentProtectionRefIDs;
+
+    // LOCMAF-02 §5: only the version key applies, including an invalid first value.
+    const metadata = overrides.packagingMetadata ?? parent.packagingMetadata;
+    if (result['packaging'] === 'locmaf' && metadata && Object.hasOwn(metadata, 'version')) {
+        result['packagingMetadata'] = { version: metadata['version'] };
+    } else {
+        delete result['packagingMetadata'];
+    }
 
     // Resolve the clone's own namespace. With an override this is the declared
     // text; with none the parent's inherited identity carries over, and only a

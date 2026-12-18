@@ -7,7 +7,7 @@ import { observeWarmStart } from '../../examples/_tests/player-acceptance/warm-s
 import { observeConnectionObjects, observeLocmafDelivery, assessLocmafDelivery } from '../../examples/_tests/player-acceptance/received.js';
 
 const catalog = { version: '1', tracks: ['video', 'audio'].map(name => ({
-  name, packaging: 'locmaf', locmafVersion: '0.3', initRef: name,
+  name, packaging: 'locmaf', packagingMetadata: 'version=0.4', isLive: true, initRef: name,
 })), initDataList: ['video', 'audio'].map(id => ({ id, type: 'inline', data: 'AAAA' })) };
 const catalogBytes = new TextEncoder().encode(JSON.stringify(catalog));
 const data = (alias: number, group: number, object: number, payload: Uint8Array): MoqtObject => ({
@@ -43,7 +43,7 @@ function liveMedia(send: (stream: number, object: MoqtObject) => void, aliases =
     for (const object of [0, 1]) {
       const chunk = buildChunk({ bmdt: (group * 2 + object) * 3000,
         samples: [{ duration: 3000, size: 4, flags: SYNC_FLAGS }], mdat: new Uint8Array(4) });
-      const payload = serializeLocmafObject(new LocmafEncoder().encode(chunk, state, context, object === 0, BigInt(object)));
+      const payload = serializeLocmafObject(new LocmafEncoder({ version: '0.4' }).encode(chunk, state, context, object === 0, BigInt(object)));
       send(alias * 100 + group * 10, data(alias, group, object, payload));
     }
   }

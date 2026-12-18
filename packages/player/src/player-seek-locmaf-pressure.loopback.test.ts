@@ -13,7 +13,7 @@ const count = 12;
 function packet() {
   const chunk = buildChunk({ bmdt: 90000n, samples: Array.from({ length: count }, (_, i) => ({ duration: 9000,
     size: 6, flags: i === 0 ? SYNC_FLAGS : NON_SYNC_FLAGS })), mdat: concat(...Array.from({ length: count }, (_, i) => i === 0 ? idr : delta)) });
-  return serializeLocmafObject(new LocmafEncoder().encode(chunk, new LocmafGroupState(), parseLocmafTrackContext(videoInit()), false, 0n));
+  return serializeLocmafObject(new LocmafEncoder({ version: '0.3' }).encode(chunk, new LocmafGroupState(), parseLocmafTrackContext(videoInit()), false, 0n));
 }
 
 describe('LOCMAF pre-adoption native queue drain', () => {

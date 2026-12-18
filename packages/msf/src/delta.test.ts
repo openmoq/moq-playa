@@ -169,6 +169,59 @@ describe('parseDeltaUpdate', () => {
 
 // ─── applyCatalogUpdate tests ────────────────────────────────────────
 
+describe('MSF-00 clone attributes (§5.2)', () => {
+    const base = (): CatalogState => ({
+        version: 1,
+        tracks: [{ name: 'p', packaging: 'cmaf', isLive: false, maxGrpSapStartingType: 1, maxObjSapStartingType: 2,
+            initRef: 'a', contentProtectionRefIDs: ['1'], initTrack: 'old', buffers: { min: 1, max: 8 },
+            template: [0, 1, [0, 0], [1, 0], 0, 1] }],
+        initDataList: [{ id: 'a', type: 'inline', data: 'AAAA' }, { id: 'b', type: 'inline', data: 'AAAB' }],
+        contentProtections: ['1', '2'].map(refID => ({ refID, defaultKID: ['kid'], scheme: 'cbcs', drmSystem: { systemID: 'sys' } })),
+    });
+    const parseClone = (fields: object) => structuredClone(parseDeltaUpdate(JSON.stringify({
+        deltaUpdate: true, cloneTracks: [{ parentName: 'p', name: 'q', ...fields }],
+    })));
+
+    it.each([
+        {},
+        { maxGrpSapStartingType: 2, maxObjSapStartingType: 3 },
+        { initRef: 'b' },
+        { contentProtectionRefIDs: ['2'] },
+        { initTrack: 'new', buffers: { target: 4 }, template: [1, 2, [3, 0], [2, 0], 1, 2] },
+    ])('applies only the restated attributes %j', (fields) => {
+        const state = base();
+        const parent = structuredClone(state.tracks[0]!);
+        const delta = parseClone(fields);
+        expect.soft(delta.cloneTracks).toEqual([{ parentName: 'p', name: 'q', ...fields }]);
+        const result = applyCatalogUpdate(state, delta);
+        expect(result.tracks).toEqual([parent, { ...parent, name: 'q', ...fields }]);
+    });
+
+    it.each([
+        [{ initRef: 'missing' }, /dangling init reference/],
+        [{ contentProtectionRefIDs: ['missing'] }, /dangling content protection reference/],
+    ] as const)('rejects unresolved references %j', (fields, error) => {
+        const state = base();
+        const delta = parseClone(fields);
+        expect.soft(delta.cloneTracks).toEqual([{ parentName: 'p', name: 'q', ...fields }]);
+        expect(() => applyCatalogUpdate(state, delta)).toThrow(error);
+        expect(state).toEqual(base());
+    });
+
+    it('checks restated references without revalidating unrelated tracks', () => {
+        const state = base();
+        const unrelated = { ...state.tracks[0]!, name: 'other', initRef: 'missing' };
+        const result = applyCatalogUpdate({ ...state, tracks: [...state.tracks, unrelated], publishTracks: [unrelated] },
+            parseClone({ initRef: 'b' }));
+        expect(result.tracks[2]!.initRef).toBe('b');
+    });
+
+    it('defaults omitted packaging and live status on adds', () => {
+        const delta = parseDeltaUpdate(JSON.stringify({ deltaUpdate: true, addTracks: [{ name: 'added' }] }));
+        expect(delta.addTracks).toEqual([{ name: 'added', packaging: 'loc', isLive: true }]);
+    });
+});
+
 describe('applyCatalogUpdate — MSF-01/CMSF-01 root fields survive delta application', () => {
     // A CMSF-01 catalog carrying root initDataList/contentProtections/publishTracks
     // followed by an MSF-00 delta MUST keep those root fields — the delta only

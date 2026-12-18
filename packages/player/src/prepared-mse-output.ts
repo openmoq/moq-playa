@@ -10,6 +10,7 @@ export interface PreparedMseOutput {
   readonly trackName: string;
   readonly sourceKey: string;
   readonly packaging: 'cmaf' | 'locmaf';
+  readonly locmaf?: import('@openmoq/locmaf').LocmafReconstructorOptions | undefined;
   readonly init: Uint8Array;
   readonly anchor: { readonly sourceTimeUs: bigint; readonly rebasedTimeUs: FractionUs };
   readonly objects: readonly MoqtObject[];
@@ -128,7 +129,7 @@ export function preflightMseOutputs(
       if (roles.has(output.role)) throw new Error('MSE preflight requires one output per media role');
       roles.add(output.role);
       const init = output.init.slice(), context = parseLocmafTrackContext(init);
-      const state: OutputState = { output, context, decoder: output.packaging === 'locmaf' ? new LocmafTrackDecoder(init) : null,
+      const state: OutputState = { output, context, decoder: output.packaging === 'locmaf' ? new LocmafTrackDecoder(init, output.locmaf) : null,
         pending: new Map(), emissions: 0 };
       states.push(state);
       call(() => initialize.call(candidate, output.role, init));

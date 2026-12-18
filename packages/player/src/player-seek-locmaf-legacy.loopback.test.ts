@@ -40,7 +40,7 @@ function history(shape: Shape): Uint8Array[] {
   }
 
   const context = parseLocmafTrackContext(videoInit());
-  const encoder = new LocmafEncoder(), state = new LocmafGroupState();
+  const encoder = new LocmafEncoder({ version: '0.3' }), state = new LocmafGroupState();
   const firstObject = shape === 'Header-only before media' ? 1n : 0n;
   const packets = [first, second].map((chunk, index) => {
     const payload = serializeLocmafObject(encoder.encode(chunk, state, context, false, firstObject + BigInt(index)));
@@ -105,7 +105,7 @@ async function establishOldOutput(f: Fixture): Promise<void> {
   const context = parseLocmafTrackContext(videoInit());
   const chunk = buildChunk({ bmdt: 810_000n,
     samples: [{ duration: 9_000, size: 6, flags: SYNC_FLAGS }], mdat: independent });
-  const payload = serializeLocmafObject(new LocmafEncoder().encode(chunk, new LocmafGroupState(), context, false, 0n));
+  const payload = serializeLocmafObject(new LocmafEncoder({ version: '0.3' }).encode(chunk, new LocmafGroupState(), context, false, 0n));
   await f.server.sendObject(stream, 0n, payload);
   await f.server.closeSubgroup(stream);
   await flush(512);

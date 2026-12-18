@@ -163,7 +163,7 @@ async function fixture(sameSize = false) {
   }
   function payload(name: string, group: bigint, id: bigint, pts: bigint) {
     const kind = role(name), key = name + '/' + group;
-    const state = wireStates.get(key) ?? new LocmafGroupState(), encoder = wireEncoders.get(key) ?? new LocmafEncoder();
+    const state = wireStates.get(key) ?? new LocmafGroupState(), encoder = wireEncoders.get(key) ?? new LocmafEncoder({ version: '0.3' });
     wireStates.set(key, state);
     wireEncoders.set(key, encoder);
     const bytes = buildChunk({ trackId: kind === 'video' ? 1 : 2, bmdt: pts, samples: [{ duration: 2000, size: 4, flags: id === 0n ? SYNC_FLAGS : NON_SYNC_FLAGS }], mdat: Uint8Array.of(marker(name), Number(id), 3, 4) });
