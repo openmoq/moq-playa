@@ -351,8 +351,10 @@ view. `videoGroups` (`availableVideoGroups` on `MoqtPlayer`) lists the catalog's
 supported video groups. Multiple players can select different groups independently.
 `selectView(id, options)` prepares another view on the existing session;
 `selectProgram(id, options)` prepares the program's required video and audio
-together. Readback and change events move only after adoption. A refused or
-incomplete target leaves the old selection playing. `setQuality`/`selectVideoTrack`
+together. Readback and change events move only after adoption. A refusal
+before adoption leaves the old selection in place. Reconfiguration can discard
+queued audio or video and interrupt playback until a later random access point.
+Playback can fail if the source cannot be restored. `setQuality`/`selectVideoTrack`
 remain quality switches within a view, not cross-view timeline mappings:
 different sets need not share timestamps or Group IDs.
 
@@ -377,8 +379,9 @@ null until subsequent accepted media supplies evidence. Its opaque token expires
 when the source, configuration or timeline changes. An explicit map establishes
 placement, not a promise that independently published content is synchronized.
 LOC program/view changes require the running decoder configuration. Generic MSE
-changes require the running initialization and an explicit presentation map;
-unsupported changes fail before adoption. Logical A/V selection is joint, but
+selection requires an explicit presentation map for each changed output. With a
+capable adapter and browser, the player installs changed initializations before
+target media. Program audio must retain its codec string. Logical A/V selection is joint, but
 native decoder and device output is not an atomic splice.
 
 The player example offers program, view and audio menus from the catalog. These

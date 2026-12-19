@@ -3,7 +3,6 @@
  * The source records append submissions and models queue leases and exposed
  * timestampOffset cells. It has no native SourceBuffer, playback clock or PCM.
  * Placement observations parse actual assembler/append bytes, not track menus.
- * Every output type uses one unchanged init/config across its catalog choices.
  */
 import { LOCMAF_VERSION, parseLocmafTrackContext, readCmafChunkSamples, serializeLocmafObject } from '@openmoq/locmaf';
 import type { MoqtObject } from '@openmoq/transport';
@@ -23,6 +22,7 @@ export const mseMediaRefs = {
   oldAudio: { namespace: ['program', 'one', 'sound'], name: 'audio' },
   nextVideo: { namespace: ['program', 'two', 'picture'], name: 'video' },
   nextAudio: { namespace: ['program', 'two', 'sound'], name: 'audio' },
+  highVideo: { namespace: ['program', 'one', 'alternate-picture'], name: 'high' },
   viewVideo: { namespace: ['program', 'one', 'alternate-picture'], name: 'video' },
 } as const;
 export type MseMediaKey = Exclude<keyof typeof mseMediaRefs, 'catalog'>;
@@ -32,6 +32,7 @@ export const mseMediaTracks = {
   oldAudio: { media: 'audio', renderGroup: 1, altGroup: 21, alias: 201n, group: 70n, marker: 21 },
   nextVideo: { media: 'video', renderGroup: 2, altGroup: 31, alias: 300n, group: 3n, marker: 31 },
   nextAudio: { media: 'audio', renderGroup: 2, altGroup: 41, alias: 301n, group: 901n, marker: 41 },
+  highVideo: { media: 'video', renderGroup: 1, altGroup: 12, alias: 303n, group: 1701n, marker: 52 },
   viewVideo: { media: 'video', renderGroup: 1, altGroup: 12, alias: 302n, group: 1700n, marker: 51 },
 } as const;
 
@@ -49,19 +50,26 @@ export interface MseMediaAppend {
   readonly ctoTicks: number;
 }
 
-export async function mediaSelectionMseFixture(options: { finiteView?: boolean; qualityView?: boolean; timeoutMs?: number; packaging?: 'cmaf' | 'locmaf'; transform?: (object: MoqtObject) => MoqtObject; config?: Partial<MoqtPlayerConfig> } = {}) {
+export async function mediaSelectionMseFixture(options: {
+  tracks?: Partial<Record<MseMediaKey, { init?: Uint8Array; codec?: string; width?: number; height?: number;
+    samplerate?: number; channelConfig?: string; packagingMetadata?: string; renderGroup?: number; altGroup?: number }>>;
+  afterInstall?: (media: MseMediaType) => Promise<void>;
+  beforePreflight?: () => void;
+  finiteView?: boolean; qualityView?: boolean; timeoutMs?: number; packaging?: 'cmaf' | 'locmaf'; transform?: (object: MoqtObject) => MoqtObject; config?: Partial<MoqtPlayerConfig> } = {}) {
   const packaging = options.packaging ?? 'cmaf';
-  const wire = audioPeer(18), keys = Object.keys(mseMediaTracks) as MseMediaKey[];
+  const wire = audioPeer(18), keys = (Object.keys(mseMediaTracks) as MseMediaKey[])
+    .filter(key => key !== 'highVideo' || options.tracks?.highVideo);
   const headers = {
     video: buildInit({ trackId: 11, timescale: 90000, handler: 'vide', trex: { duration: 1800 } }),
     audio: buildInit({ trackId: 21, timescale: 48000, handler: 'soun', trex: { duration: 960 } }),
   };
+  const header = (key: MseMediaKey) => options.tracks?.[key]?.init ?? headers[mseMediaTracks[key].media];
   const installed = new Map<MseMediaType, Uint8Array>();
   // Unknown until initialize/first actual onSegment invokes the source setter.
   // No native offset or playhead is invented from a media clock or elapsed time.
   const timestampOffsets = new Map<MseMediaType, number>();
   const appendCalls: MseMediaAppend[] = [], sourceAppends: MseMediaAppend[] = [], acceptedQueue: MseMediaAppend[] = [];
-  const sourceMutations: Array<{ kind: string; media?: MseMediaType; value?: number; trackName?: string; sourceKey?: string | undefined }> = [];
+  const sourceMutations: Array<{ kind: string; codec?: string; init?: Uint8Array; marker?: number; media?: MseMediaType; value?: number; trackName?: string; sourceKey?: string | undefined }> = [];
   const assemblers: CmafAssembler[] = [];
   const segments: Array<{ assembler: number; media: MseMediaType; bytes: Uint8Array; trackName: string;
     sourceKey: string | undefined; group: bigint }> = [];
@@ -92,10 +100,18 @@ export async function mediaSelectionMseFixture(options: { finiteView?: boolean; 
       const append = { media, trackName, sourceKey, group, bytes: bytes.slice(), init: init.slice(), timestampOffset: timestampOffsets.get(media),
         decodeTimeUs: decode * 1_000_000n / scale, presentationTimeUs: (decode + BigInt(cto)) * 1_000_000n / scale,
         marker, ctoTicks: cto };
+      sourceMutations.push({ kind: 'appendChunk', media, marker });
       appendCalls.push(append); commit(append);
     },
-    async changeType(media, _codec, init) {
-      sourceMutations.push({ kind: 'changeType', media }); installed.set(media, init.slice());
+    async changeType(media, codec, init) {
+      sourceMutations.push({ kind: 'changeType', media, codec, init: init.slice() });
+      installed.set(media, init.slice()); timestampOffsets.set(media, 0);
+      try {
+        await options.afterInstall?.(media);
+        sourceMutations.push({ kind: 'completed', media });
+      } catch (error) {
+        sourceMutations.push({ kind: 'failed', media }); throw error;
+      }
     },
     getTimestampOffset: media => timestampOffsets.get(media),
     setTimestampOffset(media, value) {
@@ -140,12 +156,13 @@ export async function mediaSelectionMseFixture(options: { finiteView?: boolean; 
   };
   const catalog = new TextEncoder().encode(JSON.stringify({ version: 1, tracks: keys.map(key => {
     const track = mseMediaTracks[key], ref = mseMediaRefs[key];
+    const { init, ...metadata } = options.tracks?.[key] ?? {};
     return { name: ref.name, namespace: ref.namespace.join('/'), packaging, role: track.media,
       ...(packaging === 'locmaf' ? { packagingMetadata: `version=${LOCMAF_VERSION}` } : {}),
       renderGroup: track.renderGroup, altGroup: options.qualityView && key === 'viewVideo' ? 11 : track.altGroup, isLive: !(options.finiteView && key === 'viewVideo'),
-      initData: Buffer.from(headers[track.media]).toString('base64'),
-      ...(track.media === 'video' ? { codec: 'avc1.640028', width: 640, height: 360, bitrate: 100000 }
-        : { codec: 'mp4a.40.2', samplerate: 48000, channelConfig: '2', lang: 'en' }) };
+      initData: Buffer.from(init ?? headers[track.media]).toString('base64'),
+      ...(track.media === 'video' ? { codec: 'avc1.640028', width: 640, height: 360, bitrate: key === 'highVideo' ? 200000 : 100000 }
+        : { codec: 'mp4a.40.2', samplerate: 48000, channelConfig: '2', lang: 'en' }), ...metadata };
   }) }));
   const player = new MoqtPlayer({ url: 'https://mse-program-selection.invalid/live', namespace: mseMediaRefs.catalog.namespace,
     draftVersion: 18, catalogBootstrap: 'subscribe', autoQuality: false, reconnectAttempts: 0,
@@ -157,6 +174,7 @@ export async function mediaSelectionMseFixture(options: { finiteView?: boolean; 
     createMediaSource: () => source,
     createCmafAssembler: callbacks => {
       const index = assemblers.length;
+      if (index > 0) options.beforePreflight?.();
       const assembler = new CmafAssembler({ ...callbacks, onSegment(...args) {
         callbacks.onSegment(...args);
         const [media, bytes, trackName, group, , sourceKey] = args;
@@ -173,7 +191,7 @@ export async function mediaSelectionMseFixture(options: { finiteView?: boolean; 
   player.on('error', event => { errors.push(event.error); });
   player.on('selection_changed', event => { selections.push(event.selection); });
   function chunk(key: MseMediaKey, ptsUs: bigint, object = 0n, ctoUs = 0n) {
-    const media = mseMediaTracks[key].media, context = parseLocmafTrackContext(headers[media]), scale = BigInt(context.timescale);
+    const context = parseLocmafTrackContext(header(key)), scale = BigInt(context.timescale);
     if ((ptsUs - ctoUs) * scale % 1_000_000n !== 0n || ctoUs * scale % 1_000_000n !== 0n) throw new Error('Fixture needs exact timestamp ticks');
     return buildChunk({ trackId: context.trackId, bmdt: (ptsUs - ctoUs) * scale / 1_000_000n,
       samples: [{ duration: context.timescale / 50, size: 4, flags: SYNC_FLAGS, cto: Number(ctoUs * scale / 1_000_000n) }],

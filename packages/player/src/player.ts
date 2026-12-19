@@ -7017,7 +7017,9 @@ export class MoqtPlayer {
       if (!referenceTrack || this.usesMse(referenceTrack.packaging) !== mse) {
         throw new Error('Media adapter cannot map between different output clocks');
       }
-      if (!target.codec || target.codec !== running.codec || (role === 'video'
+      const canRetype = mse && source?.changeType;
+      if (!target.codec || !running.codec || (role === 'audio' || !canRetype) && target.codec !== running.codec
+          || !canRetype && (role === 'video'
           ? target.width !== running.width || target.height !== running.height
           : target.samplerate !== running.samplerate || target.channelConfig !== running.channelConfig)) {
         throw new Error(`Cannot prepare changed ${role} decoder metadata on this adapter`);
@@ -7289,36 +7291,46 @@ export class MoqtPlayer {
       await guard(this.issuePreparedMedia(txn, required.map(output => ({ track: output.target, mediaType: output.role })), txn.catalog,
         subscribeOptions, () => this.assertMediaSelection(txn), id => this.pendingAliasBinds.add(id)));
       this.validatePreparedMediaOutputs(txn);
+      // Check every restore path before touching either live buffer.
+      const changes = [];
       for (const output of required) {
         const track = output.target;
-        const running = this.catalogTrackFor(output.oldIdentity.name, output.oldIdentity.namespaceFields, output.role)!;
+        if (!this.usesMse(track.packaging)) continue;
+        const running = txn.catalog.tracks.find(candidate => candidate.role === output.role && candidate.name === output.oldIdentity.name
+          && sameNamespaceFields(trackNamespaceFields(candidate, this.config.namespace), output.oldIdentity.namespaceFields));
+        const previousCodec = output.role === 'video' ? this.currentVideoCodec ?? running?.codec ?? '' : running?.codec ?? '';
         const init = this.preparedInitBytes(txn.prep, track, txn.catalog);
-        if (this.usesMse(track.packaging) && init) {
-          const previousInit = this.runningInitBytes(output.role);
-          if (previousInit === undefined) throw new Error(`Cannot replace ${output.role} without its running initialization`);
-          if (!bytesEqual(previousInit, init)) {
-            if (txn.selection) throw new Error('MSE media preparation requires the running initialization');
-            const source = txn.source;
-            if (!source?.changeType) throw new Error(`Media source cannot reconfigure the ${output.role} initialization`);
-            const offset = source.getTimestampOffset?.(output.role);
-            this.assertMediaSelection(txn);
-            const mutation = (async () => {
-              try {
-                await this.applyMediaRetype(txn, { source, mediaType: output.role, codec: track.codec!, next: init,
-                  previousCodec: running.codec ?? '', previous: previousInit, offset });
-                this.assertMediaSelection(txn);
-                txn.prep.reconfigured.set(output.role, init);
-              } catch (error) { await this.restorePendingRetypes(txn); throw error; }
-            })();
-            txn.mutation = mutation;
-            void mutation.finally(() => {
-              if (txn.mutation === mutation) delete txn.mutation;
-              if (this.mediaSelection === txn && txn.aborted && !this.pendingRetypes.size) this.mediaSelection = null;
-              this.processPendingGoaway();
-            }).catch(() => {});
-            await guard(mutation);
-          }
+        const previous = this.runningInitBytes(output.role);
+        if (!init) throw new Error(`Missing target ${output.role} initialization`);
+        if (!previous) throw new Error(`Cannot replace ${output.role} without its running initialization`);
+        if (bytesEqual(previous, init) && codecsCompatible(previousCodec, track.codec ?? '')) continue;
+        const source = txn.source;
+        if (!source?.changeType || !previousCodec) throw new Error(`Media source cannot reconfigure the ${output.role} initialization`);
+        const offset = output.mse?.targetOffset ?? source.getTimestampOffset?.(output.role);
+        changes.push({ source, mediaType: output.role, codec: track.codec!, next: init, previousCodec, previous, offset });
+      }
+      if (changes.length) {
+        if (txn.selection) {
+          const outputs = required.filter(output => output.mse).map(output => this.prepareMseOutput(txn, output, false));
+          preflightMseOutputs(this.config.createCmafAssembler!, this.cmafAssembler!, outputs, () => this.validatePreparedMediaOutputs(txn));
         }
+        const mutation = (async () => {
+          try {
+            for (const change of changes) {
+              this.validatePreparedMediaOutputs(txn);
+              await this.applyMediaRetype(txn, change);
+              this.validatePreparedMediaOutputs(txn);
+              txn.prep.reconfigured.set(change.mediaType, change.next);
+            }
+          } catch (error) { await this.restorePendingRetypes(txn); throw error; }
+        })();
+        txn.mutation = mutation;
+        void mutation.finally(() => {
+          if (txn.mutation === mutation) delete txn.mutation;
+          if (txn.aborted) this.releaseMediaSelection(txn);
+          this.processPendingGoaway();
+        }).catch(() => {});
+        await guard(mutation);
       }
       this.validatePreparedMediaOutputs(txn);
       if (txn.selection) this.adoptPreparedOutputs(txn);
@@ -7336,7 +7348,7 @@ export class MoqtPlayer {
       throw cause;
     } finally {
       clearTimeout(timer);
-      if (this.mediaSelection === txn) this.mediaSelection = null;
+      this.releaseMediaSelection(txn);
       if (!txn.committed) this.releasePreparedMediaRequests(txn);
       for (const output of txn.outputs.values()) {
         for (const item of output.staged.splice(0)) this.discardMediaInput(item.input, 'route retired');
@@ -7628,9 +7640,14 @@ export class MoqtPlayer {
     for (const output of txn.outputs.values()) {
       for (const item of output.staged.splice(0)) this.discardMediaInput(item.input, 'route retired');
     }
-    if (this.mediaSelection === txn && !txn.mutation && ![...this.pendingRetypes.values()].some(record => record.owner === txn)) {
-      this.mediaSelection = null;
-    }
+    this.releaseMediaSelection(txn);
+  }
+
+  private releaseMediaSelection(txn: MediaSelectionTxn): void {
+    if (this.mediaSelection !== txn) return;
+    // Cancellation can reject the caller while changeType or its undo still owns the live buffers.
+    if (!txn.committed && (txn.mutation || [...this.pendingRetypes.values()].some(record => record.owner === txn))) return;
+    this.mediaSelection = null;
   }
 
   private prepareDecoderConfiguration(owner: object, mediaType: 'video' | 'audio', requested: Uint8Array): PreparedDecoderConfiguration | null {
@@ -7697,40 +7714,50 @@ export class MoqtPlayer {
     if (audioLanguage !== undefined) this.runtimeAudioLanguage = audioLanguage;
   }
 
+  private prepareMseOutput(txn: MediaSelectionTxn, output: PreparedMediaOutput, adopting: boolean): PreparedMseOutput {
+    const init = this.preparedInitBytes(txn.prep, output.target, txn.catalog);
+    if (!init) throw new Error('Missing prepared MSE initialization');
+    if (adopting) {
+      const installed = txn.prep.reconfigured.get(output.role) ?? this.runningInitBytes(output.role);
+      if (!installed || !bytesEqual(init, installed)) throw new Error('MSE media preparation requires the running initialization');
+    }
+    // Until adoption, new arrivals still use the checked prefix in arrival order.
+    const staged = adopting ? output.staged : output.staged.slice();
+    // Order only one source at a time. Group numbers do not align outputs.
+    staged.sort((a, b) => {
+      const ag = BigInt(a.obj.groupId), bg = BigInt(b.obj.groupId);
+      if (ag !== bg) return ag < bg ? -1 : 1;
+      const ao = BigInt(a.obj.objectId), bo = BigInt(b.obj.objectId);
+      return ao === bo ? 0 : ao < bo ? -1 : 1;
+    });
+    const start = output.evidence.firstUsableLocation;
+    if (!start) throw new Error('Prepared MSE output has no access-point Location');
+    // LOCMAF may need earlier objects in this group for its format state.
+    // Retain those only for decoder priming; CMAF has no such dependency.
+    const keep = staged.findIndex(item => BigInt(item.obj.groupId) > start.groupId
+      || BigInt(item.obj.groupId) === start.groupId
+        && (output.target.packaging === 'locmaf' || BigInt(item.obj.objectId) >= start.objectId));
+    if (keep < 0) throw new Error('Prepared MSE access point was not retained');
+    const discarded = staged.splice(0, keep);
+    if (adopting) for (const item of discarded) this.discardMediaInput(item.input, 'awaiting keyframe');
+    this.validatePreparedMediaOutputs(txn);
+    const packaging = output.target.packaging;
+    if (packaging !== 'cmaf' && packaging !== 'locmaf') throw new Error('Unsupported MSE object packaging');
+    return { role: output.role, trackName: output.target.name, sourceKey: output.mse!.sourceKey, packaging, init, locmaf: locmafOptions(output.target),
+      anchor: output.mse!.anchor, objects: staged.map(item => item.obj), startLocation: start };
+  }
+
   private adoptPreparedOutputs(txn: MediaSelectionTxn): void {
     this.validatePreparedMediaOutputs(txn);
     const chosen = txn.selection!;
     const configurations = new Map<'video' | 'audio', Uint8Array>();
     const mseOutputs: PreparedMseOutput[] = [];
-    // All outputs must be usable before ANY native reset/configure. A changed
-    // video description is refused here, while both old outputs still run.
+    // Repeat assembly on the final inputs, including arrivals during reconfiguration.
     for (const output of txn.outputs.values()) {
       const first = output.staged.find(item => item.sourceTimeUs !== undefined);
       if (!first) throw new Error(`Target ${output.role} lost its usable input`);
       if (output.mse) {
-        const init = this.preparedInitBytes(txn.prep, output.target, txn.catalog), running = this.runningInitBytes(output.role);
-        if (!init || !running || !bytesEqual(init, running)) throw new Error('MSE media preparation requires the running initialization');
-        // Order only one source at a time. Group numbers do not align outputs.
-        output.staged.sort((a, b) => {
-          const ag = BigInt(a.obj.groupId), bg = BigInt(b.obj.groupId);
-          if (ag !== bg) return ag < bg ? -1 : 1;
-          const ao = BigInt(a.obj.objectId), bo = BigInt(b.obj.objectId);
-          return ao === bo ? 0 : ao < bo ? -1 : 1;
-        });
-        const start = output.evidence.firstUsableLocation;
-        if (!start) throw new Error('Prepared MSE output has no access-point Location');
-        // LOCMAF may need earlier objects in this group for its format state.
-        // Retain those only for decoder priming; CMAF has no such dependency.
-        const keep = output.staged.findIndex(item => BigInt(item.obj.groupId) > start.groupId
-          || BigInt(item.obj.groupId) === start.groupId
-            && (output.target.packaging === 'locmaf' || BigInt(item.obj.objectId) >= start.objectId));
-        if (keep < 0) throw new Error('Prepared MSE access point was not retained');
-        for (const item of output.staged.splice(0, keep)) this.discardMediaInput(item.input, 'awaiting keyframe');
-        this.validatePreparedMediaOutputs(txn);
-        const packaging = output.target.packaging;
-        if (packaging !== 'cmaf' && packaging !== 'locmaf') throw new Error('Unsupported MSE object packaging');
-        mseOutputs.push({ role: output.role, trackName: output.target.name, sourceKey: output.mse.sourceKey, packaging, init, locmaf: locmafOptions(output.target),
-          anchor: output.mse.anchor, objects: output.staged.map(item => item.obj), startLocation: start });
+        mseOutputs.push(this.prepareMseOutput(txn, output, true));
         continue;
       }
       const config = output.role === 'video' ? first.headers?.videoConfig ?? output.init ?? new Uint8Array()
@@ -7791,6 +7818,12 @@ export class MoqtPlayer {
           assertAdopted(); assembler.setPresentationPlacement!(output.role, output.mse.anchor);
           assertAdopted();
           this.initSegmentByTrack.set(this.initKey(output.target, output.target.initTrack ?? output.target.name), init.slice());
+          if (txn.prep.reconfigured.has(output.role) && this.pendingRetypes.get(output.role)?.owner === txn) {
+            this.installedCmafInit.set(output.role, { source: txn.source!, bytes: init.slice() });
+            if (output.role === 'video') this.currentVideoCodec = output.target.codec!;
+            this.pendingRetypes.delete(output.role);
+            this.retypingMedia.delete(output.role);
+          }
           if (output.role === 'video') {
             this.videoPresentationOffsetUs = output.timing.presentationOffsetUs;
             this.videoTimingMapped = true; this.videoTimingSource = undefined;

@@ -1,5 +1,9 @@
 /** Real request streams and CMAF assembly; observable append calls are not native MSE playback. */
 import { expect, it, vi } from 'vitest';
+import { LocmafEncoder, LocmafGroupState, parseLocmafTrackContext, serializeLocmafObject } from '@openmoq/locmaf';
+import { inspectChunk } from '../../locmaf/test-support/inspect.js';
+import { buildInit } from '../../locmaf/test-support/cmaf.js';
+import { gate } from '../test-support/audio-selection.js';
 import { flush } from '../../webtransport/src/testkit/loopback.js';
 import { boxSize } from '../../browser/src/mp4-box.js';
 import type { MediaSelectionOptions } from './index.js';
@@ -93,6 +97,26 @@ it.each(['view', 'program', 'explicit NextGroupStart'] as const)('waits for a de
     expect(f.player.selection.video).toEqual(identity(mseMediaRefs[target]));
     expect(f.player.selection.audio).toEqual(identity(program ? mseMediaRefs.nextAudio : mseMediaRefs.oldAudio));
     expect(f.appendCalls.filter(a => a.marker === (program ? 31 : 51))).toHaveLength(1);
+  } finally { await f.destroy(); vi.useRealTimers(); }
+});
+
+it('keeps the three-second staging limit for selectMedia changing only audio', async () => {
+  const f = await mediaSelectionMseFixture({ timeoutMs: 60_000, tracks: { nextAudio: { renderGroup: 1, altGroup: 21 } } });
+  vi.useFakeTimers();
+  try {
+    const current = await reference(f);
+    const selecting = f.player.selectMedia({ audioTrack: mseMediaRefs.nextAudio }, { timeline: {
+      kind: 'reference-map', referenceToken: current.token, audio: { sourceTimeUs: 900_000_000n, referenceTimeUs: 1_000_000_000n } } });
+    const state = watch(selecting);
+    await flush(512);
+    expect(state.status, String(state.error)).toBe('pending');
+    await f.accept('nextAudio');
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(state.status).toBe('pending');
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(selecting).rejects.toThrow('Media selection timed out');
+    expect(f.wire.stopped).toContain(f.wire.request(mseMediaRefs.nextAudio).id);
+    oldIsOwned(f);
   } finally { await f.destroy(); vi.useRealTimers(); }
 });
 
@@ -289,5 +313,271 @@ it.each(['native offset', 'assembler placement'] as const)('invalidates captured
     if (invalidation === 'native offset') expect(f.source.getTimestampOffset?.('audio')).toBe(0.25);
     else expect(f.runningAssembler.capturePresentationPlacement('audio')?.token).not.toBe(placement?.token);
     expect(f.errors.some(error => error.severity === 'fatal')).toBe(false);
+  } finally { await f.destroy(); }
+});
+
+const videoInit = buildInit({ trackId: 12, timescale: 60000, handler: 'vide', trex: { duration: 1200 } });
+const audioInit = buildInit({ trackId: 22, timescale: 44100, handler: 'soun', trex: { duration: 882 } });
+const ownView = { viewVideo: { init: videoInit } };
+const ownProgram = { nextVideo: { init: videoInit }, nextAudio: { init: audioInit } };
+const level = 'avc1.64001f', original = 'avc1.640028', audioCodec = 'mp4a.40.2';
+const larger = { init: videoInit, codec: level, width: 1280, height: 720 };
+const changes = (f: Fixture) => f.sourceMutations.filter(e => e.kind === 'changeType').map(e => [e.media, e.codec, e.init]);
+const order = (f: Fixture) => f.sourceMutations.map(e => e.kind);
+const view = { videoAltGroup: 12 };
+function offsets(f: Fixture) {
+  for (const role of ['video', 'audio'] as const) f.source.setTimestampOffset!(role, 0.25);
+}
+async function startView(f: Fixture, signal?: AbortSignal) {
+  offsets(f);
+  const current = await reference(f), before = f.player.selection;
+  const selecting = f.player.selectMedia(view, { ...(signal && { signal }), timeline: {
+    kind: 'reference-map', referenceToken: current.token, video: { sourceTimeUs: 90_000_000n, referenceTimeUs: 1_000_000_000n } } });
+  const state = watch(selecting);
+  await flush(512); expect(state.status, String(state.error)).toBe('pending');
+  await f.accept('viewVideo');
+  oldPhysicalStateRetained(f);
+  await f.send('viewVideo', 90_080_000n, 0n, 40_000n);
+  return { selecting, state, before, current };
+}
+async function stageProgram(f: Fixture) {
+  offsets(f);
+  const operation = await beginProgram(f);
+  await f.accept('nextVideo'); await f.accept('nextAudio');
+  await f.send('nextVideo', 90_080_000n);
+  expect(operation.state.status).toBe('pending'); oldPhysicalStateRetained(f); noTargetAppend(f);
+  await f.send('nextAudio', 900_080_000n);
+  return operation;
+}
+async function recovered(f: Fixture, before: Fixture['player']['selection'], program = false) {
+  expect(f.player.selection).toEqual(before);
+  for (const ref of program ? [mseMediaRefs.nextVideo, mseMediaRefs.nextAudio] : [mseMediaRefs.viewVideo]) {
+    expect(f.wire.stopped).toContain(f.wire.request(ref).id);
+  }
+  expect(f.installed.get('video')).toEqual(f.headers.video);
+  expect(f.installed.get('audio')).toEqual(f.headers.audio);
+  expect(f.timestampOffsets).toEqual(new Map([['video', 0.25], ['audio', 0.25]]));
+  await oldStillSubmits(f);
+  noTargetAppend(f); expect(f.errors.filter(e => e.severity === 'fatal')).toEqual([]);
+}
+async function successor(f: Fixture, token: object) {
+  const selecting = f.player.selectMedia(nextProgram, maps(token)), state = watch(selecting);
+  await flush(512); expect(state.status, String(state.error)).toBe('pending');
+  await f.accept('nextVideo'); await f.accept('nextAudio');
+  await f.send('nextVideo', 90_120_000n); await f.send('nextAudio', 900_120_000n);
+  await selecting;
+  expect(f.player.selection.video).toEqual(identity(mseMediaRefs.nextVideo));
+  expect(f.sourceAppends.find(a => a.marker === 31)?.init).toEqual(f.headers.video);
+}
+
+it('changes the video initialization and LOCMAF version from 0.3 to 0.4 together', async () => {
+  const f = await mediaSelectionMseFixture({ packaging: 'locmaf', tracks: {
+    oldVideo: { packagingMetadata: 'version=0.3' }, viewVideo: { ...larger, packagingMetadata: 'version=0.4' },
+  } });
+  try {
+    offsets(f);
+    const { selecting } = await beginView(f);
+    await f.accept('viewVideo');
+    // A raw-box passthrough would hide a decoder still using the old version.
+    const chunk = f.chunk('viewVideo', 700_080_000n);
+    const encoded = new LocmafEncoder({ version: '0.4' }).encode(chunk, new LocmafGroupState(), parseLocmafTrackContext(videoInit), false, 0n);
+    expect(encoded.kind).toBe('moof');
+    await f.wire.send(mseMediaRefs.viewVideo, serializeLocmafObject(encoded), mseMediaTracks.viewVideo.group, 0n);
+    await selecting;
+    expect(changes(f)).toEqual([['video', level, videoInit]]);
+    const appended = f.sourceAppends.at(-1)!;
+    expect(appended).toMatchObject({ marker: 51, init: videoInit, presentationTimeUs: 80000n });
+    expect(inspectChunk(appended.bytes).mfhdSequence).toBe(1);
+  } finally { await f.destroy(); }
+});
+
+it.each([
+  ['own init', 'cmaf', ownView.viewVideo, original],
+  ['changed level and size', 'cmaf', larger, level],
+  ['changed level and size', 'locmaf', larger, level],
+  ['synthetic codec-only policy', 'cmaf', { codec: level }, level],
+  ['synthetic size-only policy', 'cmaf', { width: 1280, height: 720 }, null],
+  ['unchanged init and codec', 'cmaf', {}, null],
+] as const)('adopts a mapped view with %s on %s', async (_, packaging, track, codec) => {
+  const f = await mediaSelectionMseFixture({ packaging, tracks: { viewVideo: track } });
+  try {
+    const { selecting, before } = await startView(f);
+    await selecting;
+    const init = 'init' in track ? track.init : f.headers.video;
+    expect(changes(f)).toEqual(codec ? [['video', codec, init]] : []);
+    expect(order(f).slice(order(f).indexOf(codec ? 'changeType' : 'holdQueuedAppends')).filter(k => k !== 'clearTimeline'))
+      .toEqual([...(codec ? ['changeType', 'completed', 'setTimestampOffset'] : []), 'holdQueuedAppends', 'discardQueuedAppends', 'appendChunk']);
+    expect(f.sourceAppends.at(-1)).toMatchObject({ marker: 51, init, presentationTimeUs: 80000n, timestampOffset: 0.25 });
+    expect(f.player.selection.video).toEqual(identity(mseMediaRefs.viewVideo)); expect(f.player.selection.audio).toEqual(before.audio);
+    expect(f.wire.stopped).toContain(f.wire.request(mseMediaRefs.oldVideo).id);
+    expect(f.wire.stopped).not.toContain(f.wire.request(mseMediaRefs.oldAudio).id);
+    await f.send('oldAudio', 1_000_100_000n, 2n); await f.send('viewVideo', 90_100_000n, 1n);
+    expect(f.sourceAppends.slice(-2).map(a => [a.marker, a.presentationTimeUs])).toEqual([[21, 100000n], [51, 100000n]]);
+    expect(f.errors).toEqual([]);
+  } finally { await f.destroy(); }
+});
+
+it.each([false, true])('installs both mapped program headers in order with changed audio metadata %s', async changed => {
+  const nextAudio = changed ? { init: audioInit, samplerate: 44100, channelConfig: '1' } : ownProgram.nextAudio;
+  const f = await mediaSelectionMseFixture({ tracks: { ...ownProgram, nextAudio } });
+  try {
+    await (await stageProgram(f)).selecting;
+    expect(changes(f)).toEqual([['video', original, videoInit], ['audio', audioCodec, audioInit]]);
+    expect(order(f).slice(order(f).indexOf('changeType'), order(f).indexOf('holdQueuedAppends')))
+      .toEqual(['changeType', 'completed', 'setTimestampOffset', 'changeType', 'completed', 'setTimestampOffset']);
+    expect(f.sourceAppends.slice(-2).map(a => [a.marker, a.presentationTimeUs, a.init, a.timestampOffset]))
+      .toEqual([[31, 80000n, videoInit, 0.25], [41, 80000n, audioInit, 0.25]]);
+    expect(f.errors).toEqual([]);
+  } finally { await f.destroy(); }
+});
+
+it.each(['video', 'audio'] as const)('undoes a mutated %s rejection in reverse order', async role => {
+  const cause = new Error('rejected after installation');
+  let refused = false;
+  const f = await mediaSelectionMseFixture({ tracks: role === 'video' ? ownView : ownProgram,
+    async afterInstall(media) { if (media === role && !refused) { refused = true; throw cause; } } });
+  try {
+    const op = role === 'video' ? await startView(f) : await stageProgram(f);
+    await expect(op.selecting).rejects.toBe(cause);
+    expect(changes(f)).toEqual([['video', original, videoInit],
+      ...(role === 'audio' ? [['audio', audioCodec, audioInit], ['audio', audioCodec, f.headers.audio]] : []),
+      ['video', original, f.headers.video]]);
+    await recovered(f, op.before, role === 'audio');
+    if (role === 'video') await successor(f, op.current.token);
+  } finally { await f.destroy(); }
+});
+
+it('reinstalls the first header on a subsequent program switch', async () => {
+  const f = await mediaSelectionMseFixture({ tracks: ownView });
+  try {
+    await (await startView(f)).selecting;
+    expect(f.sourceAppends.at(-1)?.init).toEqual(videoInit);
+    await f.send('oldAudio', 1_000_100_000n, 2n);
+    await successor(f, f.player.mediaTimelineReference!.token);
+    expect(changes(f)).toEqual([['video', original, videoInit], ['video', original, f.headers.video]]);
+  } finally { await f.destroy(); }
+});
+
+it('restores the chosen start member after a rejected rendition retype in the new view', async () => {
+  let calls = 0;
+  const f = await mediaSelectionMseFixture({ config: { startLevel: 'lowest' }, tracks: { viewVideo: larger, highVideo: {} },
+    async afterInstall() { if (++calls === 2) throw new Error('rendition rejected'); } });
+  try {
+    await (await startView(f)).selecting;
+    const before = f.player.selection;
+    expect(before.video).toEqual(identity(mseMediaRefs.viewVideo));
+    await f.player.selectVideoTrack(mseMediaRefs.highVideo);
+    await f.accept('highVideo'); await f.send('highVideo', 90_100_000n);
+    expect(changes(f)).toEqual([['video', level, videoInit], ['video', original, f.headers.video], ['video', level, videoInit]]);
+    expect(f.player.selection).toEqual(before);
+    expect(f.wire.stopped).toContain(f.wire.request(mseMediaRefs.highVideo).id);
+    expect(f.appendCalls.some(a => a.marker === 52)).toBe(false);
+    await f.send('viewVideo', 90_120_000n, 1n);
+    expect(f.sourceAppends.at(-1)).toMatchObject({ marker: 51, init: videoInit, timestampOffset: 0.25, presentationTimeUs: 120000n });
+    expect(f.errors.filter(e => e.severity === 'fatal')).toEqual([]);
+  } finally { await f.destroy(); }
+});
+
+it.each(['install', 'restore', 'released'] as const)('checks gap recovery ownership during %s after an interrupted view change', async phase => {
+  const held = gate(), undo = gate(), controller = new AbortController();
+  let calls = 0;
+  const f = await mediaSelectionMseFixture({ tracks: ownView, afterInstall: () => ++calls === 1 ? held.promise : undo.promise });
+  const recover = vi.fn(() => true);
+  f.source.tryRecoverBufferedGap = recover;
+  vi.useFakeTimers();
+  try {
+    const op = await startView(f, controller.signal);
+    expect(calls).toBe(1);
+    if (phase === 'restore') await vi.advanceTimersByTimeAsync(100);
+    else controller.abort();
+    await expect(op.selecting).rejects.toThrow(phase === 'restore' ? /timed out/ : /cancel/i);
+    if (phase !== 'install') {
+      held.resolve(); await flush(512);
+      expect(calls).toBe(2);
+    }
+    if (phase === 'released') {
+      undo.resolve(); await flush(512);
+      await recovered(f, op.before);
+    }
+    // An excluded gap is terminal, so probe each phase on a fresh player.
+    f.source.onError?.(Object.assign(new Error('gap'), { name: 'MediaGapUnrecoverableError' }));
+    expect(recover).toHaveBeenCalledTimes(phase === 'released' ? 1 : 0);
+    expect(f.errors.filter(error => error.severity === 'fatal')).toHaveLength(phase === 'released' ? 0 : 1);
+  } finally {
+    held.resolve(); undo.resolve(); await flush(512); vi.useRealTimers(); await f.destroy();
+  }
+});
+
+it.each([false, true])('fences old video through a held installation with cancellation %s', async cancel => {
+  const held = gate(), controller = new AbortController();
+  const f = await mediaSelectionMseFixture({ tracks: ownView, afterInstall: () => held.promise });
+  try {
+    const op = await startView(f, controller.signal);
+    expect(op.state.status, String(op.state.error)).toBe('pending');
+    expect(f.installed.get('video')).toEqual(videoInit); expect(order(f).at(-1)).toBe('changeType');
+    if (cancel) {
+      controller.abort(); await expect(op.selecting).rejects.toThrow(/cancel/i);
+      await expect(f.player.selectMedia(nextProgram, maps(op.current.token))).rejects.toThrow(/busy/);
+      held.resolve(); await flush(512);
+      expect(changes(f)).toEqual([['video', original, videoInit], ['video', original, f.headers.video]]);
+      await recovered(f, op.before); await successor(f, op.current.token);
+    } else {
+      const count = f.appendCalls.length, emitted = f.segments.length;
+      await f.sendOld(1_000_060_000n, 2n);
+      expect(f.segments.slice(emitted)).toContainEqual(expect.objectContaining({ assembler: 0, sourceKey: sourceKey(mseMediaRefs.oldVideo) }));
+      await f.send('viewVideo', 90_100_000n, 1n);
+      expect(f.appendCalls.slice(count).map(a => a.marker)).toEqual([21]);
+      held.resolve(); await op.selecting;
+      expect(f.appendCalls.slice(count + 1).map(a => [a.marker, a.presentationTimeUs])).toEqual([[51, 80000n], [51, 100000n]]);
+    }
+  } finally { held.resolve(); await f.destroy(); }
+});
+
+it('restores the old view on queue refusal after reconfiguration', async () => {
+  const f = await mediaSelectionMseFixture({ tracks: ownView });
+  try {
+    f.source.holdQueuedAppends = () => { throw new Error('queue refused'); };
+    const op = await startView(f);
+    await expect(op.selecting).rejects.toThrow('queue refused');
+    expect(changes(f)).toEqual([['video', original, videoInit], ['video', original, f.headers.video]]);
+    await recovered(f, op.before);
+  } finally { await f.destroy(); }
+});
+
+it.each(['missing audio', 'isolated factory'])('checks every output before mutation on %s failure', async failure => {
+  const f = await mediaSelectionMseFixture({ tracks: ownProgram, beforePreflight() {
+    if (failure === 'isolated factory') throw new Error('isolated factory refused');
+  } });
+  try {
+    if (failure === 'missing audio') {
+      // Hide all sources of running audio evidence without retiring its live subscription.
+      const player = f.player as unknown as { runningInitBytes(role: 'video' | 'audio'): Uint8Array | undefined };
+      const running = player.runningInitBytes.bind(player);
+      vi.spyOn(player, 'runningInitBytes').mockImplementation(role => role === 'audio' ? undefined : running(role));
+    }
+    const op = await stageProgram(f);
+    await expect(op.selecting).rejects.toThrow(failure === 'missing audio'
+      ? 'Cannot replace audio without its running initialization' : 'isolated factory refused');
+    expect(changes(f)).toEqual([]); await recovered(f, op.before, true);
+  } finally { await f.destroy(); }
+});
+
+it.each(['changed audio codec', 'unsupported size', 'unsupported init'])('refuses %s without touching live media', async scenario => {
+  const f = await mediaSelectionMseFixture({ tracks: { ...ownView, nextAudio: { codec: 'opus' },
+    ...(scenario === 'unsupported size' && { viewVideo: larger }) } });
+  try {
+    if (scenario !== 'changed audio codec') delete f.source.changeType;
+    if (scenario === 'unsupported init') {
+      const op = await startView(f);
+      await expect(op.selecting).rejects.toThrow(/initialization/);
+      await recovered(f, op.before);
+    } else {
+      const current = await reference(f), before = f.player.selection;
+      await expect(f.player.selectMedia(scenario === 'unsupported size' ? view : nextProgram, maps(current.token)))
+        .rejects.toThrow(/decoder metadata/);
+      expect(f.wire.requests).toHaveLength(3); expect(f.player.selection).toEqual(before);
+      await oldStillSubmits(f); noTargetAppend(f); expect(f.errors).toEqual([]);
+    }
+    expect(changes(f)).toEqual([]);
   } finally { await f.destroy(); }
 });
