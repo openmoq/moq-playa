@@ -6,9 +6,10 @@
 // requests, real object cells, the metrics the adapter reports, and records and
 // downloads a `.moqtrace` that is read back from disk.
 //
-// Arms (default all three): `cmaf` (CMAF over MSE into <video>), `locmaf-mse`
+// Player arms: `cmaf` (CMAF over MSE into <video>), `locmaf-mse`
 // (LOCMAF objects, MSE decoding into <video>) and `loc` (LOC-04, media timing,
 // the genuine WebCodecs/canvas frame path; no media element is observed).
+// The final publisher arm observes the actual broadcast page across Camera, Stop and restart.
 // `--production` runs ONE minified production-built CMAF arm instead
 // (`vite build` of the same page, `exposure: 'production'`), so source
 // regressions and production bundling failures stay attributable.
@@ -55,7 +56,7 @@ const { chromium } = createRequire(join(repoRoot, 'package.json'))('playwright')
 const pause = ms => new Promise(r => setTimeout(r, ms));
 const argOf = name => process.argv.find(a => a.startsWith(`--${name}=`))?.slice(name.length + 3) ?? null;
 const production = process.argv.includes('--production');
-const arms = production ? ['cmaf-production'] : (argOf('arms') ?? 'cmaf,locmaf-mse,loc').split(',');
+const arms = production ? ['cmaf-production'] : (argOf('arms') ?? 'cmaf,locmaf-mse,loc,publisher').split(',');
 const browserExecutable = process.env.PLAYA_DEVTOOLS_LIVE_BROWSER ?? null;
 
 const artifact = await mkdtemp(join(tmpdir(), production ? 'playa-devtools-live-prod-' : 'playa-devtools-live-'));
@@ -101,6 +102,9 @@ async function backendFingerprint() {
   for (const name of (await readdir(join(repoRoot, 'packages'))).sort()) await walk(join(repoRoot, 'packages', name, 'src'), source);
   await walk(join(repoRoot, 'examples/node-relay/src'), source); await walk(join(repoRoot, 'examples/node-relay/scripts'), source);
   await walk(join(repoRoot, 'examples/node-publisher/src'), source);
+  await walk(join(repoRoot, 'examples/broadcast'), source);
+  await walk(join(repoRoot, 'examples/shared'), source);
+  files.push(join(repoRoot, 'examples/broadcast/index.html'), join(here, 'broadcast-subscriber.ts'));
   for (const f of ['scripts/player-acceptance/fixture.mjs', 'examples/vite.config.ts', 'tools/devtools-extension/test/live-page/index.html', 'tools/devtools-extension/test/live-page/main.ts']) files.push(join(repoRoot, f));
   for (const f of files) { const rel = relative(repoRoot, f); hash.update(rel); try { hash.update(await readFile(f)); } catch { hash.update('<missing>'); } }
   return { files: files.length, sha256: hash.digest('hex') };
@@ -127,9 +131,11 @@ try {
   const pinHex = new X509Certificate(await readFile(certPath)).fingerprint256.replaceAll(':', '').toLowerCase();
   const { prepareFixture } = await import(join(repoRoot, 'scripts/player-acceptance/fixture.mjs'));
   const fixtures = {};
-  const cmafDir = argOf('fixture') ?? join(repoRoot, 'examples/node-publisher/fixtures/test-pattern');
-  try { await access(join(cmafDir, 'manifest.json')); fixtures.cmaf = { dir: cmafDir, namespace: JSON.parse(await readFile(join(cmafDir, 'manifest.json'), 'utf8')).namespace.join('/'), origin: 'prepared' }; }
-  catch { const dir = join(artifact, 'fixture-cmaf'); await prepareFixture(dir, 'live-gate', false, new AbortController().signal); fixtures.cmaf = { dir, namespace: 'live-gate', origin: 'generated (ffmpeg, aac)' }; }
+  if (arms.some(arm => arm !== 'publisher' && arm !== 'loc')) {
+    const cmafDir = argOf('fixture') ?? join(repoRoot, 'examples/node-publisher/fixtures/test-pattern');
+    try { await access(join(cmafDir, 'manifest.json')); fixtures.cmaf = { dir: cmafDir, namespace: JSON.parse(await readFile(join(cmafDir, 'manifest.json'), 'utf8')).namespace.join('/'), origin: 'prepared' }; }
+    catch { const dir = join(artifact, 'fixture-cmaf'); await prepareFixture(dir, 'live-gate', false, new AbortController().signal); fixtures.cmaf = { dir, namespace: 'live-gate', origin: 'generated (ffmpeg, aac)' }; }
+  }
   if (arms.includes('loc')) { const dir = join(artifact, 'fixture-loc'); await prepareFixture(dir, 'live-gate-loc', false, new AbortController().signal, false, 'opus'); fixtures.loc = { dir, namespace: 'live-gate-loc', origin: 'generated (ffmpeg, opus)' }; }
   report.fixtures = fixtures;
 
@@ -158,7 +164,8 @@ try {
   }
 
   ctx = await chromium.launchPersistentContext(join(artifact, 'profile'), { headless: false, ...(browserExecutable ? { executablePath: browserExecutable } : {}),
-    args: [`--disable-extensions-except=${ext}`, `--load-extension=${ext}`, '--auto-open-devtools-for-tabs', '--disable-background-networking', '--autoplay-policy=no-user-gesture-required', '--window-size=1440,1000'] });
+    args: [...(arms.includes('publisher') ? ['--use-fake-device-for-media-stream'] : []),
+      `--disable-extensions-except=${ext}`, `--load-extension=${ext}`, '--auto-open-devtools-for-tabs', '--disable-background-networking', '--autoplay-policy=no-user-gesture-required', '--window-size=1440,1000'] });
   report.browser = ctx.browser().version();
   const page = ctx.pages()[0] ?? await ctx.newPage();
   page.on('pageerror', e => noteError(`page: ${e.message}`));
@@ -229,8 +236,133 @@ try {
   const progress = () => page.evaluate(() => ({ state: window.live.state, error: window.live.error, t: window.live.currentTime(),
     presentation: window.live.presentation(), rvfc: window.live.rvfc(), stats: JSON.parse(JSON.stringify(window.live.stats())), canvasVisible: window.live.canvasVisible() }));
 
+  async function runPublisher(manualAttach) {
+    const ns = 'live-gate-publisher', codec = 'avc1.42001f';
+    const arm = report.arms.publisher = { runs: [], passed: false };
+    const subscriber = launch('subscriber', 'pnpm', ['--filter', '@moqt/example-node-relay', 'exec', 'tsx',
+      join(here, 'broadcast-subscriber.ts'), ns], { HOST: '127.0.0.1', PORT: '0', RELAY_CERT: certPath, RELAY_KEY: keyPath });
+    const relayUrl = (await waitForLine('subscriber', /listening on (https:\/\/127\.0\.0\.1:\d+\/moq)/))[1];
+    const url = new URL('/examples/broadcast/index.html', pageBase);
+    url.search = new URLSearchParams({ url: relayUrl, ns, hash: pinHex, v: '18', loc: '4', codec, keyframe: '15', devtools: 'development' });
+    await ctx.grantPermissions(['camera', 'microphone'], { origin: url.origin });
+    await evaluate(ps, 'window.__pageFrames.length = 0');
+    await page.route(new URL('/favicon.ico', url).href, route => route.fulfill({ status: 204 }));
+    await page.goto(url.href);
+    const supported = await page.evaluate(async codec => typeof VideoEncoder !== 'undefined' &&
+      (await VideoEncoder.isConfigSupported({ codec, width: 1280, height: 720, bitrate: 2000000, framerate: 30, latencyMode: 'realtime' })).supported, codec);
+    assert.ok(supported, 'publisher requires a browser with H.264 Baseline encoding (PLAYA_DEVTOOLS_LIVE_BROWSER)');
+    const visible = selector => evaluate(ps, `!!document.querySelector(${JSON.stringify(selector)})?.getClientRects().length`);
+    // Alone, discover before Camera. An uninstrumented page must still prove delivery before failing attachment.
+    if (!manualAttach) await until('initial publisher discovery or no bridge', async () => {
+      const h = await hostState();
+      return h?.outer.origin === url.origin && (h.core?.phase === 'discovered' || ['carrier-lost', 'not-attached'].includes(h.outer.stage));
+    }, 150);
+
+    for (const run of [1, 2]) {
+      await page.click('#start-camera');
+      const receipt = async name => (await waitForLine('subscriber', new RegExp(`received ${run} ${name} ([1-9][0-9]*) bytes`), 150))[0];
+      const evidence = { catalog: await receipt('catalog'), video: await receipt('video') };
+      arm.runs.push(evidence);
+      await page.waitForFunction(() => {
+        const stats = document.querySelector('#publish-stats').textContent;
+        return /Objects sent \(objects\): [1-9]/.test(stats) && /Payload sent \(bytes\): [1-9]/.test(stats);
+      }, null, { timeout: 10000 });
+
+      if (manualAttach && run === 1) {
+        await until('publisher origin ready', async () => {
+          const h = await hostState();
+          return h?.outer.stage === 'ready' && !h.outer.searching && h.outer.origin === url.origin;
+        });
+        await click('#btnDev');
+      } else if (run === 2 || (await hostState())?.core?.phase === 'discovered') {
+        assert.ok(await visible('#btnReconnect'), 'Reconnect must be visible after empty discovery');
+        await click('#btnReconnect');
+      }
+      const core = await until('attached publisher Connection after video receipt', async () => {
+        const h = await hostState();
+        return h?.outer.origin === url.origin && h.core?.phase === 'attached' && h.core.sources[0]?.label === 'Connection' ? h.core : null;
+      }, 100);
+      assert.equal(core.sources.length, 1);
+      const [source] = core.sources;
+      assert.equal(source.synthetic, false);
+      assert.equal(source.exposure, 'development');
+      assert.ok(['stats-report', 'session', 'requests'].every(c => source.capabilities.includes(c)));
+      assert.equal(core.target.sourceId, source.sourceId);
+      assert.equal(core.target.runId, source.runId);
+      if (run === 2) assert.notEqual(source.runId, arm.runs[0].runId);
+      evidence.runId = source.runId;
+      evidence.sourceId = source.sourceId;
+      assert.equal(await visible('#btnReconnect'), false);
+
+      const { session, video, samples } = await until('enriched publisher report with linked video codec and encoder', async () => {
+        const messages = await pageMessages();
+        const reports = messages.filter(m => m.target?.runId === source.runId && m.target.sourceId === source.sourceId)
+          .flatMap(m => m.kind === 'snapshot' ? m.facts : m.kind === 'batch' ? m.events : [])
+          .filter(o => o.fact.kind === 'stats_report').map(o => o.fact.entries);
+        const entries = reports.at(-1) ?? [];
+        const video = entries.find(e => e.type === 'moq-publication' && e.name === 'video' && e.initiatedBy === 'subscribe'
+          && e.namespace?.length === 1 && e.namespace[0] === ns && e.objectsSent > 0 && e.payloadBytesSent > 0);
+        const session = entries.find(e => e.type === 'moq-session' && e.state === 'established' && e.id === video?.sessionId);
+        if (!session || !entries.some(e => e.id === video.codecId && e.type === 'moq-codec' && e.codec === codec && e.mediaType === 'video' && e.packaging === 'loc')
+          || !entries.some(e => e.id === video.encoderId && e.type === 'video-encoder' && e.framesEncoded > 0)
+          || !entries.some(e => e.type === 'publish-queue' && e.kind === 'video')
+          || !entries.some(e => e.type === 'media-source' && e.kind === 'video')) return null;
+        const samples = reports.flat().filter(e => e.id === session.id).map(e => [e.timestamp, e.payloadBytesSent]);
+        return samples.some(([t, bytes]) => t < session.timestamp && bytes < session.payloadBytesSent) ? { session, video, samples } : null;
+      }, 150);
+      evidence.samples = samples;
+      const facts = await pageFacts();
+      assert.ok(facts.some(f => f.kind === 'stats_report'));
+      assert.ok(!JSON.stringify(facts).includes(pinHex), 'the certificate pin must never appear in publisher facts');
+      const rateName = 'session send bitrate · ' + session.id;
+      evidence.rate = await until('positive session send bitrate with window', async () => {
+        const sparks = (await pageVm()).sparks;
+        const rate = sparks.find(s => s.name === rateName);
+        return sparks.some(s => s.name === 'session payload bytes sent · ' + session.id) &&
+          parseFloat(rate?.now) > 0 && rate.definition.includes('ms window') ? rate.now : null;
+      }, 100);
+      const painted = await evaluate(ps, `({
+        tables: [...document.querySelectorAll('#statsReport .statsEntry')].map(section => ({
+          heading: section.querySelector('h4').textContent,
+          rows: [...section.querySelectorAll('tr')].map(row => [...row.cells].map(c => c.textContent))
+        })),
+        charts: [...document.querySelectorAll('#sparks .spark')].map(s => [s.querySelector('h4').textContent, s.querySelector('.now').textContent])
+      })`);
+      evidence.headings = painted.tables.map(t => t.heading);
+      for (const heading of ['moq-codec · ' + video.codecId, 'video-encoder · ' + video.encoderId,
+        'publish-queue · publisher-queue-video', 'media-source · publisher-source-video']) {
+        assert.ok(evidence.headings.includes(heading), `missing publisher heading ${heading}`);
+      }
+      const rows = entry => painted.tables.find(t => t.heading === entry.type + ' · ' + entry.id)?.rows;
+      for (const key of ['codecId', 'encoderId']) assert.ok(rows(video)?.some(([k, v]) => k === key && v === video[key]), key);
+      assert.ok(rows(session)?.some(([k, v, unit]) => k === 'payloadBytesSent' && Number(v) > 0 && unit === 'bytes'));
+      for (const name of [rateName, 'session payload bytes sent · ' + session.id]) assert.ok(painted.charts.some(([k, v]) => k === name && parseFloat(v) > 0), name);
+
+      await page.click('#stop');
+      await page.waitForSelector('#start-camera:enabled', { timeout: 10000 });
+      await until('empty withdrawal after Stop', async () => {
+        const c = (await hostState()).core;
+        return c?.phase === 'withdrawn' && c.target === null && c.sources.length === 0;
+      }, 100);
+      assert.equal(await visible('#pickerDot.live'), false);
+      assert.equal(await visible('#emptyState'), false);
+      assert.ok(await visible('#statsReport .statsEntry'));
+      assert.ok(await visible('#btnReconnect'), 'Reconnect must be visible alongside retained publisher stats');
+      assert.doesNotMatch(await evaluate(ps, "document.querySelector('#hostLine').textContent"), /pick a source/);
+      if (run === 1) {
+        await click('#btnProbe');
+        assert.equal(await visible('#btnReconnect'), false);
+        await click('#btnAttach');
+      }
+    }
+    assert.ok(subscriber.exitCode === null && subscriber.signalCode === null, 'subscriber exited prematurely');
+    arm.cleanup = [await stopChild(subscriber)];
+    arm.passed = arm.cleanup.every(c => c.gone !== false);
+  }
+
   let detachedByGate = false;   // set once an arm has pressed Detach: automatic attachment is then off for the origin
   for (const arm of arms) {
+    if (arm === 'publisher') { await runPublisher(detachedByGate); continue; }
     const canvas = arm === 'loc';
     const locmaf = arm === 'locmaf-mse';
     const fixture = canvas ? fixtures.loc : fixtures.cmaf;
@@ -661,7 +793,10 @@ try {
   report.completed = true;
 } catch (e) {
   report.fatal = String(e?.stack ?? e);
-  try { report.pageAtFailure = await ctx?.pages()?.[0]?.evaluate(() => window.live ? { state: window.live.state, error: window.live.error, t: window.live.currentTime(), codecs: window.live.codecs, events: window.live.events.slice(-10) } : null); } catch { /* page gone */ }
+  try { report.pageAtFailure = await ctx?.pages()?.[0]?.evaluate(() => window.live ? { state: window.live.state, error: window.live.error, t: window.live.currentTime(), codecs: window.live.codecs, events: window.live.events.slice(-10) } : {
+    status: document.querySelector('#status')?.textContent,
+    log: document.querySelector('#log')?.textContent?.split('\n').slice(-11).join('\n').slice(-2048).replace(/https?:\/\/\S+|[a-f0-9]{64}/gi, '[redacted]'),
+  }); } catch { /* page gone */ }
 } finally {
   await ctx?.close().catch(() => {});
   staticServer?.close();

@@ -124,7 +124,7 @@ jobs:
         run: pnpm --filter @moqt/example-node-relay exec node --input-type=module -e 'import { quicheLoaded } from "@fails-components/webtransport"; await quicheLoaded; console.log("WebTransport native backend loaded");'
       - name: Typecheck the live-player application page
         run: pnpm --filter playa-devtools-extension test:typecheck:live
-      - name: Typecheck the silent-track publisher fixture
+      - name: Typecheck the silent publisher and broadcast subscriber
         run: pnpm --filter playa-devtools-extension test:typecheck:negatives
       - name: Verify frontend readiness deadlines
         run: pnpm --filter playa-devtools-extension test:readiness
@@ -191,7 +191,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg unzip
-      - name: Observe live player playback and recording
+      - name: Observe live player playback, recording and browser publishing
         env:
           TMPDIR: ${{ runner.temp }}/playa-devtools
         run: xvfb-run -a pnpm --filter playa-devtools-extension test:browser:live
