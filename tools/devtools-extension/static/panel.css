@@ -39,6 +39,7 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); c
 .segBtn.track { font: 500 12px var(--mono); padding: 4px 10px; min-width: 0; overflow-wrap: anywhere; }   /* an exact track label wraps; it is never clipped */
 .segBtn.track.on { background: #232a31; }
 .btn { font: 500 12px var(--sans); padding: 4px 12px; border: 1px solid var(--line2); border-radius: 5px; cursor: pointer; user-select: none; color: var(--text); display: inline-flex; align-items: center; gap: 6px; }
+#btnReconnect { align-self: flex-start; margin: 4px 14px; background: var(--bg); }
 .btn.muted { color: var(--dim); }
 .recDot { width: 8px; height: 8px; border-radius: 50%; background: oklch(0.7 0.15 25); }
 .recDot.on { border-radius: 2px; animation: blink 1s steps(1) infinite; }

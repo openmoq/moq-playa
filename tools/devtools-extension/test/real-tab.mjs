@@ -271,6 +271,7 @@ try {
   assert.equal(await evaluate(dtSession, 'window.__race.injections'), 1, 'exactly one automatic injection');
   assert.equal(await evaluate(ps, `document.getElementById('btnDev').textContent`), 'Detach');
   assert.deepEqual(await pageActive(), { player: null, second: null }, 'automatic discovery must not activate capture');
+  assert.equal(await evaluate(ps, "document.getElementById('btnReconnect').getClientRects().length"), 0, 'pickable sources hide Reconnect');
   step('automatic attach', { origin: auto.outer.origin, sources: auto.core.sources.map(s => s.sourceId), pickListShown: await evaluate(ps, `!document.getElementById('pickList').classList.contains('hidden')`) });
   // The user detaches: automatic attachment stays OFF for this origin until a manual Attach.
   await click('#btnDev');
@@ -282,6 +283,8 @@ try {
   // not a permission request) and the body does not claim a discovery that has not happened.
   const idleText = await evaluate(ps, `({ line: document.getElementById('hostLine').textContent, title: document.getElementById('emptyTitle').textContent, auto: window.__playaPanel.host.outer.auto, granted: window.__playaPanel.host.outer.granted, detached: window.__playaPanel.host.outer.detached })`);
   assert.equal(idleText.line, `detached · Attach attaches to ${originA} again`, JSON.stringify(idleText));
+  const help = await evaluate(ps, "document.getElementById('emptyBody').innerText");
+  for (const api of ['installPlayerDiagnostics', 'installConnectionDiagnostics', 'installDiagnosticBridge']) assert.ok(help.includes(api), help);
   assert.equal(idleText.title, 'Not attached to this page.');
   assert.deepEqual({ auto: idleText.auto, granted: idleText.granted, detached: idleText.detached }, { auto: false, granted: true, detached: true });
   step('ready', { origin: ready.outer.origin, autoSuppressedAfterDetach: true, ...idleText });

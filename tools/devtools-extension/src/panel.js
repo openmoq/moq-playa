@@ -157,8 +157,8 @@ function hostLabel() {
         case 'discovered': return { ...DETACH, live: false, line: `connected to the page · ${c.sources.length} source${c.sources.length === 1 ? '' : 's'} exposed · no lease${err}${historical}` };
         case 'attaching': return { ...DETACH, live: false, line: 'attaching to source…' };
         case 'attached': return { ...DETACH, live: true, line: `attached · ${c.target.sourceId} · ${c.target.attachmentId}${err}` };
-        // The page replaced or dropped its player: say so briefly; the registry's exact reason is the line's tooltip.
-        case 'withdrawn': return { ...DETACH, live: false, line: `source withdrawn by the page · pick a source below${historical}`, title: c.reason ?? '' };
+        // The page replaced or dropped its source: say so briefly; the registry's exact reason is the line's tooltip.
+        case 'withdrawn': return { ...DETACH, live: false, line: `source withdrawn by the page · ${c.sources.length ? 'pick a source below' : 'reconnect after starting a player or publisher'}${historical}`, title: c.reason ?? '' };
         case 'closed': return { ...RECONNECT, live: false, line: `carrier closed${reason}${historical}` };
         case 'lost': return { ...RECONNECT, live: false, line: `carrier lost${reason}${historical}` };
       }
@@ -257,6 +257,13 @@ function renderStats(entries) {
   });
   $('statsReport').replaceChildren(...(nodes.length ? nodes : [el('span', 'na', 'No stats report received.')]));
 }
+// A source registered after an empty discovery is only listed on a fresh hello.
+function canReconnect() {
+  const c = host?.core;
+  return mode === 'attach' && viewPort && host?.outer?.stage === 'carrier' && !host.outer.searching
+    && (c?.phase === 'discovered' || c?.phase === 'withdrawn') && c.sources.length === 0 && c.target === null;
+}
+
 function render() {
   // Keep applying and acknowledging observations while hidden; the next shown host state paints the latest VM.
   // Losing the owner must still clear the live indicator, since that port can no longer send a shown state.
@@ -284,6 +291,10 @@ function render() {
   $('btnDev').classList.toggle('disabled', !hostUi.enabled);
   $('hostLine').classList.toggle('hidden', !hostUi.line);
   if (hostUi.line) $('hostLine').textContent = hostUi.line;
+  $('btnReconnect').classList.toggle('hidden', !canReconnect());
+  $('btnReconnect').onclick = () => {
+    if (canReconnect()) viewPort.postMessage({ kind: 'reconnect', origin: host.outer.origin });
+  };
   $('hostLine').title = hostUi.title ?? '';
   // A healthy attached lease is routine: its line folds into the picker's tooltip (exact ids kept) so the pinned
   // chrome is the mockup's two rows; any other host state keeps its visible line.

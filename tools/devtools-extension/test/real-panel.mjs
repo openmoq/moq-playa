@@ -220,6 +220,7 @@ if (evidence.fatal === null) {
     if (!searching.disabled || searching.text !== 'Attaching…' || !searching.shown || searching.line !== 'looking for page origin…') {
       throw new Error(`origin search was not observed before measuring the grid: ${JSON.stringify(searching)}`);
     }
+    if (await evaluate(panelSession, "document.getElementById('btnReconnect').getClientRects().length")) throw new Error('Reconnect visible during origin search');
     const firstGridTop = searching.top;
     // Wait for origin discovery and its visible host line so it cannot shift the grid during a layout click.
     let hostState;
