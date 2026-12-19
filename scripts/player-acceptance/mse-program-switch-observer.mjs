@@ -1,4 +1,5 @@
 // @ts-check
+import { mseProgramReady } from './mse-program-frame.mjs';
 import { CmafAssembler } from '@openmoq/browser';
 import { readFirstSamplePresentationTime, readMdhdTimescale, readSegmentTimeRanges, readTrexDefaults } from '../../packages/browser/src/mp4-box.js';
 
@@ -137,7 +138,10 @@ export function observeMseProgramSwitch() {
       return assembler;
     },
     /** @param {Pick<import('../../packages/playa/src/player.js').Player, 'programs' | 'views' | 'mediaTimelineReference' | 'selectProgram' | 'selectView'>} player */
-    pageHooks(player) { return { mseProgramSnapshot: snapshot, armMseQueueRefusal() {
+    pageHooks(player) { return { mseProgramSnapshot: snapshot,
+    /** @type {import('./mse-program-switch-observer.mjs').MseProgramPageHooks['mseProgramReady']} */
+    mseProgramReady: (sample, request) => mseProgramReady(sample, segments, request),
+    armMseQueueRefusal() {
       if (disposed || sources !== 1 || refuseQueue || queues.some(record => record.kind === 'refused')) throw new Error('Queue refusal cannot be armed');
       refuseQueue = true;
     },

@@ -48,7 +48,17 @@ it.each([false, true])('binds actual raw/rebased bytes, native offset and only a
     expect(typeof call[4]).toBe('object');
     expect(sensor.snapshot().segments).toMatchObject([{ rawPtsTicks: '8100000', rebasedPtsTicks: '0', endTicks: '3750',
       timescale: 90000, sourceKey, offset: 3.75, state: 'submitted', completedAtMs: null }]);
+    const hooks = sensor.pageHooks(facade().player);
+    const request = { requestedAtMs: 0, frames: 0, width: 640, height: 360, hz: 440, target: sourceKey };
+    const ready = () => hooks.mseProgramReady({
+      outputKind: 'video', presentedFrames: 10, nativeFrameAtMs: performance.now(), wallMs: performance.now(),
+      nativeFrameWidth: 640, nativeFrameHeight: 360, videoWidth: 640, videoHeight: 360, presentedMediaTimeS: 3.76,
+      mediaTimeS: 3.76, pictureDigest: 'frame', pictureChange: 4, markerRgb: [], audioRms: 0.08, audioPeakHz: 440,
+      paused: false, seeking: false, visibility: 'visible', bufferedRanges: null,
+    }, request);
+    expect(ready()).toBe(false);
     for (const listener of f.listeners) void listener({ token: call[4]!, state: 'appended', reason: null });
+    expect(ready()).toBe(true);
     expect(sensor.snapshot().segments[0]!.state).toBe('appended');
     expect(sensor.snapshot().segments[0]!.completedAtMs).not.toBeNull();
     expect(sensor.snapshot().failures).toEqual([]);

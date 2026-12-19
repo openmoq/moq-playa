@@ -1,6 +1,7 @@
 /** Oracle controls only. No native MSE, video, PCM or Chrome qualification. */
 import { describe, expect, it } from 'vitest';
 import { assessMseProgramSwitch, mseProgramSwitchCases, prepareMseProgramSwitchVariant } from './mse-program-switch.mjs';
+import { mseProgramReady } from './mse-program-frame.mjs';
 import { prepareProgramSwitchVariant } from './program-switch.fixture.mjs';
 import type { ProgramSwitchVariant } from './program-switch.fixture.mjs';
 import type { MseProgramSwitchObservation, MseProgramSwitchPlan, MseProgramSnapshot, MseSelectionPoint } from './mse-program-switch.mjs';
@@ -59,6 +60,30 @@ function receipt(name: string, type: 'video' | 'audio', rawOrigin: number, wallM
     rebasedPtsTicks: String(wallMs), endTicks: String(wallMs + 500), timescale: 1000, offset,
     submittedAtMs: wallMs - 100, completedAtMs: wallMs - 50, state: 'appended', reason: null };
 }
+describe('native MSE scoring window readiness', () => {
+  const target = key('video-720');
+  const request = { requestedAtMs: 8000, frames: 120, hz: 440, target, width: 640, height: 360 };
+  const segment = receipt('video-720', 'video', 700000, 8750, 1); // [12.5, 13) with the native offset
+  const sample = { ...samples('view', true)[40]!, presentedMediaTimeS: 12.583333 };
+
+  it.each([12.083333, 12.333333, 13.041666])('waits outside target coverage at %s', presentedMediaTimeS => {
+    expect(mseProgramReady({ ...sample, presentedMediaTimeS }, [segment], request)).toBe(false);
+  });
+  it('requires a completed target video append by the frame callback', () => {
+    expect(mseProgramReady(sample, [segment], request)).toBe(true);
+    for (const change of [
+      { state: 'submitted' as const }, { completedAtMs: null }, { completedAtMs: sample.nativeFrameAtMs! + 1 },
+      { sourceKey: key('video-360') }, { mediaType: 'audio' as const }, { offset: null },
+    ]) expect(mseProgramReady(sample, [{ ...segment, ...change }], request), JSON.stringify(change)).toBe(false);
+  });
+  it('still requires the new program tone and allows refusal to continue on the old output', () => {
+    const program = { ...request, hz: 880 };
+    expect(mseProgramReady(sample, [segment], program)).toBe(false);
+    expect(mseProgramReady({ ...sample, audioPeakHz: 880 }, [segment], program)).toBe(true);
+    expect(mseProgramReady(sample, [], { ...request, target: null })).toBe(true);
+  });
+});
+
 function fixture(mode: 'program' | 'view' = 'program', outcome: 'adopt' | 'queue-refusal' = 'adopt') {
   const adopted = outcome === 'adopt', program = mode === 'program';
   const plan: MseProgramSwitchPlan = { mode, outcome, namespace, relayUrl, variant: structuredClone(variant),

@@ -1,4 +1,5 @@
 // @ts-check
+import { coversFrame, placement } from './mse-program-frame.mjs';
 import assert from 'node:assert/strict';
 import { assessAudioSwitchOutput } from './audio-switch.mjs';
 import { assessProgramSwitchSession } from './program-switch.mjs';
@@ -12,19 +13,6 @@ export const mseProgramSwitchCases = Object.freeze(['program', 'view'].flatMap(m
     mode: /** @type {'program' | 'view'} */ (mode), outcome: /** @type {'adopt' | 'queue-refusal'} */ (outcome),
   }))));
 
-/** @param {import('./mse-program-switch-observer.mjs').MseProgramSegment} segment */
-function placement(segment) {
-  if (segment.rawPtsTicks === null || segment.rebasedPtsTicks === null || segment.endTicks === null
-      || !Number.isSafeInteger(segment.timescale) || /** @type {number} */ (segment.timescale) <= 0
-      || !Number.isFinite(segment.offset)) return null;
-  try {
-    const scale = BigInt(/** @type {number} */ (segment.timescale));
-    const raw = BigInt(segment.rawPtsTicks), rebased = BigInt(segment.rebasedPtsTicks), end = BigInt(segment.endTicks);
-    if (raw < 0n || rebased < 0n || end <= rebased) return null;
-    return { raw, rebased, scale, startS: Number(rebased) / Number(scale) + /** @type {number} */ (segment.offset),
-      endS: Number(end) / Number(scale) + /** @type {number} */ (segment.offset) };
-  } catch { return null; }
-}
 /** @param {import('./program-switch-wire-observer.mjs').ProgramWireSnapshot | null} wire
  * @param {import('./mse-program-switch.mjs').MseProgramSwitchPlan} plan */
 function wireFailures(wire, plan) {
@@ -159,11 +147,7 @@ export function assessMseProgramSwitch(result, plan) {
       if (frameAt <= requestedAtMs
           || sample.wallMs - frameAt < 0 || sample.wallMs - frameAt > 1000
           || Math.abs(sample.mediaTimeS - sample.presentedMediaTimeS) > 0.25) failures.add('stale-or-fake-native-frame');
-      if (!placed.some(segment => {
-        const p = placement(segment);
-        return p && segment.completedAtMs !== null && segment.completedAtMs <= frameAt
-          && p.startS - 1e-6 <= sample.presentedMediaTimeS && sample.presentedMediaTimeS < p.endS + 1e-6;
-      })) failures.add('native-frame-without-target-append');
+      if (!placed.some(segment => coversFrame(segment, sample))) failures.add('native-frame-without-target-append');
     }
   }
   const targets = new Set([key(targetVideo.name), ...(program ? [key(targetAudio.name)] : [])]);
@@ -210,13 +194,12 @@ export async function checkMseProgramSwitch(page, evidence, bounded, plan) {
   evidence.timeline = response.timeline;
   const beforeFrames = evidence.before.sample?.presentedFrames;
   assert.ok(typeof beforeFrames === 'number', 'Missing real pre-switch rVFC output');
-  await bounded(page.waitForFunction(({ requestedAtMs, frames, hz }) => {
-    const sample = window.playerAcceptance.latestSample;
-    return sample !== undefined && sample.outputKind === 'video' && sample.presentedFrames >= frames + 8
-      && typeof sample.nativeFrameAtMs === 'number' && sample.nativeFrameAtMs > requestedAtMs && sample.wallMs > requestedAtMs && sample.pictureChange > 1
-      && sample.nativeFrameWidth === 640 && sample.nativeFrameHeight === 360 && sample.audioRms > 0.015
-      && Math.abs(sample.audioPeakHz - hz) <= 35;
-  }, { requestedAtMs: evidence.requestedAtMs, frames: beforeFrames,
+  const video = plan.mode === 'program' ? plan.variant.tracks.nextVideo : plan.variant.tracks.viewVideo;
+  await bounded(page.waitForFunction(request => {
+    const state = /** @type {Window['playerAcceptance'] & import('./mse-program-switch-observer.mjs').MseProgramPageHooks} */ (window.playerAcceptance);
+    return state.mseProgramReady(state.latestSample, request);
+  }, { requestedAtMs: evidence.requestedAtMs, frames: beforeFrames, width: plan.expected.videoWidth, height: plan.expected.videoHeight,
+    target: plan.outcome === 'adopt' ? JSON.stringify([[plan.namespace], video.name]) : null,
     hz: plan.outcome === 'adopt' && plan.mode === 'program' ? 880 : 440 }, { polling: 100, timeout: 15000 }), 17000, 'fresh native MSE output');
   evidence.targetFromMs = await bounded(page.evaluate(() => performance.now()), 5000, 'native target window start');
   evidence.readinessAfterMs = evidence.targetFromMs - evidence.requestedAtMs;
