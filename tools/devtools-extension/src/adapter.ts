@@ -92,6 +92,8 @@ export function formatMetric(value: number, unit: string): string {
 }
 export interface Spark { readonly name: string; readonly now: string; readonly na?: string; readonly definition?: string; readonly range?: string; readonly bars: readonly { h: number; color: string; op: number }[] }
 interface StatsEntryView { readonly type: string; readonly id: string; readonly fields: readonly { field: string; value: string; unit: string }[] }
+type ReportCounter = { timestamp: number; bytes: number; rate?: number; windowMs?: number };
+const reportRates = [['payloadBytesReceived', 'session_receive_bitrate'], ['payloadBytesSent', 'session_send_bitrate']] as const;
 const reportOrder = ['moq-transport', 'moq-session', 'moq-subscription', 'moq-publication', 'media-source', 'video-encoder', 'audio-encoder', 'publish-queue', 'video-playout', 'audio-playout', 'audio-context', 'playback', 'moq-codec'];
 const reportCharts: Record<string, readonly [string, string, F<'metric'>['unit']][]> = {
   'moq-transport': [['smoothedRtt', 'round_trip_time', 'ms']],
@@ -237,7 +239,7 @@ export class ProtocolSource {
   statsReport: F<'stats_report'>['entries'] = [];
   private reportMetrics: F<'metric'>[] = [];
   private reportExactSparks: Spark[] = [];
-  private reportCounters = new Map<string, { timestamp: number; bytes: number; rate?: number; windowMs?: number }>();
+  private reportCounters = new Map<string, ReportCounter>();
   controlCounts = new Map<string, number>();
   loss = { dense: '0', sparse: '0', batches: 0 };
   retention: Snapshot['retention'] | null = null;
@@ -523,7 +525,7 @@ export class ProtocolSource {
     this.skippedReportFields = fact.omitted ?? 0;
     for (const metric of this.reportMetrics) this.metrics.delete(tupleKey(metric.sessionId, null, metric.name));
     this.statsReport = fact.entries; this.reportMetrics = []; this.reportExactSparks = [];
-    const counters = new Map<string, { timestamp: number; bytes: number; rate?: number; windowMs?: number }>();
+    const counters = new Map<string, ReportCounter>();
     for (const entry of fact.entries) {
       const add = (field: string, name: string, unit: F<'metric'>['unit'], value = entry[field], windowMs: number | null = null) => {
         if (value === undefined || this.metrics.size + this.reportExactSparks.length >= this.budgets.metrics) return;
@@ -539,14 +541,17 @@ export class ProtocolSource {
         this.reportMetrics.push(metric); this.applyFact(metric, entry.timestamp, clockId);
       };
       for (const [field, name, unit] of reportCharts[entry.type] ?? []) add(field, name, unit);
-      if (entry.type === 'moq-session' && typeof entry.payloadBytesReceived === 'number') {
-        const previous = this.reportCounters.get(entry.id), bytes = entry.payloadBytesReceived;
+      if (entry.type !== 'moq-session') continue;
+      for (const [field, name] of reportRates) {
+        const bytes = entry[field];
+        if (typeof bytes !== 'number') continue;
+        const key = tupleKey(entry.id, field), previous = this.reportCounters.get(key);
         const elapsed = previous ? entry.timestamp - previous.timestamp : 0;
         const rate = previous && elapsed === 0 && bytes === previous.bytes ? previous.rate
           : previous && elapsed > 0 && elapsed <= 2500 && bytes >= previous.bytes ? 8000 * (bytes - previous.bytes) / elapsed : undefined;
         const windowMs = elapsed === 0 ? previous?.windowMs : elapsed;
-        counters.set(entry.id, { timestamp: entry.timestamp, bytes, ...(rate === undefined ? {} : { rate, ...(windowMs === undefined ? {} : { windowMs }) }) });
-        if (rate !== undefined) add('payloadBytesReceived delta / timestamp delta', 'session_receive_bitrate', 'bps', rate, windowMs ?? null);
+        counters.set(key, { timestamp: entry.timestamp, bytes, ...(rate === undefined ? {} : { rate, ...(windowMs === undefined ? {} : { windowMs }) }) });
+        if (rate !== undefined) add(`${field} delta / timestamp delta`, name, 'bps', rate, windowMs ?? null);
       }
     }
     this.reportCounters = counters;

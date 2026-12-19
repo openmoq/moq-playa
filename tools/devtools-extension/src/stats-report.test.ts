@@ -237,3 +237,36 @@ it('distinguishes publisher dimensions and flags from counts, including breakdow
     expect(fields.find(f => f.field === field)?.unit).toBe('count');
   }
 });
+
+it('keeps send bitrate independent by direction, session and run', () => {
+  const source = new ProtocolSource(() => {});
+  const sample = (timestamp: number, sent: number) => apply(source, [
+    { id: 'a', type: 'moq-session', timestamp, draft: 18, state: 'established', payloadBytesSent: sent, payloadBytesReceived: timestamp },
+    { id: 'b', type: 'moq-session', timestamp, draft: 18, state: 'established', payloadBytesSent: timestamp / 2 },
+  ]).sparks.filter(s => s.name.includes('bitrate'));
+  expect(sample(1000, 1000)).toHaveLength(0);
+  const rates = sample(2000, 3000);
+  expect(rates.find(s => s.name === 'session send bitrate · a')).toMatchObject({ now: '16.0 kbps', definition: expect.stringContaining('1000 ms window') });
+  expect(rates.find(s => s.name === 'session receive bitrate · a')?.now).toBe('8.0 kbps');
+  expect(rates.find(s => s.name === 'session send bitrate · b')?.now).toBe('4.0 kbps');
+  source.applySnapshot({ ...snapshotFixture, source: { ...snapshotFixture.source, runId: 'other' },
+    target: { ...snapshotFixture.target, runId: 'other' }, facts: [] });
+  expect(sample(3000, 4000)).toHaveLength(0);
+});
+
+it('distinguishes zero sends from absent samples and preserves only comparable windows', () => {
+  const source = new ProtocolSource(() => {});
+  const rate = (timestamp: number, bytes?: number) => apply(source, [
+    { id: 's', type: 'moq-session', timestamp, draft: 18, state: 'established', ...(bytes === undefined ? {} : { payloadBytesSent: bytes }) },
+  ]).sparks.find(s => s.name === 'session send bitrate · s');
+  expect(rate(1, 0)).toBeUndefined();
+  expect(rate(1001, 0)?.now).toBe('0 bps');
+  expect(rate(1500)).toBeUndefined();
+  expect(rate(2000, 10)).toBeUndefined();
+  expect(rate(4500, 2510)?.now).toBe('8.0 kbps');
+  expect(rate(4500, 2510)?.definition).toContain('2500 ms window');
+  expect(rate(4500, 2511)).toBeUndefined();
+  expect(rate(7001, 3000)).toBeUndefined();
+  expect(rate(8001, 10)).toBeUndefined();
+  expect(rate(7500, 20)).toBeUndefined();
+});
