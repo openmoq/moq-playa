@@ -111,7 +111,7 @@ it.each([
     await vi.advanceTimersByTimeAsync(deadline - 1);
     expect(operation.state.status).toBe('pending');
     await vi.advanceTimersByTimeAsync(1);
-    await expect(operation.selecting).rejects.toThrow(/timed out/i);
+    await expect(operation.selecting).rejects.toThrow('Media selection timed out');
     expect(f.wire.stopped).toContain(f.wire.request(mseMediaRefs.viewVideo).id);
     noTargetAppend(f); await oldStillSubmits(f);
   } finally { await f.destroy(); vi.useRealTimers(); }
@@ -216,6 +216,27 @@ it('maps an MSE view using the adopted reference while retaining the exact audio
   } finally { await f.destroy(); }
 });
 
+it.each([
+  ['refuse', 'Target video request was refused before adoption'],
+  ['abort', 'Media selection cancelled'],
+  ['destroy', 'Player destroyed during media selection'],
+] as const)('reports a view failure for the correct request or transaction on %s', async (action, message) => {
+  const f = await mediaSelectionMseFixture({ timeoutMs: 10_000 });
+  const controller = new AbortController();
+  try {
+    const operation = await beginView(f, controller.signal);
+    if (action === 'refuse') await f.wire.reject(mseMediaRefs.viewVideo);
+    else {
+      await f.accept('viewVideo');
+      if (action === 'abort') controller.abort();
+      else await f.player.destroy();
+    }
+    await expect(operation.selecting).rejects.toThrow(message);
+    noTargetAppend(f);
+    if (action !== 'destroy') await oldStillSubmits(f);
+  } finally { await f.destroy(); }
+});
+
 it('keeps both old outputs when ready target video is followed by an unaccepted audio request refusal', async () => {
   const f = await mediaSelectionMseFixture();
   try {
@@ -224,7 +245,7 @@ it('keeps both old outputs when ready target video is followed by an unaccepted 
     expect(operation.state.status).toBe('pending'); noTargetAppend(f); oldPhysicalStateRetained(f);
     await oldStillSubmits(f);
     await f.wire.reject(mseMediaRefs.nextAudio); await flush(512);
-    await expect(operation.selecting).rejects.toThrow();
+    await expect(operation.selecting).rejects.toThrow('Target audio request was refused before adoption');
     expect(f.player.selection).toEqual(operation.before); expect(f.selections).toHaveLength(operation.events);
     noTargetAppend(f); oldPhysicalStateRetained(f); expect(f.acceptedQueue).toEqual([]);
     await oldStillSubmits(f, 1_000_080_000n, 3n); expect(f.errors.some(error => error.severity === 'fatal')).toBe(false);
@@ -241,7 +262,7 @@ it('does not adopt accepted but incomplete target audio and retains both old out
     await f.sendBytes('nextAudio', audio.subarray(0, boxSize(audio, 0)), 900_080_000n);
     expect(operation.state.status).toBe('pending'); noTargetAppend(f); oldPhysicalStateRetained(f);
     await oldStillSubmits(f); await vi.advanceTimersByTimeAsync(99); expect(operation.state.status).toBe('pending');
-    await vi.advanceTimersByTimeAsync(1); await expect(operation.selecting).rejects.toThrow(/timed out/i);
+    await vi.advanceTimersByTimeAsync(1); await expect(operation.selecting).rejects.toThrow('Media selection timed out');
     expect(f.player.selection).toEqual(operation.before); expect(f.selections).toHaveLength(operation.events);
     noTargetAppend(f); oldPhysicalStateRetained(f); expect(f.acceptedQueue).toEqual([]);
     await oldStillSubmits(f, 1_000_080_000n, 3n);

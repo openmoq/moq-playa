@@ -341,7 +341,7 @@ describe.each(drafts)('audio candidate ownership draft %s', draft => {
       expect(settled.status).toBe('pending'); oldIsOwned(f);
       await vi.advanceTimersByTimeAsync(2_999); expect(settled.status).toBe('pending');
       await vi.advanceTimersByTimeAsync(1); await flush(512);
-      expect(settled.status).toBe('rejected'); await expect(selecting).rejects.toThrow();
+      expect(settled.status).toBe('rejected'); await expect(selecting).rejects.toThrow('Audio selection timed out');
       await release(); await oldStillPlays(f);
       expect(f.player.selection.audio).toEqual(identity(refs.english));
     } finally { await release(); await f.destroy(); vi.useRealTimers(); }

@@ -618,6 +618,10 @@ interface MediaSelectionTxn extends PreparedMediaAttempt {
   cancel(): void;
 }
 
+function selectionLabel(txn: MediaSelectionTxn): 'Media' | 'Audio' {
+  return txn.selection ? 'Media' : 'Audio';
+}
+
 /**
  * A replacement session's prepared, not-yet-adopted playback state.
  *
@@ -7260,7 +7264,7 @@ export class MoqtPlayer {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const guard = async <T>(work: Promise<T>): Promise<T> => {
       const result = await Promise.race([work.then(value => ({ value })), cancelled.then(() => null)]);
-      if (result === null) throw txn.failure ?? new Error('Audio selection cancelled');
+      if (result === null) throw txn.failure ?? new Error(`${selectionLabel(txn)} selection cancelled`);
       this.assertMediaSelection(txn);
       return result.value;
     };
@@ -7270,7 +7274,7 @@ export class MoqtPlayer {
       const ceiling = txn.outputs.get('video')?.target.isLive === true && liveOptions.subscriptionFilter?.type === 'NextGroupStart'
         ? MEDIA_SELECTION_NEXT_GROUP_TIMEOUT_MS : SWITCH_STAGING_TIMEOUT_MS;
       const budget = Math.min(this.config.connectionTimeoutMs || SWITCH_STAGING_TIMEOUT_MS, ceiling);
-      timer = setTimeout(() => this.failMediaSelection(txn, new Error('Audio selection timed out')), budget);
+      timer = setTimeout(() => this.failMediaSelection(txn, new Error(`${selectionLabel(txn)} selection timed out`)), budget);
       for (const output of required) {
         const track = output.target;
         const inline = this.decodeResolvedInlineInitData(track, txn.catalog);
@@ -7291,11 +7295,11 @@ export class MoqtPlayer {
         const init = this.preparedInitBytes(txn.prep, track, txn.catalog);
         if (this.usesMse(track.packaging) && init) {
           const previousInit = this.runningInitBytes(output.role);
-          if (previousInit === undefined) throw new Error('Cannot replace audio without its running initialization');
+          if (previousInit === undefined) throw new Error(`Cannot replace ${output.role} without its running initialization`);
           if (!bytesEqual(previousInit, init)) {
             if (txn.selection) throw new Error('MSE media preparation requires the running initialization');
             const source = txn.source;
-            if (!source?.changeType) throw new Error('Media source cannot reconfigure the audio initialization');
+            if (!source?.changeType) throw new Error(`Media source cannot reconfigure the ${output.role} initialization`);
             const offset = source.getTimestampOffset?.(output.role);
             this.assertMediaSelection(txn);
             const mutation = (async () => {
@@ -7327,7 +7331,7 @@ export class MoqtPlayer {
       } else if (!this._destroyed) {
         this.failCatalogPlayback(createPlayerError('fatal', 'decoder', txn.selection && txn.outputs.has('video')
           ? PlayerErrorCode.VIDEO_DECODE_ERROR : PlayerErrorCode.AUDIO_DECODE_ERROR,
-          `${txn.selection ? 'Media' : 'Audio'} selection failed after adoption`, { cause }));
+          `${selectionLabel(txn)} selection failed after adoption`, { cause }));
       }
       throw cause;
     } finally {
@@ -7420,16 +7424,16 @@ export class MoqtPlayer {
   }
 
   private assertMediaSelection(txn: MediaSelectionTxn): void {
-    if (!this.mediaSelectionRouteCurrent(txn) || txn.committed) throw txn.failure ?? new Error('Audio selection is no longer current');
+    if (!this.mediaSelectionRouteCurrent(txn) || txn.committed) throw txn.failure ?? new Error(`${selectionLabel(txn)} selection is no longer current`);
     if (txn.referenceToken !== null && (txn.referenceRole === 'video' ? this.videoTimelineRecord : this.audioTimelineRecord)?.reference.token !== txn.referenceToken) {
-      throw new Error('Audio timeline reference was retired during preparation');
+      throw new Error(`${selectionLabel(txn)} timeline reference was retired during preparation`);
     }
   }
 
   private validatePreparedMediaOutputs(txn: MediaSelectionTxn): void {
     this.assertMediaSelection(txn);
     if (txn.referenceToken !== null && (txn.selection ? this.mediaTimelineReference : this.audioTimelineReference)?.token !== txn.referenceToken) {
-      throw new Error('Audio timeline reference changed during preparation');
+      throw new Error(`${selectionLabel(txn)} timeline reference changed during preparation`);
     }
     for (const output of txn.outputs.values()) {
       if (output.mse) {
@@ -7446,11 +7450,11 @@ export class MoqtPlayer {
       const current = this.catalogTrackFor(output.target.name, trackNamespaceFields(output.target, this.config.namespace), output.role);
       const fields = ['packaging', 'codec', 'width', 'height', 'samplerate', 'channelConfig', 'renderGroup', 'altGroup', 'initData', 'initRef', 'initTrack'] as const;
       if (!current || locmafVersionOf(current) !== locmafVersionOf(output.target)
-          || fields.some(key => current[key] !== output.target[key])) throw new Error('Audio target changed during preparation');
+          || fields.some(key => current[key] !== output.target[key])) throw new Error(`${output.role === 'video' ? 'Video' : 'Audio'} target changed during preparation`);
       const before = this.decodeResolvedInlineInitData(output.target, txn.catalog);
       const now = this.decodeResolvedInlineInitData(current);
       if ((before === undefined) !== (now === undefined) || before && now && !bytesEqual(before, now)) {
-        throw new Error('Audio target initialization changed during preparation');
+        throw new Error(`${output.role === 'video' ? 'Video' : 'Audio'} target initialization changed during preparation`);
       }
     }
   }
@@ -7460,7 +7464,7 @@ export class MoqtPlayer {
     if (txn.rawInputs.has(obj)) return true;
     const bytes = MoqtPlayer.STAGED_EVENT_BASE_BYTES + (obj.kind === 'data' ? obj.payload.byteLength + (obj.extensions?.byteLength ?? 0) : 0);
     if (txn.inputCount >= SWITCH_STAGING_MAX_OBJECTS || bytes > MoqtPlayer.MAX_STAGED_BYTES - txn.retainedBytes) {
-      this.failMediaSelection(txn, new Error('Audio selection input retention limit exceeded')); return false;
+      this.failMediaSelection(txn, new Error(`${selectionLabel(txn)} selection input retention limit exceeded`)); return false;
     }
     txn.rawInputs.add(obj); txn.inputCount++; txn.retainedBytes += bytes;
     return true;
@@ -7475,7 +7479,7 @@ export class MoqtPlayer {
     if (!txn) return false;
     const output = captured.output;
     if (BigInt(obj.trackAlias) !== captured.alias) {
-      const error = new Error('Audio transform changed the issued routing identity');
+      const error = new Error(`${output.role === 'video' ? 'Video' : 'Audio'} transform changed the issued routing identity`);
       this.discardMediaInput(input, 'route retired');
       if (!txn.committed) this.failMediaSelection(txn, error);
       else this.handleMalformedTrack(captured.alias, output.target.name, error, txn.conn);
@@ -7485,7 +7489,7 @@ export class MoqtPlayer {
     if (!this.mediaSelectionRouteCurrent(txn)) { this.discardMediaInput(input, 'route retired'); return true; }
     const bytes = obj.kind === 'data' ? obj.payload.byteLength : 0;
     if (bytes > MoqtPlayer.MAX_STAGED_BYTES - txn.retainedBytes) {
-      this.discardMediaInput(input, 'buffer full'); this.failMediaSelection(txn, new Error('Transformed audio retention limit exceeded')); return true;
+      this.discardMediaInput(input, 'buffer full'); this.failMediaSelection(txn, new Error(`Transformed ${output.role} retention limit exceeded`)); return true;
     }
     txn.retainedBytes += bytes;
     output.staged.push({ obj, ...(headers ? { headers } : {}), ...(input ? { input } : {}), run });
@@ -7578,7 +7582,7 @@ export class MoqtPlayer {
       if (msg.type === 'SUBSCRIBE_OK' && 'trackAlias' in msg) {
         const alias = BigInt(msg.trackAlias);
         if (txn.manager.getMediaType(alias) !== undefined || alias === this.catalogSlots.catalogTrackAlias) {
-          throw new Error('Target audio alias collides with an existing route');
+          throw new Error(`Target ${sub?.mediaType ?? 'init'} alias collides with an existing route`);
         }
         this.settleParkedOwnership(id, alias, conn);
         acceptPreparedMedia(txn.prep, id, alias);
@@ -7592,7 +7596,7 @@ export class MoqtPlayer {
         txn.terminalRequests.add(id);
         if (msg.type === 'PUBLISH_DONE' && sub?.subscription && sub.alias !== null
             && this.registerMediaTerminal(conn, id, sub.subscription, BigInt(msg.statusCode), msg.errorReason ?? '', true)) return true;
-        throw new Error(`Target audio request ${msg.type === 'REQUEST_ERROR' ? 'was refused' : 'ended'} before adoption`);
+        throw new Error(`Target ${sub?.mediaType ?? 'init'} request ${msg.type === 'REQUEST_ERROR' ? 'was refused' : 'ended'} before adoption`);
       }
     } catch (error) { this.failMediaSelection(txn, error instanceof Error ? error : new Error(String(error))); }
     return true;
@@ -10888,7 +10892,8 @@ export class MoqtPlayer {
     attempt(() => this.retireWarmVideoSwitch());
     if (this.pendingVideoSwitch) attempt(() => this.discardPendingVideoSwitch(this.pendingVideoSwitch!, new Error(error.message)));
     this.pendingGoaway = null;
-    if (this.mediaSelection) attempt(() => this.failMediaSelection(this.mediaSelection!, new Error('Playback failed during audio selection')));
+    const selection = this.mediaSelection;
+    if (selection) attempt(() => this.failMediaSelection(selection, new Error(`Playback failed during ${selectionLabel(selection).toLowerCase()} selection`)));
     if (this.currentMigration) {
       this.currentMigration.terminated = true;
       if (!this.currentMigration.committed) attempt(() => this.abortMigration(this.currentMigration!));
@@ -11702,7 +11707,7 @@ export class MoqtPlayer {
       this.installedDecoderConfigurations.clear(); this.preparedDecoderConfigurations.clear(); this.decoderConfigurationCommands.clear();
       this.audioTimelineRecord = null; this.videoTimelineRecord = null; this.collectAudioTimeline = false; this.collectVideoTimeline = false; this.selectedOutputOwners.clear(); this.runtimeAudioIntent = null; this.runtimeAudioLanguage = null; this.runtimeSelectionIntent = null; this.mappedClockOwner = null; this.videoPresentationOffsetUs = 0n; this.videoTimingMapped = false; this.videoTimingSource = undefined; this.audioPresentationOffsetUs = 0n; this.audioTimingMapped = false; this.audioTimingSource = undefined;
       this._selection = emptyMediaSelection(this._selection.revision + 1, this.config.autoQuality !== false);
-      if (this.mediaSelection) this.failMediaSelection(this.mediaSelection, new Error('Player destroyed during audio selection'));
+      if (this.mediaSelection) this.failMediaSelection(this.mediaSelection, new Error(`Player destroyed during ${selectionLabel(this.mediaSelection).toLowerCase()} selection`));
       for (const owner of this.warmMediaOwners.values()) owner.head?.retire();
       this.warmMediaOwners.clear();
       this.log.info('destroy()');
@@ -12359,7 +12364,7 @@ export class MoqtPlayer {
         if (seekCleanupFailed) {
           try { this.log.warn('Seek cleanup failed while closing the session'); } catch { /* Cleanup must continue. */ }
         }
-        if (this.mediaSelection?.conn === conn) this.failMediaSelection(this.mediaSelection, new Error('Audio selection session closed'));
+        if (this.mediaSelection?.conn === conn) this.failMediaSelection(this.mediaSelection, new Error(`${selectionLabel(this.mediaSelection)} selection session closed`));
         this.retireInitWaiters(conn);
         this.log.info('[SESSION] closed: error=0x%s reason=%s',
           error?.toString(16) ?? 'none', reason ?? 'clean');
@@ -13280,7 +13285,7 @@ export class MoqtPlayer {
     this.cancelLivenessRestarts(conn);
     this.log.info('GOAWAY received, uri=%s', newSessionUri || '(none)');
     if (this.mediaSelection && !this.mediaSelection.committed) {
-      this.failMediaSelection(this.mediaSelection, new Error('Audio selection cancelled by session GOAWAY'));
+      this.failMediaSelection(this.mediaSelection, new Error(`${selectionLabel(this.mediaSelection)} selection cancelled by session GOAWAY`));
     }
     // Established media is deliberately NOT cancelled here. Graceful switchover
     // orders the replacement's successful responses BEFORE cancellation:
@@ -13336,11 +13341,11 @@ export class MoqtPlayer {
    * @see draft-ietf-moq-transport-22 §9.2, §6.6.1
    */
   private handleRequestGoaway(requestId: bigint, newSessionUri: string, conn: MoqtConnection): void {
-    const audio = this.mediaSelection;
-    if (audio && audio.conn === conn && ([...audio.outputs.values()].some(output => output.oldRequestId === requestId) || audio.prep.media.has(requestId)
-        || [...audio.prep.initTracks.values()].some(init => init.reqId === requestId))) {
-      audio.terminalRequests.add(requestId);
-      this.failMediaSelection(audio, new Error('Audio selection request migrated'));
+    const txn = this.mediaSelection;
+    if (txn && txn.conn === conn && ([...txn.outputs.values()].some(output => output.oldRequestId === requestId) || txn.prep.media.has(requestId)
+        || [...txn.prep.initTracks.values()].some(init => init.reqId === requestId))) {
+      txn.terminalRequests.add(requestId);
+      this.failMediaSelection(txn, new Error(`${selectionLabel(txn)} selection request migrated`));
     }
     const trackName = this.activeSubscriptions.get(requestId)?.trackName;
     this.log.info(
