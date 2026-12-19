@@ -22,7 +22,9 @@ export interface MseProgramObserverSnapshot {
   overflow: boolean;
   failures: string[];
   segments: MseProgramSegment[];
-  queues: Array<{ timeMs: number; kind: 'acquire' | 'refused'; roles: ('video' | 'audio')[] }>;
+  retypes: Array<{ role: 'video' | 'audio'; codec: string; init: string; startedAtMs: number;
+    settledAtMs: number | null; failed: boolean }>;
+  queues: Array<{ coverageEnd?: number; timeMs: number; kind: 'acquire' | 'refused'; roles: ('video' | 'audio')[] }>;
 }
 export interface MseProgramPageHooks {
   mseProgramSnapshot(): MseProgramObserverSnapshot;

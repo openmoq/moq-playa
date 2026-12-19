@@ -9,10 +9,16 @@ export interface ProgramFixtureTrack {
   firstLocTimeUs: string;
   timescale: number;
   samples: number;
+  trackId?: number;
+  codec?: string;
+  init?: string;
+  width?: number;
+  height?: number;
   compositionOffsetsTicks: number[];
   durationTicks: number[];
 }
 export interface ProgramSwitchVariant {
+  reinit?: 'view' | 'program';
   kind: 'header-timing-rewrite';
   metadataOnly: false;
   mediaBytesUnchanged: false;
@@ -27,6 +33,6 @@ export interface ProgramSwitchVariant {
   timingEvidence: string;
 }
 export function prepareProgramSwitchVariant(source: string, destination: string,
-  provenance: Readonly<Record<string, unknown>>): Promise<Record<string, unknown> & {
+  provenance: Readonly<Record<string, unknown>>, reinit?: ProgramSwitchVariant['reinit']): Promise<Record<string, unknown> & {
     sha256: Record<string, string>; programSelectionVariant: ProgramSwitchVariant;
   }>;

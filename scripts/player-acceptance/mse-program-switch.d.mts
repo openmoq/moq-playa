@@ -13,7 +13,7 @@ export interface MseProgramSwitchPlan {
   variant: ProgramSwitchVariant;
 }
 export const mseProgramSwitchCases: readonly {
-  name: string; mode: MseProgramSwitchPlan['mode']; outcome: MseProgramSwitchPlan['outcome'];
+  name: string; reinit?: boolean; mode: MseProgramSwitchPlan['mode']; outcome: MseProgramSwitchPlan['outcome'];
 }[];
 export type MseProgramSnapshot = ReturnType<Window['playerAcceptance']['snapshot']> & { mseProgram: MseProgramObserverSnapshot };
 export interface MseSelectionPoint {

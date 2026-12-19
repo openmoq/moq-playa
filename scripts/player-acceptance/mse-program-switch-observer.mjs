@@ -13,6 +13,7 @@ export function observeMseProgramSwitch() {
   /** @typedef {import('./mse-program-switch-observer.mjs').MseProgramSegment} Segment */
   /** @type {Segment[]} */ const segments = [];
   /** @type {import('./mse-program-switch-observer.mjs').MseProgramObserverSnapshot['queues']} */ const queues = [];
+  /** @type {import('./mse-program-switch-observer.mjs').MseProgramObserverSnapshot['retypes']} */ const retypes = [];
   /** @type {string[]} */ const failures = [];
   /** @type {Map<Segment, Uint8Array>} */ const payloads = new Map();
   /** @type {Map<object, Segment>} */ const pending = new Map();
@@ -23,6 +24,7 @@ export function observeMseProgramSwitch() {
   const sameBytes = /** @param {Uint8Array} a @param {Uint8Array} b */ (a, b) =>
     a.length === b.length && a.every((value, index) => value === b[index]);
   const snapshot = () => ({ sources, overflow, failures: [...failures], segments: segments.map(record => ({ ...record })),
+    retypes: retypes.map(record => ({ ...record })),
     queues: queues.map(record => ({ ...record, roles: [...record.roles] })) });
   return {
     /** @template {import('../../packages/player/src/interfaces.js').MediaSourceLike} T @param {T} source @returns {T} */
@@ -32,6 +34,24 @@ export function observeMseProgramSwitch() {
         fail('missing or replaced observable native source'); return source;
       }
       const append = source.appendChunk, hold = source.holdQueuedAppends;
+      const change = source.changeType;
+      if (change) {
+        /** @type {typeof change} */
+        const observeChange = async (role, codec, bytes) => {
+          if (retypes.length >= 16 || bytes.length > 16384) {
+            overflow = true; return change.call(source, role, codec, bytes);
+          }
+          /** @type {typeof retypes[number]} */
+          const record = { role, codec, init: btoa(String.fromCharCode(...bytes)), startedAtMs: performance.now(),
+            settledAtMs: null, failed: false };
+          retypes.push(record);
+          try { await change.call(source, role, codec, bytes); }
+          catch (error) { record.failed = true; throw error; }
+          finally { record.settledAtMs = performance.now(); }
+        };
+        source.changeType = observeChange;
+        cleanup.add(() => { if (source.changeType === observeChange) source.changeType = change; });
+      }
       const remove = source.observeAppends(event => {
         if (completed.has(event.token)) { fail('duplicate append terminal'); return; }
         const record = pending.get(event.token);
@@ -77,8 +97,12 @@ export function observeMseProgramSwitch() {
       const observedHold = function (...args) {
         if (disposed) return Reflect.apply(hold, source, args);
         const refused = refuseQueue; refuseQueue = false;
+        const element = source.mediaElement;
+        const ranges = refused && typeof HTMLMediaElement !== 'undefined' && element instanceof HTMLMediaElement
+          ? element.buffered : null;
+        const coverage = ranges?.length ? { coverageEnd: ranges.end(ranges.length - 1) } : {};
         if (queues.length >= 32) overflow = true;
-        else queues.push({ timeMs: performance.now(), kind: refused ? 'refused' : 'acquire', roles: [...args[0]] });
+        else queues.push({ ...coverage, timeMs: performance.now(), kind: refused ? 'refused' : 'acquire', roles: [...args[0]] });
         // A deterministic API refusal before acquiring or mutating the native
         // queue. This is a rollback control, not a simulated native splice.
         if (refused) throw new Error('MSE acceptance injected queue acquisition refusal');

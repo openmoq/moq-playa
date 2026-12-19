@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { parseLocHeaders } from '../../packages/loc/src/index.js';
 import { parseLocmafTrackContext, readCmafChunkSamples } from '../../packages/locmaf/src/index.js';
-import { videoInit, buildChunk, SYNC_FLAGS, NON_SYNC_FLAGS } from '../../packages/locmaf/test-support/cmaf.js';
+import { buildFixtureCatalog } from '../../examples/node-publisher/src/publisher.js';
+import { buildInit, videoInit, buildChunk, SYNC_FLAGS, NON_SYNC_FLAGS } from '../../packages/locmaf/test-support/cmaf.js';
 import { ascii, concat, fullBox, isoBox, u32 } from '../../packages/locmaf/test-support/bytes.js';
 import { loadFixtureFromDisk } from '../../examples/node-publisher/src/fixture.js';
 import { locFrameProperties, prepareLocTrack } from '../../examples/node-publisher/src/loc-fixture.js';
@@ -131,4 +132,32 @@ it('refuses to claim a +900s audio relationship when the original presentation e
 it('refuses nonzero CTOs outside the LOC publisher profile instead of claiming unsupported native timing proof', async () => {
   const f = await source({ cto: 90 });
   await expect(prepareProgramSwitchVariant(f.input, f.output, {})).rejects.toThrow(/composition/);
+});
+
+it('preserves independently encoded timing at fractional microsecond frame intervals and resolves CMSF headers', async () => {
+  const f = await source();
+  const manifest = JSON.parse(await readFile(join(f.input, 'manifest.json'), 'utf8'));
+  const low = manifest.tracks[0];
+  low.codec = 'avc1.640028';
+  const name = 'video-720';
+  await mkdir(join(f.input, name));
+  const init = Buffer.from(buildInit({ trackId: 3, timescale: 60000, handler: 'vide' }));
+  const fields = init.indexOf('avc1') + 4;
+  init.writeUInt16BE(1280, fields + 24); init.writeUInt16BE(720, fields + 26);
+  await writeFile(join(f.input, name, low.init), init);
+  for (const [i, file] of low.chunks.entries()) {
+    await writeFile(join(f.input, name, file), buildChunk({ trackId: 3, bmdt: 600000n + BigInt(i * 5000),
+      samples: [SYNC_FLAGS, NON_SYNC_FLAGS].map(flags => ({ duration: 2500, size: 6, flags, cto: 0 })),
+      mdat: Uint8Array.of(0, 0, 0, 1, 0x65, 9, 0, 0, 0, 1, 0x41, 9) }));
+  }
+  manifest.tracks.push({ ...low, name, width: 1280, height: 720 });
+  await writeFile(join(f.input, 'manifest.json'), JSON.stringify(manifest));
+  const { programSelectionVariant: variant } = await prepareProgramSwitchVariant(f.input, f.output, {}, 'view');
+  expect(variant.tracks.viewVideo).toMatchObject({ trackId: 3, timescale: 60000, sourceTrack: name,
+    init: init.toString('base64'), codec: low.codec, durationTicks: [2500, 2500, 2500, 2500] });
+  const catalog = JSON.parse(new TextDecoder().decode(buildFixtureCatalog(loadFixtureFromDisk(f.output), 'cmsf-01')));
+  for (const track of Object.values(variant.tracks)) {
+    const ref = catalog.tracks.find((item: { name: string }) => item.name === track.name).initRef;
+    expect(catalog.initDataList.find((item: { id: string }) => item.id === ref).data).toBe(track.init);
+  }
 });

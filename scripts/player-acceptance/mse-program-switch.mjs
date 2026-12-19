@@ -1,17 +1,34 @@
 // @ts-check
 import { coversFrame, placement } from './mse-program-frame.mjs';
 import assert from 'node:assert/strict';
-import { assessAudioSwitchOutput } from './audio-switch.mjs';
+import { assessPlayback } from './assessment.mjs';
 import { assessProgramSwitchSession } from './program-switch.mjs';
 export { prepareProgramSwitchVariant as prepareMseProgramSwitchVariant } from './program-switch.fixture.mjs';
 
 // Explicit-only runner entries. Reuse the LOC-qualified relocated CMAF files,
 // publish via publish-fixture --loop --pace-media --catalog-format cmsf-01.
-export const mseProgramSwitchCases = Object.freeze(['program', 'view'].flatMap(mode =>
-  ['adopt', 'queue-refusal'].map(outcome => Object.freeze({
+export const mseProgramSwitchCases = Object.freeze([
+  ...['program', 'view'].flatMap(mode => ['adopt', 'queue-refusal'].map(outcome => Object.freeze({
     name: `mse-${mode}-switch-${outcome === 'adopt' ? 'reference-map' : outcome}`,
     mode: /** @type {'program' | 'view'} */ (mode), outcome: /** @type {'adopt' | 'queue-refusal'} */ (outcome),
-  }))));
+  }))),
+  .../** @type {const} */ ([
+    { name: 'mse-view-switch-reinit', mode: 'view', outcome: 'adopt', reinit: true },
+    { name: 'mse-program-switch-reinit', mode: 'program', outcome: 'adopt', reinit: true },
+    // Inject a pre-commit queue refusal on native buffers, not a terminal decode error.
+    { name: 'mse-program-switch-reinit-queue-refusal', mode: 'program', outcome: 'queue-refusal', reinit: true },
+  ]),
+]);
+
+/** @param {import('./assessment.mjs').PlaybackSample[]} samples
+ * @param {import('./assessment.mjs').ExpectedPlayback} expected */
+function outputFailures(samples, expected) {
+  const failures = assessPlayback(samples, expected).failures;
+  if (samples.some(s => s.nativeFrameWidth !== expected.videoWidth || s.nativeFrameHeight !== expected.videoHeight)) {
+    failures.push('native-video-identity');
+  }
+  return failures;
+}
 
 /** @param {import('./program-switch-wire-observer.mjs').ProgramWireSnapshot | null} wire
  * @param {import('./mse-program-switch.mjs').MseProgramSwitchPlan} plan */
@@ -55,12 +72,12 @@ export function assessMseProgramSwitch(result, plan) {
       || Object.values(plan.variant.encodedPayloadProof).some(item => item.bytes <= 0 || !/^[a-f0-9]{64}$/.test(item.beforeSha256)
         || item.beforeSha256 !== item.afterSha256)) failures.add('fixture-payload-proof');
   const targetSamples = observed.samples.filter(sample => sample.wallMs >= targetFromMs);
-  const oldExpected = { ...plan.expected, outputKind: /** @type {const} */ ('video'), audioHz: 440 };
-  const newExpected = { ...oldExpected, audioHz: adopted && program ? 880 : 440 };
-  for (const reason of assessAudioSwitchOutput(baseline.samples, oldExpected).failures) failures.add(`baseline-${reason}`);
-  for (const reason of assessAudioSwitchOutput(targetSamples, newExpected).failures) failures.add(`output-${reason}`);
-  if (assessAudioSwitchOutput(targetSamples, { ...newExpected, audioHz: newExpected.audioHz === 440 ? 880 : 440 })
-      .failures.join(',') !== 'audio-identity') failures.add('pcm-negative-control');
+  const oldExpected = { ...plan.expected, videoWidth: 640, videoHeight: 360, outputKind: /** @type {const} */ ('video'), audioHz: 440 };
+  const newExpected = { ...plan.expected, audioHz: adopted && program ? 880 : 440 };
+  for (const reason of outputFailures(baseline.samples, oldExpected)) failures.add(`baseline-${reason}`);
+  for (const reason of outputFailures(targetSamples, newExpected)) failures.add(`output-${reason}`);
+  if (outputFailures(targetSamples, { ...newExpected, audioHz: newExpected.audioHz === 440 ? 880 : 440 })
+      .join(',') !== 'audio-identity') failures.add('pcm-negative-control');
   for (const reason of assessProgramSwitchSession(observed).failures) failures.add(`session-${reason}`);
   if (observed.startupError || baseline.startupError) failures.add('startup-error');
   for (const capture of [baseline, observed]) {
@@ -72,8 +89,37 @@ export function assessMseProgramSwitch(result, plan) {
         || capture.nativeMse.buffers.some(item => !Number.isFinite(item.offset))) failures.add('native-buffer-owner');
     if (capture.mseProgram.sources !== 1 || capture.mseProgram.overflow || capture.mseProgram.failures.length) failures.add('native-source-evidence');
   }
+  const reinit = plan.variant.reinit;
+  const nativeCalls = observed.nativeMse?.calls ?? [];
+  const videoBuffer = baseline.nativeMse?.buffers.find(buffer => buffer.mime.startsWith('video/'));
   if (JSON.stringify(baseline.nativeMse?.buffers) !== JSON.stringify(observed.nativeMse?.buffers)
-      || observed.nativeMse?.calls.length !== baseline.nativeMse?.calls.length) failures.add('native-buffer-replaced-or-retyped');
+      || baseline.nativeMse?.calls.length || nativeCalls.length !== (reinit === 'program' ? adopted ? 1 : 2 : 0)) {
+    failures.add('native-buffer-replaced-or-retyped');
+  }
+  const retypes = observed.mseProgram.retypes;
+  const forward = program ? [targetVideo, targetAudio] : [targetVideo];
+  const restore = program ? [tracks.oldAudio, tracks.oldVideo] : [tracks.oldVideo];
+  const expectedRetypes = !reinit ? [] : adopted ? forward : [...forward, ...restore];
+  const queue = observed.mseProgram.queues[0];
+  if (baseline.mseProgram.retypes.length || retypes.length !== expectedRetypes.length) failures.add('adapter-reconfiguration');
+  for (const [i, track] of expectedRetypes.entries()) {
+    const call = retypes[i], previous = retypes[i - 1];
+    if (!call || call.role !== track.role || call.codec !== track.codec || call.init !== track.init || call.failed
+        || !Number.isFinite(call.startedAtMs) || call.settledAtMs === null || !Number.isFinite(call.settledAtMs)
+        || call.startedAtMs < (previous?.settledAtMs ?? requestedAtMs) || call.settledAtMs < call.startedAtMs
+        || !queue || (i < forward.length ? call.settledAtMs > queue.timeMs : call.startedAtMs < queue.timeMs)
+        || call.settledAtMs > targetFromMs) {
+      failures.add('adapter-reconfiguration'); continue;
+    }
+    if (reinit === 'program' && track.role === 'video') {
+      const native = nativeCalls[i === 0 ? 0 : 1];
+      if (!native || !videoBuffer || native.bufferId !== videoBuffer.id || native.error !== null
+          || native.offsetBefore !== videoBuffer.offset || native.offsetAfter !== videoBuffer.offset
+          || !native.mime.includes(call.codec) || native.timeMs < call.startedAtMs || native.timeMs > call.settledAtMs) {
+        failures.add('native-video-reconfiguration');
+      }
+    }
+  }
   for (const reason of wireFailures(observed.programWire, plan)) failures.add(reason);
   const initialWire = baseline.programWire?.subscriptions ?? [];
   if (baseline.programWire?.connections !== 1 || baseline.programWire.overflow || initialWire.length !== 3
@@ -152,6 +198,31 @@ export function assessMseProgramSwitch(result, plan) {
   }
   const targets = new Set([key(targetVideo.name), ...(program ? [key(targetAudio.name)] : [])]);
   if (!adopted && segments.some(item => targets.has(item.sourceKey ?? '') && item.submittedAtMs !== null)) failures.add('refusal-submitted-target');
+  if (reinit && adopted) {
+    const submitted = segments.filter(item => targets.has(item.sourceKey ?? '') && item.submittedAtMs !== null);
+    if (!queue || queue.kind !== 'acquire' || submitted.some(item => (item.submittedAtMs ?? -Infinity) < queue.timeMs)) failures.add('early-target');
+    for (const target of program ? [targetVideo, targetAudio] : [targetVideo]) {
+      const first = submitted.find(item => item.mediaType === target.role);
+      const join = first && placement(first);
+      if (!first || first.state !== 'appended' || !join || !observed.samples.some(sample => {
+        const ranges = sample.bufferedRanges;
+        return sample.wallMs >= (first.completedAtMs ?? Infinity) && ranges?.length === 1
+          && ranges[0] && ranges[0].start < join.startS && ranges[0].end > join.startS;
+      })) failures.add('buffered-join');
+    }
+  }
+  if (reinit && !adopted) {
+    const restored = retypes.at(-1)?.settledAtMs ?? Infinity;
+    const coverage = queue?.coverageEnd ?? Infinity;
+    if (!Number.isFinite(coverage) || !targetSamples.some(sample => sample.presentedMediaTimeS > coverage
+        && Math.abs(sample.audioPeakHz - 440) <= 35 && sample.audioRms > 0.015)) failures.add('old-output-coverage');
+    for (const track of [tracks.oldVideo, tracks.oldAudio]) {
+      if (!segments.some(item => item.sourceKey === key(track.name) && item.state === 'appended'
+          && item.submittedAtMs !== null && item.submittedAtMs >= restored && (placement(item)?.endS ?? 0) > coverage)) {
+        failures.add('missing-restored-append');
+      }
+    }
+  }
   if (adopted) {
     const firstTarget = segments.find(item => targets.has(item.sourceKey ?? '') && item.submittedAtMs !== null);
     const firstAt = firstTarget?.submittedAtMs;
@@ -177,7 +248,7 @@ export async function checkMseProgramSwitch(page, evidence, bounded, plan) {
   await bounded(page.evaluate(() => window.playerAcceptance.begin(false)), 5000, 'begin old native MSE window');
   await bounded(page.waitForTimeout(5750), 7000, 'old native video/PCM window');
   evidence.baseline = await capture(); evidence.before = await read();
-  assert.deepEqual(assessAudioSwitchOutput(evidence.baseline.samples, { ...plan.expected, outputKind: 'video', audioHz: 440 }).failures, [], 'Old native output must be healthy');
+  assert.deepEqual(outputFailures(evidence.baseline.samples, { ...plan.expected, videoWidth: 640, videoHeight: 360, outputKind: 'video', audioHz: 440 }), [], 'Old native output must be healthy');
   if (plan.outcome === 'queue-refusal') await bounded(page.evaluate(() => {
     const state = /** @type {Window['playerAcceptance'] & import('./mse-program-switch-observer.mjs').MseProgramPageHooks} */ (window.playerAcceptance);
     state.armMseQueueRefusal();
@@ -190,6 +261,7 @@ export async function checkMseProgramSwitch(page, evidence, bounded, plan) {
     return state.selectMseMapped(mode, variant);
   }, { mode: plan.mode, variant: plan.variant }), 15000, 'public mapped native MSE selection');
   evidence.refusal = response.refusal;
+  if (plan.outcome === 'adopt' && response.refusal) throw new Error(`Mapped selection refused: ${response.refusal}`);
   if (!response.timeline) throw new Error(`Mapped MSE selection did not return its canonical reference receipt: ${response.refusal}`);
   evidence.timeline = response.timeline;
   const beforeFrames = evidence.before.sample?.presentedFrames;

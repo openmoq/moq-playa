@@ -218,10 +218,19 @@ try {
     }
     if (selectedCase === 'loc-program-switch-reference-map' || selectedCase === 'loc-view-switch-reference-map'
         || mseProgramSwitchCases.some(item => item.name === selectedCase)) {
+      const selected = mseProgramSwitchCases.find(item => item.name === selectedCase);
+      const reinit = selected?.reinit ? selected.mode : undefined;
+      const mux = reinit ? { tracks: {
+        'video-360': { trackId: 1, videoTimescale: 12288, videoLevel: reinit === 'view' ? '4.0' : '3.0',
+          expectedCodec: reinit === 'view' ? 'avc1.42c028' : 'avc1.42c01e' },
+        'video-720': { trackId: 3, videoTimescale: 60000, videoLevel: '4.0', expectedCodec: 'avc1.42c028' },
+        'video-1080': { trackId: 4, videoTimescale: 90000, videoLevel: '4.0', expectedCodec: 'avc1.42c028' },
+        ...(reinit === 'program' && { 'audio-es': { trackId: 5 } }),
+      } } : {};
       result.fixtures.locProgramAlternatives = await prepareFixture(join(artifacts, 'locProgramAlternatives'), namespace,
-        false, abort.signal, true, 'opus');
+        false, abort.signal, true, 'opus', false, mux);
       result.fixtures.locProgramSwitch = await prepareProgramSwitchVariant(join(artifacts, 'locProgramAlternatives'),
-        join(artifacts, 'locProgramSwitch'), result.fixtures.locProgramAlternatives);
+        join(artifacts, 'locProgramSwitch'), result.fixtures.locProgramAlternatives, reinit);
     }
     result.fixtures.retimed = await prepareFixture(join(artifacts, 'retimed'), namespace, false, abort.signal, false, 'aac', false,
       { videoTimescale: 60000 });
@@ -279,9 +288,10 @@ try {
       expected: { videoWidth: 640, videoHeight: 360, audioHz: scenario.audioHz, videoFps: 24,
         outputKind: scenario.version ? 'canvas' : 'video' },
     })),
-    ...mseProgramSwitchCases.filter(item => item.name === selectedCase).map(({ name, mode, outcome }) => ({
+    ...mseProgramSwitchCases.filter(item => item.name === selectedCase).map(({ name, mode, outcome, reinit }) => ({
       name, mseProgramSwitch: mode, mseOutcome: outcome, fixture: 'locProgramSwitch', silent: false, expectedFailure: null,
-      expected: { videoWidth: 640, videoHeight: 360, audioHz: outcome === 'adopt' && mode === 'program' ? 880 : 440,
+      expected: { videoWidth: reinit && outcome === 'adopt' ? mode === 'view' ? 1280 : 1920 : 640,
+        videoHeight: reinit && outcome === 'adopt' ? mode === 'view' ? 720 : 1080 : 360, audioHz: outcome === 'adopt' && mode === 'program' ? 880 : 440,
         videoFps: 24, outputKind: 'video' },
     })),
     // These cases run only when explicitly selected.

@@ -8,13 +8,14 @@ import { join } from 'node:path';
 const hash = /** @param {Uint8Array} bytes */ bytes => createHash('sha256').update(bytes).digest('hex');
 
 /**
- * Five unique LOC tracks from the existing 360p AVC + English/Spanish Opus fixture.
+ * Five mapped tracks from AVC and English/Spanish Opus inputs.
  * Only tfdt headers move; sample payloads, CTOs, durations and decoder configs do not.
  * The LOC publisher explicitly retains these on-disk origins, but paces from zero.
  * @param {string} source @param {string} destination
  * @param {Readonly<Record<string, unknown>>} provenance
+ * @param {'view' | 'program'} [reinit]
  */
-export async function prepareProgramSwitchVariant(source, destination, provenance) {
+export async function prepareProgramSwitchVariant(source, destination, provenance, reinit) {
   /** @type {import('../../examples/node-publisher/src/fixture.js').FixtureManifest} */
   const original = JSON.parse(await readFile(join(source, 'manifest.json'), 'utf8'));
   const video = original.tracks.find(track => track.name === 'video-360' && track.role === 'video');
@@ -32,14 +33,15 @@ export async function prepareProgramSwitchVariant(source, destination, provenanc
   const loc = await tsImport('../../examples/node-publisher/src/loc-fixture.ts', import.meta.url);
   /** @type {typeof import('../../packages/loc/src/index.js')} */
   const headers = await tsImport('../../packages/loc/src/index.ts', import.meta.url);
-  // The demo relay's fixed names are opaque wire identifiers. Every video
-  // clone still declares its actual 640x360 dimensions and identical AVC init;
-  // the suffix never selects or relabels the encoded rendition.
+  const view = reinit === 'view' ? original.tracks.find(t => t.name === 'video-720') : video;
+  const program = reinit === 'program' ? original.tracks.find(t => t.name === 'video-1080') : video;
+  assert.ok(view && program, 'Missing separate video encode');
+  const { childBoxes } = await tsImport('../../packages/locmaf/src/iso-box.ts', import.meta.url);
   const definitions = /** @type {const} */ ([
     { key: 'oldVideo', input: video, name: 'video-360', renderGroup: 1, altGroup: 1, offsetUs: 0n },
     { key: 'oldAudio', input: english, name: 'audio-en', renderGroup: 1, altGroup: 2, offsetUs: 0n },
-    { key: 'viewVideo', input: video, name: 'video-720', renderGroup: 1, altGroup: 4, offsetUs: 700_000_000n },
-    { key: 'nextVideo', input: video, name: 'video-1080', renderGroup: 2, altGroup: 11, offsetUs: 90_000_000n },
+    { key: 'viewVideo', input: view, name: 'video-720', renderGroup: 1, altGroup: 4, offsetUs: 700_000_000n },
+    { key: 'nextVideo', input: program, name: 'video-1080', renderGroup: 2, altGroup: 11, offsetUs: 90_000_000n },
     { key: 'nextAudio', input: spanish, name: 'audio-es', renderGroup: 2, altGroup: 12, offsetUs: 900_000_000n },
   ]);
   /** @type {import('../../examples/node-publisher/src/fixture.js').FixtureTrack[]} */
@@ -57,6 +59,20 @@ export async function prepareProgramSwitchVariant(source, destination, provenanc
     const { input, name, offsetUs } = definition;
     const initData = await readFile(join(source, input.name, input.init));
     const context = format.parseLocmafTrackContext(initData);
+    if (reinit && input.role === 'video') {
+      const config = format.codecDescriptionFromInit(initData);
+      assert.ok(config && config.length >= 4);
+      assert.equal(input.codec, `avc1.${Buffer.from(config.subarray(1, 4)).toString('hex')}`);
+      // Read the VisualSampleEntry dimensions from this single-track fixture.
+      let start = 0, end = initData.length;
+      for (const type of ['moov', 'trak', 'mdia', 'minf', 'stbl', 'stsd', 'avc1']) {
+        const entries = childBoxes(initData, start, end, 'fixture');
+        const entry = entries.find(/** @param {{type:string}} box */ box => box.type === type);
+        assert.ok(entry);
+        start = entry.contentStart + (type === 'stsd' ? 8 : 0); end = entry.end;
+      }
+      assert.deepEqual([initData.readUInt16BE(start + 24), initData.readUInt16BE(start + 26)], [input.width, input.height]);
+    }
     const delta = offsetUs * BigInt(context.timescale) / 1_000_000n;
     assert.equal(delta * 1_000_000n, offsetUs * BigInt(context.timescale), `${name}: offset must be exact ticks`);
     const meta = { ...input, name, renderGroup: definition.renderGroup, altGroup: definition.altGroup,
@@ -102,6 +118,8 @@ export async function prepareProgramSwitchVariant(source, destination, provenanc
     timing[definition.key] = { name, sourceTrack: input.name, role: input.role, renderGroup: definition.renderGroup,
       altGroup: definition.altGroup, offsetUs: String(offsetUs), firstPresentationTimeUs: String(firstUs),
       firstLocTimeUs: String(firstLocUs), timescale: context.timescale, samples: durationTicks.length,
+      trackId: context.trackId, codec: input.codec, init: initData.toString('base64'),
+      ...(input.width && input.height ? { width: input.width, height: input.height } : {}),
       compositionOffsetsTicks, durationTicks };
   }
   const { oldVideo, oldAudio, viewVideo, nextVideo, nextAudio } = timing;
@@ -109,11 +127,24 @@ export async function prepareProgramSwitchVariant(source, destination, provenanc
   for (const [target, origin, delta] of /** @type {const} */ ([[viewVideo, oldVideo, 700_000_000n], [nextVideo, oldVideo, 90_000_000n],
     [nextAudio, oldAudio, 900_000_000n]])) {
     assert.equal(BigInt(target.firstPresentationTimeUs) - BigInt(origin.firstPresentationTimeUs), delta, `${target.name}: wrong raw offset`);
-    assert.deepEqual(target.durationTicks, origin.durationTicks, `${target.name}: pacing changed`);
-    assert.deepEqual(target.compositionOffsetsTicks, origin.compositionOffsetsTicks, `${target.name}: CTOs changed`);
+    for (const field of /** @type {const} */ (['durationTicks', 'compositionOffsetsTicks'])) {
+      assert.deepEqual(target[field].map(t => BigInt(t) * BigInt(origin.timescale)),
+        origin[field].map(t => BigInt(t) * BigInt(target.timescale)), `${target.name}: ${field} changed`);
+    }
+  }
+  if (reinit) {
+    const target = reinit === 'view' ? viewVideo : nextVideo;
+    assert.notEqual(target.trackId, oldVideo.trackId);
+    assert.notEqual(target.timescale, oldVideo.timescale);
+    assert.notEqual(target.init, oldVideo.init);
+    assert.equal(target.codec === oldVideo.codec, reinit === 'view');
+    if (reinit === 'program') {
+      assert.notEqual(nextAudio.trackId, oldAudio.trackId);
+      assert.notEqual(nextAudio.init, oldAudio.init);
+    }
   }
   /** @type {import('./program-switch.fixture.mjs').ProgramSwitchVariant} */
-  const variant = { kind: 'header-timing-rewrite', metadataOnly: false, mediaBytesUnchanged: false, encodedPayloadUnchanged: true,
+  const variant = { ...(reinit && { reinit }), kind: 'header-timing-rewrite', metadataOnly: false, mediaBytesUnchanged: false, encodedPayloadUnchanged: true,
     tracks: { oldVideo, oldAudio, viewVideo, nextVideo, nextAudio }, fileHashes, encodedPayloadProof,
     maps: {
       program: { video: { sourceTimeUs: nextVideo.firstPresentationTimeUs, referenceTimeUs: oldAudio.firstPresentationTimeUs },

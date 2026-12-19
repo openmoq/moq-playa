@@ -132,3 +132,18 @@ describe('optional queue refusal and public facade bridge', () => {
     sensor.dispose();
   });
 });
+
+it('records adapter init bytes at entry and observes settlement and failure without changing ownership', async () => {
+  const f = sourceDouble(), sensor = observeMseProgramSwitch();
+  const change = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('rejected'));
+  f.source.changeType = change;
+  sensor.source(f.source);
+  const bytes = Uint8Array.of(1, 2, 3);
+  const pending = f.source.changeType('video', 'avc1.42c028', bytes);
+  bytes.fill(0);
+  expect(sensor.snapshot().retypes[0]).toMatchObject({ role: 'video', codec: 'avc1.42c028', init: 'AQID', settledAtMs: null });
+  await pending;
+  await expect(f.source.changeType('audio', 'opus', bytes)).rejects.toThrow('rejected');
+  expect(sensor.snapshot().retypes.map(r => [r.settledAtMs! >= r.startedAtMs, r.failed])).toEqual([[true, false], [true, true]]);
+  sensor.dispose(); expect(f.source.changeType).toBe(change);
+});
