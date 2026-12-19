@@ -50,6 +50,8 @@ export default defineConfig({
       '@openmoq/loc': resolve(__dirname, '../packages/loc/src/index.ts'),
       '@openmoq/locmaf': resolve(__dirname, '../packages/locmaf/src/index.ts'),
       '@openmoq/playback': resolve(__dirname, '../packages/playback/src/index.ts'),
+      '@openmoq/devtools-protocol': resolve(__dirname, '../packages/devtools-protocol/src/index.ts'),
+      '@openmoq/devtools/connection': resolve(__dirname, '../packages/devtools/src/connection.ts'),
       '@openmoq/devtools/player': resolve(__dirname, '../packages/devtools/src/player.ts'),
       '@openmoq/devtools': resolve(__dirname, '../packages/devtools/src/index.ts'),
       '@openmoq/player/diagnostics': resolve(__dirname, '../packages/player/src/media-diagnostics.ts'),

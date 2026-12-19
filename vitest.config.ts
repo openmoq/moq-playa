@@ -31,6 +31,7 @@ export default defineConfig({
       '@openmoq/devtools-probe': resolve(__dirname, 'packages/devtools-probe/src/index.ts'),
       '@openmoq/devtools-protocol/fixtures': resolve(__dirname, 'packages/devtools-protocol/src/fixtures.ts'),
       '@openmoq/devtools-protocol': resolve(__dirname, 'packages/devtools-protocol/src/index.ts'),
+      '@openmoq/devtools/connection': resolve(__dirname, 'packages/devtools/src/connection.ts'),
       '@openmoq/devtools/player': resolve(__dirname, 'packages/devtools/src/player.ts'),
       '@openmoq/devtools': resolve(__dirname, 'packages/devtools/src/index.ts'),
       '@openmoq/transport/trace-recorder': resolve(__dirname, 'packages/transport/src/qlog/trace-recorder.ts'),

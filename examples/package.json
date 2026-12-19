@@ -14,7 +14,8 @@
     "@openmoq/playback": "workspace:*",
     "@openmoq/player": "workspace:*",
     "@openmoq/browser": "workspace:*",
-    "@openmoq/playa": "workspace:*"
+    "@openmoq/playa": "workspace:*",
+    "@openmoq/devtools": "workspace:*"
   },
   "devDependencies": {
     "vite": "^6.4.3"

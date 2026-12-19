@@ -15,6 +15,8 @@ import { broadcastStatsOptions, formatPublisherStats } from '../shared/publisher
  * @module
  */
 
+import { DiagnosticRegistry, installDiagnosticBridge, type PageBridge } from '@openmoq/devtools';
+import { installConnectionDiagnostics } from '@openmoq/devtools/connection';
 import { MoqtConnection } from '@openmoq/webtransport';
 import { varint } from '@openmoq/transport';
 import { BroadcastSession } from './broadcast-session.js';
@@ -35,6 +37,32 @@ import {
 // ─── URL params ──────────────────────────────────────────────────────
 
 const params = new URLSearchParams(window.location.search);
+const modes = params.getAll('devtools');
+const exposure = modes.length === 1 && (modes[0] === 'development' || modes[0] === 'production') ? modes[0] : null;
+
+// Discovery can precede Camera. Keep one bridge across successive broadcasts.
+let diagnostics: { registry: DiagnosticRegistry; bridge: PageBridge } | null = null;
+if (exposure) {
+  const indicator = document.getElementById('devtools-mode')!;
+  let registry: DiagnosticRegistry | undefined;
+  try {
+    registry = new DiagnosticRegistry();
+    diagnostics = { registry, bridge: installDiagnosticBridge(registry) };
+    indicator.textContent = `Playa DevTools enabled (${exposure})`;
+    window.addEventListener('pagehide', event => {
+      if (event.persisted || !diagnostics) return;
+      const current = diagnostics;
+      diagnostics = null;
+      try { current.bridge.dispose(); } finally { current.registry.dispose(); }
+    });
+  } catch {
+    diagnostics?.bridge.dispose();
+    diagnostics = null;
+    registry?.dispose();
+    indicator.textContent = 'Playa DevTools bridge unavailable';
+  }
+}
+
 const videoCodec = params.get('codec') ?? 'avc1.42001f'; // Baseline Level 3.1 (720p)
 const videoBitrate = parseInt(params.get('bitrate') ?? '2000', 10) * 1000;
 const keyframeInterval = parseInt(params.get('keyframe') ?? '60', 10);
@@ -105,6 +133,7 @@ const locVersion = locParam === '1' ? 1 : locParam === '5' ? 5 : 4;
     if (sCodec.value !== 'avc1.42001f') np.set('codec', sCodec.value);
     if (sBitrate.value !== '2000') np.set('bitrate', sBitrate.value);
     if (sKeyframe.value !== '60') np.set('keyframe', sKeyframe.value);
+    if (exposure) np.set('devtools', exposure);
     const qs = np.toString();
     window.location.href = window.location.pathname + (qs ? '?' + qs : '');
   });
@@ -355,6 +384,13 @@ async function startBroadcast(source: 'camera' | 'screen'): Promise<void> {
       const stats = createConnectionStatsSource(conn, broadcastStatsOptions(namespace.split('/'), {
         catalog: () => session.publishedCatalog, publisher: session.publisher, capture: capture!, video: videoEncoder!, audio: audioEncoder,
       }));
+      if (diagnostics && exposure) {
+        try {
+          ctx.adopt(installConnectionDiagnostics(conn, { registry: diagnostics.registry, exposure, source: stats }), handle => handle.dispose());
+        } catch {
+          log('DevTools diagnostics unavailable for this broadcast.');
+        }
+      }
       const timer = setInterval(() => {
         void stats.getStats().then(report => {
           if (currentAttempt === attempt) statsEl.textContent = formatPublisherStats(report);

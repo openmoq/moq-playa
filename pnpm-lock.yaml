@@ -64,6 +64,9 @@ importers:
       '@openmoq/browser':
         specifier: workspace:*
         version: link:../packages/browser
+      '@openmoq/devtools':
+        specifier: workspace:*
+        version: link:../packages/devtools
       '@openmoq/loc':
         specifier: workspace:*
         version: link:../packages/loc
