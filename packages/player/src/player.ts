@@ -221,6 +221,8 @@ const CATALOG_FILL = CURRENT_GROUP_FILL;
 
 /** Max time (ms) to wait for a keyframe during make-before-break switch. */
 const SWITCH_STAGING_TIMEOUT_MS = 3_000;
+// NextGroupStart can leave a live video target waiting a full Group (draft-18 §5.1.2).
+const MEDIA_SELECTION_NEXT_GROUP_TIMEOUT_MS = 10_000;
 const SWITCH_WARM_TIMEOUT_MS = 10_000;
 /** Leave a wall-clock reserve before prepared historical video exhausts its native coast. */
 const HISTORICAL_SWITCH_RESERVE_MS = 100;
@@ -7255,9 +7257,7 @@ export class MoqtPlayer {
 
   private async runPreparedMediaSelection(txn: MediaSelectionTxn, cancelled: Promise<void>): Promise<void> {
     const required = [...txn.outputs.values()];
-    const budget = this.config.connectionTimeoutMs && this.config.connectionTimeoutMs > 0
-      ? Math.min(this.config.connectionTimeoutMs, SWITCH_STAGING_TIMEOUT_MS) : SWITCH_STAGING_TIMEOUT_MS;
-    const timer = setTimeout(() => this.failMediaSelection(txn, new Error('Audio selection timed out')), budget);
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const guard = async <T>(work: Promise<T>): Promise<T> => {
       const result = await Promise.race([work.then(value => ({ value })), cancelled.then(() => null)]);
       if (result === null) throw txn.failure ?? new Error('Audio selection cancelled');
@@ -7265,6 +7265,12 @@ export class MoqtPlayer {
       return result.value;
     };
     try {
+      const subscribeOptions = buildSubscribeOptions(this.config);
+      const liveOptions = subscribeOptions ?? defaultMediaSubscriptionFilter(true);
+      const ceiling = txn.outputs.get('video')?.target.isLive === true && liveOptions.subscriptionFilter?.type === 'NextGroupStart'
+        ? MEDIA_SELECTION_NEXT_GROUP_TIMEOUT_MS : SWITCH_STAGING_TIMEOUT_MS;
+      const budget = Math.min(this.config.connectionTimeoutMs || SWITCH_STAGING_TIMEOUT_MS, ceiling);
+      timer = setTimeout(() => this.failMediaSelection(txn, new Error('Audio selection timed out')), budget);
       for (const output of required) {
         const track = output.target;
         const inline = this.decodeResolvedInlineInitData(track, txn.catalog);
@@ -7277,7 +7283,7 @@ export class MoqtPlayer {
         if (allowed === null) throw new Error('Media subscription cancelled by beforeSubscribe');
       }
       await guard(this.issuePreparedMedia(txn, required.map(output => ({ track: output.target, mediaType: output.role })), txn.catalog,
-        () => this.assertMediaSelection(txn), id => this.pendingAliasBinds.add(id)));
+        subscribeOptions, () => this.assertMediaSelection(txn), id => this.pendingAliasBinds.add(id)));
       this.validatePreparedMediaOutputs(txn);
       for (const output of required) {
         const track = output.target;
@@ -8056,7 +8062,7 @@ export class MoqtPlayer {
     };
     prep.controller = chosen.controller;
 
-    await this.issuePreparedMedia(txn, required, catalog, () => this.assertMigrationLive(txn), undefined, true);
+    await this.issuePreparedMedia(txn, required, catalog, buildSubscribeOptions(this.config), () => this.assertMigrationLive(txn), undefined, true);
     this.revalidateCandidateSelection(prep);
 
     // ── Changed initialization: reconfigure, or decline ─────────────────
@@ -8094,10 +8100,9 @@ export class MoqtPlayer {
   /** The same request, initialization and readiness authority for either preparation. */
   private async issuePreparedMedia(txn: PreparedMediaAttempt,
     required: ReadonlyArray<{ track: CatalogTrack; mediaType: 'video' | 'audio' }>, catalog: CatalogState,
-    assertLive: () => void, onClaim?: (id: bigint) => void, continuing = false): Promise<void> {
+    subscribeOptions: ReturnType<typeof buildSubscribeOptions>, assertLive: () => void, onClaim?: (id: bigint) => void, continuing = false): Promise<void> {
     const prep = txn.prep!;
     const conn = txn.conn;
-    const subscribeOptions = buildSubscribeOptions(this.config);
     // The candidate addresses each track by the identity the CATALOG gives
     // it, exactly as startup does — a request computed once from config would
     // send one namespace while the hook, the credentials and the selection

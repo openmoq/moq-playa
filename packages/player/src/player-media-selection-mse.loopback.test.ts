@@ -43,6 +43,15 @@ async function beginProgram(f: Fixture, holdAudio = false) {
   expect(state.status, String(state.error)).toBe('pending');
   return { current, before, events, release, selecting, state };
 }
+async function beginView(f: Fixture, signal?: AbortSignal) {
+  const current = await reference(f);
+  const selecting = f.player.selectMedia({ videoTrack: mseMediaRefs.viewVideo }, { ...(signal ? { signal } : {}), timeline: {
+    kind: 'reference-map', referenceToken: current.token, video: { sourceTimeUs: 700_000_000n, referenceTimeUs: 1_000_000_000n } } });
+  const state = watch(selecting);
+  await flush(512);
+  expect(state.status, String(state.error)).toBe('pending');
+  return { selecting, state };
+}
 function noTargetAppend(f: Fixture) {
   expect(f.appendCalls.filter(append => [31, 41, 51].includes(append.marker))).toEqual([]);
 }
@@ -61,6 +70,52 @@ function oldPhysicalStateRetained(f: Fixture) {
   expect(f.installed.get('video')).toEqual(f.headers.video); expect(f.installed.get('audio')).toEqual(f.headers.audio);
   expect(f.sourceMutations.filter(event => ['reset', 'destroy', 'changeType'].includes(event.kind))).toEqual([]);
 }
+
+it.each(['view', 'program', 'explicit NextGroupStart'] as const)('waits for a delayed live Group for %s', async mode => {
+  const f = await mediaSelectionMseFixture({ timeoutMs: 10_000, config: mode === 'explicit NextGroupStart'
+    ? { subscriptionFilter: { type: 'NextGroupStart' }, subscriberPriority: 100 } : {} });
+  vi.useFakeTimers();
+  try {
+    const program = mode === 'program', target = program ? 'nextVideo' : 'viewVideo';
+    const operation = program ? await beginProgram(f) : await beginView(f);
+    await f.accept(target);
+    if (program) await f.accept('nextAudio');
+    expect(f.wire.server.session.getIncomingSubscription(f.wire.request(mseMediaRefs[target]).id)?.remoteFilterType).toBe('NextGroupStart');
+    await vi.advanceTimersByTimeAsync(5_500);
+    expect(operation.state.status).toBe('pending');
+    await oldStillSubmits(f);
+    await f.send(target, program ? 90_080_000n : 700_080_000n, 0n, 40_000n);
+    if (program) {
+      noTargetAppend(f);
+      await f.send('nextAudio', 900_080_000n);
+    }
+    await operation.selecting;
+    expect(f.player.selection.video).toEqual(identity(mseMediaRefs[target]));
+    expect(f.player.selection.audio).toEqual(identity(program ? mseMediaRefs.nextAudio : mseMediaRefs.oldAudio));
+    expect(f.appendCalls.filter(a => a.marker === (program ? 31 : 51))).toHaveLength(1);
+  } finally { await f.destroy(); vi.useRealTimers(); }
+});
+
+it.each([
+  { label: 'live ceiling', options: {}, deadline: 10_000 },
+  { label: 'short connection timeout', options: { timeoutMs: 100 }, deadline: 100 },
+  { label: 'finite video', options: { finiteView: true }, deadline: 3_000 },
+  { label: 'explicit LargestObject', options: { config: { subscriptionFilter: { type: 'LargestObject' as const } } }, deadline: 3_000 },
+  { label: 'priority without filter', options: { config: { subscriberPriority: 100 } }, deadline: 3_000 },
+])('bounds a silent view by $label', async ({ options, deadline }) => {
+  const f = await mediaSelectionMseFixture({ timeoutMs: 60_000, ...options });
+  vi.useFakeTimers();
+  try {
+    const operation = await beginView(f);
+    await f.accept('viewVideo');
+    await vi.advanceTimersByTimeAsync(deadline - 1);
+    expect(operation.state.status).toBe('pending');
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(operation.selecting).rejects.toThrow(/timed out/i);
+    expect(f.wire.stopped).toContain(f.wire.request(mseMediaRefs.viewVideo).id);
+    noTargetAppend(f); await oldStillSubmits(f);
+  } finally { await f.destroy(); vi.useRealTimers(); }
+});
 
 it('starts exact-tuple old A/V through real same-config CMAF assembly and recorded source offsets', async () => {
   const f = await mediaSelectionMseFixture();
@@ -144,10 +199,8 @@ it('adopts same-init MSE A/V namespace tuples together with distinct raw PTS pla
 it('maps an MSE view using the adopted reference while retaining the exact audio owner and its request', async () => {
   const f = await mediaSelectionMseFixture();
   try {
-    const current = await reference(f), before = f.player.selection, events = f.selections.length;
-    const selecting = f.player.selectMedia({ videoTrack: mseMediaRefs.viewVideo }, { timeline: {
-      kind: 'reference-map', referenceToken: current.token, video: { sourceTimeUs: 700_000_000n, referenceTimeUs: 1_000_000_000n } } });
-    const state = watch(selecting); await flush(512); expect(state.status, String(state.error)).toBe('pending');
+    const before = f.player.selection, events = f.selections.length;
+    const { selecting, state } = await beginView(f);
     await f.accept('viewVideo'); await f.send('oldAudio', 1_000_080_000n, 2n); await f.send('viewVideo', 700_080_000n, 0n, 40_000n);
     await flush(512); expect(state.status, String(state.error)).toBe('fulfilled'); await selecting;
     expect(f.player.selection.video).toEqual(identity(mseMediaRefs.viewVideo));

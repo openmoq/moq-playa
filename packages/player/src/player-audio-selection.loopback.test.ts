@@ -331,7 +331,7 @@ describe.each(drafts)('same declared audio set draft %s', draft => {
 
 describe.each(drafts)('audio candidate ownership draft %s', draft => {
   it.each(['cmaf', 'loc'] as const)('late %s ACK after deadline cannot retire English', async path => {
-    const f = await audioSelectionFixture(draft, { path });
+    const f = await audioSelectionFixture(draft, { path, config: { connectionTimeoutMs: 10_000 } });
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     let release = async () => {};
     try {
@@ -339,7 +339,8 @@ describe.each(drafts)('audio candidate ownership draft %s', draft => {
       await flush(512); release = await f.wire.holdAck(refs.spanish);
       await f.wire.accept(refs.spanish, 301n);
       expect(settled.status).toBe('pending'); oldIsOwned(f);
-      await vi.advanceTimersByTimeAsync(3_001); await flush(512);
+      await vi.advanceTimersByTimeAsync(2_999); expect(settled.status).toBe('pending');
+      await vi.advanceTimersByTimeAsync(1); await flush(512);
       expect(settled.status).toBe('rejected'); await expect(selecting).rejects.toThrow();
       await release(); await oldStillPlays(f);
       expect(f.player.selection.audio).toEqual(identity(refs.english));
