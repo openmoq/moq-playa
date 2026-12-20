@@ -144,7 +144,20 @@ async function prepare(kind: Kind, fixture: Fixture) {
       return wait(() => active.size === 0, `native append ${index}`);
     };
     for (const index of fixture.prefix) await issue(index);
-    if (candidate) {
+    if (kind === 'zero-window' && source) {
+      const tailGroup = BigInt(fixture.frames[fixture.tail]!.group);
+      const headGroup = BigInt(fixture.frames[fixture.head]!.group);
+      const head = issue(fixture.head);
+      assert('zero window issued the head immediately', operations.at(-1)?.index === fixture.head);
+      await head;
+      assert('later audio group committed', source.getCommittedGroupFloor('audio', 'audio-8k') === headGroup);
+      assert('older audio remains eligible before discontinuity', !source.isStaleGroup('audio', 'audio-8k', tailGroup));
+
+      // Retire the old timeline before its outstanding tail arrives.
+      source.clearTimeline('audio', 'audio-8k');
+      assert('retired audio tail is stale', source.isStaleGroup('audio', 'audio-8k', tailGroup));
+      await issue(fixture.tail);
+    } else if (candidate) {
       // No await between these submissions: awaiting head would expire its hold.
       const head = issue(fixture.head);
       const tail = issue(fixture.tail);

@@ -26,6 +26,17 @@ describe('native audio PCM gate assessment', () => {
     expect(assessAudioOrder(rows).failures).toContain('mandatory omission control distinguishes a 1024-sample deficit');
     expect(assessAudioOrder(rows.slice(0, 3)).passed).toBe(false);
   });
+  it('requires both a stale tail discard and a one-packet deficit for zero window', () => {
+    const appended = row('candidate').tokens;
+    const control = { ...row('omitted-tail', 9216), kind: 'zero-window',
+      tokens: appended.map(token => token.index === 8
+        ? { index: 8, terminals: [{ state: 'discarded', reason: 'stale group' }] } : token) };
+    expect(assessAudioOrder([...healthy(), control]).passed).toBe(true);
+    expect(assessAudioOrder([...healthy(), { ...control, tokens: appended }]).failures)
+      .toContain('zero-window: exactly-once token outcomes');
+    expect(assessAudioOrder([...healthy(), { ...control, active: row('in-order').active }]).failures)
+      .toContain('zero-window control distinguishes a 1024-sample deficit');
+  });
   it('rejects a one-packet candidate loss while healthy controls still pass', () => {
     const rows = healthy(); rows[2] = row('candidate', 9216);
     expect(assessAudioOrder(rows).failures).toContain('candidate span matches healthy within 16 samples');

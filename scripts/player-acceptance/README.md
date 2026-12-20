@@ -242,8 +242,8 @@ ranges are retained only as diagnostics because they can conceal missing audio.
 This constrained fixture establishes output duration and native append ordering,
 not arbitrary-codec fidelity, exact packet identity from decoded PCM or A/V sync.
 
-`--zero-window-control` also tests the adapter with reordering disabled: its
-committed-group guard discards the old tail and must show the expected deficit.
+`--zero-window-control` checks immediate head append, then retires the audio timeline.
+The previously eligible tail must be discarded as stale and PCM must lose 1024 samples.
 `--native-diagnostic` records raw MSE receiving reordered packets without assuming
 that every browser must reproduce a particular loss. The media workflow runs the
 mandatory gate and zero-window control. FFmpeg and Chrome are required; browser
