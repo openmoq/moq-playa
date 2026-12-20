@@ -11378,7 +11378,10 @@ export class MoqtPlayer {
     const roles = (['video', 'audio'] as const).filter(role => this._selection[role] !== null);
     return Math.min(...roles.map(role => {
       const newest = record.newest.get(role);
-      return newest === undefined ? -Infinity : sync.computeAudioRenderTime(newest)?.offsetUs ?? -Infinity;
+      if (newest === undefined) return -Infinity;
+      // Compare both source epochs on the continuing presentation timeline.
+      const offset = role === 'audio' ? this.audioPresentationOffsetUs : this.videoPresentationOffsetUs;
+      return sync.computeAudioRenderTime(newest + offset)?.offsetUs ?? -Infinity;
     }));
   }
 

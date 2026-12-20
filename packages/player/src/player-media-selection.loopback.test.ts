@@ -101,6 +101,42 @@ describe('LOC18 media selection', () => {
     } finally { await f.destroy(); }
   });
 
+  it.each([
+    ['aligned', 10_000_000n, 10_000_000n],
+    ['mapped', 100_000_000n, 910_000_000n],
+  ] as const)('measures live lead on the continuing clock after program switch (%s)', async (_, video, audio) => {
+    const f = await mediaSelectionFixture();
+    try {
+      f.player.play();
+      const jumps: (number | undefined)[] = [];
+      f.player.on('recovery_action', ({ action }) => {
+        if (action.type === 'jump_to_live' && action.trigger === 'latency') jumps.push(action.byMs);
+      });
+      const current = await reference(f), referenceTimeUs = 10_000_000n;
+      const selecting = f.player.selectMedia(nextProgram, { timeline: { kind: 'reference-map', referenceToken: current.token,
+        video: { sourceTimeUs: video, referenceTimeUs }, audio: { sourceTimeUs: audio, referenceTimeUs } } });
+      await flush(512); await f.accept('nextVideo'); await f.accept('nextAudio');
+      // Pace both tracks past the one-second automatic jump threshold.
+      for (let i = 0n; i <= 65n; i++) {
+        const elapsed = 80_000n + i * 20_000n;
+        await f.send('nextVideo', video + elapsed, i);
+        await f.send('nextAudio', audio + elapsed, i);
+        f.tick();
+        if (i === 0n) await selecting;
+      }
+      expect.soft(jumps).toEqual([]);
+      expect.soft(f.scheduledAudio.at(-1)).toMatchObject({ key: 'nextAudio', rawTimestampUs: Number(audio + 1_380_000n) });
+      expect(f.player.jumpToLive()).toBe(false);
+      // A real lead on both tracks still permits a manual jump.
+      await f.send('nextVideo', video + 5_000_000n, 66n);
+      expect(f.player.jumpToLive()).toBe(false);
+      await f.send('nextAudio', audio + 5_000_000n, 66n);
+      expect(f.player.jumpToLive()).toBe(true);
+      await f.send('nextAudio', audio + 8_000_000n, 67n);
+      expect(f.player.jumpToLive()).toBe(false);
+    } finally { await f.destroy(); }
+  });
+
   it('adopts a jointly mapped pair once while preserving raw timestamps and enqueue/schedule times', async () => {
     const f = await mediaSelectionFixture();
     try {

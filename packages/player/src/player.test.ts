@@ -3631,13 +3631,13 @@ describe('MoqtPlayer', () => {
           playbackIntent: boolean;
           stateMachine: { transition(state: 'playing'): void };
           _selection: { video: unknown };
-          livePlaybackRecord(): { newest: Map<string, number>; since: number | null };
+          livePlaybackRecord(): { newest: Map<string, bigint>; since: number | null };
           syncController: { hasReference: boolean; computeAudioRenderTime(): { offsetUs: number }; advanceReference(byUs: number): void; slipReference(byUs: number): void };
           commandDispatcher: { dispatch(command: unknown): void };
         };
         internal.stateMachine.transition('playing');
         internal._selection = { ...internal._selection, video: { name: 'video' } };
-        const record = { newest: new Map([['video', 10_000_000], ['audio', 10_000_000]]), since: 0 };
+        const record = { newest: new Map([['video', 10_000_000n], ['audio', 10_000_000n]]), since: 0 };
         vi.spyOn(internal, 'livePlaybackRecord').mockReturnValue(record);
         vi.spyOn(internal.syncController, 'hasReference', 'get').mockReturnValue(true);
         vi.spyOn(internal.syncController, 'computeAudioRenderTime').mockReturnValue({ offsetUs: 5_000_000 });
