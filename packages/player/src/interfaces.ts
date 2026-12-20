@@ -658,6 +658,12 @@ export interface MediaSourceLike extends VideoPlayoutCounters {
 
   /** Per-source replay state; display names remain unchanged when an opaque key is supplied. */
   getCommittedGroupFloor?(mediaType: 'video' | 'audio', trackName: string, sourceKey?: string): bigint | undefined;
+  /**
+   * Whether media from `groupId` is stale: below the committed floor and, where
+   * the sink can tell, already passed by playback. Sinks without it fall back to
+   * the committed floor alone.
+   */
+  isStaleGroup?(mediaType: 'video' | 'audio', trackName: string, groupId: bigint, sourceKey?: string): boolean;
   clearTimeline?(mediaType: 'video' | 'audio', trackName: string, sourceKey?: string): void;
 
   /**

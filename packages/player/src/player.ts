@@ -3309,9 +3309,7 @@ export class MoqtPlayer {
       if (selected && identityKey(selected.namespaceFields, selected.name) === this.mediaKey(trackName, mediaType, BigInt(obj.trackAlias))
           && floor !== undefined && groupId < floor) { this.discardMediaInput(input, 'stale group'); return; }
     } else if (!(this.pendingVideoSwitch && mediaType === 'video' && this.isVideoSwitchAlias(BigInt(obj.trackAlias), 'new'))) {
-      const floor = sourceKey === undefined ? this.mediaSource?.getCommittedGroupFloor?.(mediaType, trackName)
-        : this.mediaSource?.getCommittedGroupFloor?.(mediaType, trackName, sourceKey);
-      if (floor !== undefined && groupId < floor) { this.discardMediaInput(input, 'stale group'); return; }
+      if (this.isStaleMediaGroup(mediaType, trackName, groupId, sourceKey)) { this.discardMediaInput(input, 'stale group'); return; }
     }
     // Frame reader owns bounded parsing and its own per-carrier input frontier.
     if (this.locmafFramePath) {
@@ -3380,14 +3378,26 @@ export class MoqtPlayer {
     }
 
     // Early stale-group drop, as for CMAF.
-    if (this.mediaSource && 'getCommittedGroupFloor' in this.mediaSource) {
-      const floor = sourceKey === undefined ? this.mediaSource.getCommittedGroupFloor?.(mediaType, trackName)
-        : this.mediaSource.getCommittedGroupFloor?.(mediaType, trackName, sourceKey);
-      if (floor !== undefined && groupId < floor) { this.discardMediaInput(input, 'stale group'); return; }
-    }
+    if (this.isStaleMediaGroup(mediaType, trackName, groupId, sourceKey)) { this.discardMediaInput(input, 'stale group'); return; }
 
     if (this.cmafAssembler) this.recordDeliveredObject(obj);
     this.pushCmafInput(mediaType, trackName, groupId, decoded.bytes, input, sourceKey, undefined, lagOwner);
+  }
+
+  /**
+   * Early stale-group check: the sink's own verdict when it has one (an audio
+   * group playback has not yet passed is not stale), else the committed floor.
+   */
+  private isStaleMediaGroup(mediaType: 'video' | 'audio', trackName: string, groupId: bigint, sourceKey: string | undefined): boolean {
+    const sink = this.mediaSource;
+    if (!sink) return false;
+    if (sink.isStaleGroup) {
+      return sourceKey === undefined ? sink.isStaleGroup(mediaType, trackName, groupId)
+        : sink.isStaleGroup(mediaType, trackName, groupId, sourceKey);
+    }
+    const floor = sourceKey === undefined ? sink.getCommittedGroupFloor?.(mediaType, trackName)
+      : sink.getCommittedGroupFloor?.(mediaType, trackName, sourceKey);
+    return floor !== undefined && groupId < floor;
   }
 
   /** Count reconstruction and pre-init rawBoxes validation through the same group-health policy. */
@@ -5593,11 +5603,7 @@ export class MoqtPlayer {
       // MSE has already committed. Prevents late-arriving old groups from
       // poisoning the assembler's patchEpoch (false backward-bmd detection).
       const groupId = BigInt(obj.groupId);
-      if (this.mediaSource && 'getCommittedGroupFloor' in this.mediaSource) {
-        const floor = sourceKey === undefined ? this.mediaSource.getCommittedGroupFloor?.(mediaType, trackName)
-          : this.mediaSource.getCommittedGroupFloor?.(mediaType, trackName, sourceKey);
-        if (floor !== undefined && groupId < floor) { this.discardMediaInput(input, 'stale group'); return; }
-      }
+      if (this.isStaleMediaGroup(mediaType, trackName, groupId, sourceKey)) { this.discardMediaInput(input, 'stale group'); return; }
 
       // Feed through assembler: pairs moof+mdat per group, patches tfdt, emits segments.
       if (this.cmafAssembler) this.recordDeliveredObject(obj);

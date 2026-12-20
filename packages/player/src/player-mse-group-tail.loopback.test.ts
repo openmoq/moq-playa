@@ -436,3 +436,18 @@ it.each(['datagram', 'stream'] as const)('real stream-zero FIN waits only its ow
     expect(f.errors).toEqual([]); expect(f.wireErrors).toEqual([]);
   } finally { release(); stop(); await settle(); await f.destroy(); }
 });
+
+it.each([true, false])('early stale-group drop follows the sink verdict for an older group past the receiving wait, stale=%s', async stale => {
+  const f = await fixture();
+  try {
+    await f.send(1n, 0n, 0); await f.send(2n, 0n, 60, true);
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(f.adapter.getCommittedGroupFloor('video', 'video', JSON.stringify([['review', 'picture'], 'video']))).toBe(2n);
+    const verdict = vi.spyOn(f.adapter, 'isStaleGroup').mockReturnValue(stale);
+    const appended = vi.spyOn(f.adapter, 'appendChunk');
+    await f.send(1n, 1n, 20, true);
+    expect(verdict).toHaveBeenCalledWith('video', 'video', 1n, JSON.stringify([['review', 'picture'], 'video']));
+    expect(appended.mock.calls.some(call => call[3] === 1n)).toBe(!stale);
+    expect(f.errors).toEqual([]);
+  } finally { await f.destroy(); }
+});
