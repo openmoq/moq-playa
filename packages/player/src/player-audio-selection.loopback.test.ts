@@ -1,5 +1,6 @@
 /** Actual 16/18/22 SUBSCRIBE bytes and public pipeline/source boundaries. No native PCM claims. */
 import { describe, expect, it, vi } from 'vitest';
+import { MessageParam } from '@openmoq/transport';
 import { flush } from '../../webtransport/src/testkit/loopback.js';
 import { encodeLocHeaders, parseLocHeaders, locWireProfileForDraft } from '@openmoq/loc';
 import { LocmafTrackDecoder, parseLocmafTrackContext, readCmafChunkSamples } from '@openmoq/locmaf';
@@ -329,6 +330,58 @@ describe.each(drafts)('same declared audio set draft %s', draft => {
   });
 });
 
+it.each(['same-set', 'reference-map'])('waits for the next live CMAF audio Group with %s', async mode => {
+  const mapped = mode === 'reference-map';
+  const f = await audioSelectionFixture(18, { path: 'cmaf', crossSet: mapped, config: { connectionTimeoutMs: 10_000 } });
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    const reference = mapped ? await primeReference(f) : null;
+    const selecting = f.player.selectAudioTrack(refs.spanish, reference ? { timeline: { kind: 'reference-map',
+      referenceToken: reference.token, sourceTimeUs: 100_000_000n, referenceTimeUs: 10_000_000n } } : undefined);
+    const state = watch(selecting);
+    await f.wire.accept(refs.spanish, 301n, new Map([[MessageParam.LARGEST_OBJECT, [{ group: 70n, object: 1n }]]]));
+    const id = f.wire.request(refs.spanish).id;
+    const incoming = f.wire.server.session.getIncomingSubscription(id)!;
+    expect(incoming.isActive).toBe(true);
+    expect(incoming.remoteFilterType).toBe('NextGroupStart');
+    expect(incoming.locationWindow?.start).toEqual({ group: 71n, object: 0n });
+    await vi.advanceTimersByTimeAsync(5_500);
+    expect(state.status, String(state.error)).toBe('pending');
+    expect(f.wire.stopped).not.toContain(id);
+    await oldStillPlays(f, 2n);
+    await targetMedia(f, 71n, 0n, BigInt(f.nowUs + 20_000) + (mapped ? 90_000_000n : 0n));
+    expect(state.status, String(state.error)).toBe('fulfilled');
+    await selecting;
+    expect(f.player.selection.audio).toEqual(identity(refs.spanish));
+    expect(f.sourceAppends.at(-1)?.track).toBe(refs.spanish.name);
+    expect(f.wire.stopped).toContain(f.wire.request(refs.english).id);
+    expect(f.wire.stopped).not.toContain(f.wire.request(refs.video).id);
+    expect(f.errors).toEqual([]);
+  } finally { await f.destroy(); vi.useRealTimers(); }
+});
+
+it.each([
+  { label: 'live ceiling', options: {}, deadline: 10_000 },
+  { label: 'short connection timeout', options: { config: { connectionTimeoutMs: 1_000 } }, deadline: 1_000 },
+  { label: 'finite audio', options: { finite: true }, deadline: 3_000 },
+  { label: 'LargestObject', options: { config: { subscriptionFilter: { type: 'LargestObject' as const } } }, deadline: 3_000 },
+])('bounds a silent audio selection by $label', async ({ options, deadline }) => {
+  const f = await audioSelectionFixture(18, { path: 'cmaf', ...options,
+    config: { connectionTimeoutMs: 60_000, ...options.config } });
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    const selecting = f.player.selectAudioTrack(refs.spanish);
+    const state = watch(selecting);
+    await f.wire.accept(refs.spanish, 301n);
+    await vi.advanceTimersByTimeAsync(deadline - 1);
+    expect(state.status).toBe('pending');
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(selecting).rejects.toThrow('Audio selection timed out');
+    expect(f.wire.stopped).toContain(f.wire.request(refs.spanish).id);
+    oldIsOwned(f);
+  } finally { await f.destroy(); vi.useRealTimers(); }
+});
+
 describe.each(drafts)('audio candidate ownership draft %s', draft => {
   it.each(['cmaf', 'loc'] as const)('late %s ACK after deadline cannot retire English', async path => {
     const f = await audioSelectionFixture(draft, { path, config: { connectionTimeoutMs: 10_000 } });
@@ -339,7 +392,7 @@ describe.each(drafts)('audio candidate ownership draft %s', draft => {
       await flush(512); release = await f.wire.holdAck(refs.spanish);
       await f.wire.accept(refs.spanish, 301n);
       expect(settled.status).toBe('pending'); oldIsOwned(f);
-      await vi.advanceTimersByTimeAsync(2_999); expect(settled.status).toBe('pending');
+      await vi.advanceTimersByTimeAsync(9_999); expect(settled.status).toBe('pending');
       await vi.advanceTimersByTimeAsync(1); await flush(512);
       expect(settled.status).toBe('rejected'); await expect(selecting).rejects.toThrow('Audio selection timed out');
       await release(); await oldStillPlays(f);

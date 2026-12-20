@@ -221,7 +221,7 @@ const CATALOG_FILL = CURRENT_GROUP_FILL;
 
 /** Max time (ms) to wait for a keyframe during make-before-break switch. */
 const SWITCH_STAGING_TIMEOUT_MS = 3_000;
-// NextGroupStart can leave a live video target waiting a full Group (draft-18 §5.1.2).
+// NextGroupStart can leave a live target waiting a full Group (draft-18 §5.1.2).
 const MEDIA_SELECTION_NEXT_GROUP_TIMEOUT_MS = 10_000;
 const SWITCH_WARM_TIMEOUT_MS = 10_000;
 /** Leave a wall-clock reserve before prepared historical video exhausts its native coast. */
@@ -7366,7 +7366,7 @@ export class MoqtPlayer {
     try {
       const subscribeOptions = buildSubscribeOptions(this.config, txn.conn.draftVersion);
       const liveOptions = withDefaultFilter(subscribeOptions, defaultMediaSubscriptionFilter(true));
-      const ceiling = txn.outputs.get('video')?.target.isLive === true && liveOptions.subscriptionFilter?.type === 'NextGroupStart'
+      const ceiling = required.some(output => output.target.isLive === true) && liveOptions.subscriptionFilter?.type === 'NextGroupStart'
         ? MEDIA_SELECTION_NEXT_GROUP_TIMEOUT_MS : SWITCH_STAGING_TIMEOUT_MS;
       const budget = Math.min(this.config.connectionTimeoutMs || SWITCH_STAGING_TIMEOUT_MS, ceiling);
       timer = setTimeout(() => this.failMediaSelection(txn, new Error(`${selectionLabel(txn)} selection timed out`)), budget);

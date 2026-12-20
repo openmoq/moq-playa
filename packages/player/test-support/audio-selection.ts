@@ -68,8 +68,8 @@ export function audioPeer(draft: AudioDraft) {
       void connected.catch(error => { errors.push(error); });
       return a;
     },
-    async accept(ref: AudioRef, alias: bigint) {
-      await flush(256); await server.acceptSubscribe(request(ref).id, alias);
+    async accept(ref: AudioRef, alias: bigint, parameters?: MessageParameters) {
+      await flush(256); await server.acceptSubscribe(request(ref).id, alias, parameters ? { parameters } : undefined);
       aliases.set(key(ref), alias); await flush(256);
     },
     async reject(ref: AudioRef) {

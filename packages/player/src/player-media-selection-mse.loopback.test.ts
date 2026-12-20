@@ -121,8 +121,12 @@ it.each([
   } finally { await f.destroy(); vi.useRealTimers(); }
 });
 
-it('keeps the three-second staging limit for selectMedia changing only audio', async () => {
-  const f = await mediaSelectionMseFixture({ timeoutMs: 60_000, tracks: { nextAudio: { renderGroup: 1, altGroup: 21 } } });
+it.each([
+  { label: 'delayed next Group', config: {}, deadline: null },
+  { label: 'silent NextGroupStart', config: {}, deadline: 10_000 },
+  { label: 'LargestObject', config: { subscriptionFilter: { type: 'LargestObject' as const } }, deadline: 3_000 },
+])('bounds selectMedia changing only audio with $label', async ({ config, deadline }) => {
+  const f = await mediaSelectionMseFixture({ timeoutMs: 60_000, config, tracks: { nextAudio: { renderGroup: 1, altGroup: 21 } } });
   vi.useFakeTimers();
   try {
     const current = await reference(f);
@@ -132,7 +136,17 @@ it('keeps the three-second staging limit for selectMedia changing only audio', a
     await flush(512);
     expect(state.status, String(state.error)).toBe('pending');
     await f.accept('nextAudio');
-    await vi.advanceTimersByTimeAsync(2_999);
+    if (deadline === null) {
+      await vi.advanceTimersByTimeAsync(5_500);
+      expect(state.status, String(state.error)).toBe('pending');
+      oldIsOwned(f);
+      await f.send('nextAudio', 900_080_000n, 0n, 10_000n);
+      await selecting;
+      expect(f.player.selection.audio).toEqual(identity(mseMediaRefs.nextAudio));
+      expect(f.player.selection.video).toEqual(identity(mseMediaRefs.oldVideo));
+      return;
+    }
+    await vi.advanceTimersByTimeAsync(deadline - 1);
     expect(state.status).toBe('pending');
     await vi.advanceTimersByTimeAsync(1);
     await expect(selecting).rejects.toThrow('Media selection timed out');
