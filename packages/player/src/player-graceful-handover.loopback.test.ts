@@ -2397,3 +2397,36 @@ it('keeps LOC cues through rollback and moves them before old close without late
     expect(cues).toEqual(['old', 'new', 'after']);
   } finally { gate.resolve(); await h.destroy(); }
 });
+
+for (const sap of [false, true]) {
+  it.each([false, true])(`freezes the ${sap ? 'SAP' : 'event'} replay floor across a lagging move (silent hop %s)`, async silent => {
+    const payload = eventCatalog(18, sap ? eventTrack('events', ['video'], 'org.ietf.moq.cmsf.sap') : eventTrack());
+    const cue = (time: number) => json([sap ? { l: [3, 0], data: [1, time] } : { m: time, data: time }]);
+    for (const explicit of [true, false]) {
+      const h = await fixture(18, { oldCatalog: payload, config: { disableAudio: true,
+        ...(explicit ? { subscriptionFilter: { type: 'LargestObject' as const } } : {}) } });
+      const times: number[] = [];
+      h.player.on('event_timeline', e => times.push(e.records[0]!.data as number));
+      h.player.on('sap_event', e => times.push(e.entries[0]!.earliestPresentationTimeMs!));
+      try {
+        await h.old.accept('events', 300n);
+        await h.old.send('events', cue(5), 1n, 5n);
+        expect(times).toEqual([5]);
+        const largest = { group: 1n, object: 3n };
+        await move(h, 18, true, payload);
+        await h.next.accept('events', 300n, largest);
+        if (silent) {
+          await move(h, 18, true, payload, true);
+          await h.third.accept('events', 300n, largest);
+        }
+        const relay = silent ? h.third : h.next;
+        await relay.send('events', cue(5), 1n, 5n);
+        expect(times).toEqual(explicit ? [5, 5] : [5]);
+        await relay.send('events', cue(5), 1n, 6n);
+        await relay.send('events', cue(30), 3n);
+        await relay.send('events', cue(20), 2n);
+        expect(times.slice(explicit ? 2 : 1)).toEqual([5, 30, 20]);
+      } finally { await h.destroy(); }
+    }
+  });
+}

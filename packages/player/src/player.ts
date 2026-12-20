@@ -96,7 +96,7 @@ import type { ObjectRoutingContext, ObjectRoutingDiscardReason, ObjectDeliveryAd
 import { liveLocContexts } from './loc-live-context.js';
 import { SubscriptionManager, type TrackPackaging } from './subscription-manager.js';
 import { extractLargestLocation } from './player-message.js';
-import { WarmStartHead } from './warm-start-head.js';
+import { WarmStartHead, type WarmStartLocation } from './warm-start-head.js';
 
 interface LivenessRestart {
   goingAwayReason?: string;
@@ -1814,6 +1814,7 @@ export class MoqtPlayer {
   private _mediaSubsFailed = 0;
 
   /** Only playback-admitted Objects advance the handover watermark. */
+  private eventLocations = new Map<string, { floor: WarmStartLocation | undefined; delivered: WarmStartLocation | undefined }>();
   private readonly deliveredLocations = new WeakMap<object, { group: bigint; object: bigint }>();
   private readonly deliverySubscriptions = new Map<bigint, object>();
   private readonly pipelineSubscriptions = new WeakMap<PlaybackPipeline, object>();
@@ -5709,6 +5710,13 @@ export class MoqtPlayer {
       const key = this.mediaKey(trackName, undefined, BigInt(obj.trackAlias));
       const catalogTrack = catalog?.tracks.find(track => this.initKey(track) === key);
       const eventType = catalogTrack?.eventType ?? '';
+      const progress = this.eventLocations.get(key);
+      const group = BigInt(obj.groupId), object = BigInt(obj.objectId);
+      const above = (loc?: WarmStartLocation) => !loc || group > loc.group || (group === loc.group && object > loc.object);
+      if (!above(progress?.floor)) return;
+      const markEmitted = () => {
+        if (progress && above(progress.delivered)) progress.delivered = { group, object };
+      };
       const header = catalog?.msfDraft === 'draft-02' && this.connection ? this.msfSource(this.connection).header(obj.payload) : undefined;
 
       try {
@@ -5716,6 +5724,7 @@ export class MoqtPlayer {
           // CMSF SAP timeline: parse as SAP entries and emit sap_event
           // @see draft-ietf-moq-cmsf-00 §3.6.1
           const entries = parseSapTimeline(obj.payload, catalog?.msfDraft);
+          markEmitted();
           this.emitter.emit('sap_event', {
             type: 'sap_event',
             ...(header === undefined ? {} : { header }),
@@ -5726,6 +5735,7 @@ export class MoqtPlayer {
           // Generic event timeline: parse records and emit event_timeline
           // @see draft-ietf-moq-msf-00 §8.1
           const records = parseEventTimeline(obj.payload, catalog?.msfDraft);
+          markEmitted();
           this.emitter.emit('event_timeline', {
             type: 'event_timeline',
             ...(header === undefined ? {} : { header }),
@@ -15619,6 +15629,14 @@ export class MoqtPlayer {
     live: () => boolean, renewing = false): Promise<void> {
     const subscribeOptions = buildSubscribeOptions(this.config, this.connection?.draftVersion);
     const eventTimelineTracks = catalog.tracks.filter(t => t.packaging === 'eventtimeline' && dependsOnSelected(t));
+
+    if (!live()) return;
+    // Freeze only at adoption. Seed delivered with the floor so silent hops preserve it.
+    const previous = this.eventLocations;
+    this.eventLocations = new Map(this.config.subscriptionFilter === undefined ? eventTimelineTracks.map(track => {
+      const key = this.initKey(track), floor = renewing ? previous.get(key)?.delivered : undefined;
+      return [key, { floor, delivered: floor }] as const;
+    }) : []);
 
     for (const evtTrack of eventTimelineTracks) {
       if (!live()) break;
