@@ -1,3 +1,4 @@
+import { MessageParam } from '@openmoq/transport';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LocmafEncoder, LocmafGroupState, parseLocmafTrackContext, serializeLocmafObject } from '@openmoq/locmaf';
 import { buildChunk, SYNC_FLAGS } from '../../locmaf/test-support/cmaf.js';
@@ -184,4 +185,59 @@ describe.each([18, 22] as const)('live media position draft %i', draft => {
       expect(f.player.playbackPositionMs).toBe(21_000);
     } finally { await f.destroy(); }
   });
+});
+
+it('pairs facade stall and unstall on the live bridge after seek(duration)', async () => {
+  vi.stubGlobal('VideoDecoder', class {}); vi.stubGlobal('AudioDecoder', class {});
+  let now = 1000;
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+  const f = await locSeekFixture(18, false, true, { isLive: true, producingOutput: true, createPlayer: facade });
+  const player = facades.at(-1)!;
+  const stall = vi.fn(), unstall = vi.fn();
+  player.on('stall', stall); player.on('unstall', unstall);
+  const frame = (timestamp: bigint) => ({
+    payload: Uint8Array.of(0, 0, 0, 2, 0x65, 0x88),
+    extensions: encodeLocHeaders({ timestamp, timescale: 1000n, videoFrameMarking: { independent: true,
+      startOfFrame: true, endOfFrame: true, discardable: false, baseLayerSync: false, temporalId: 0 } },
+    { wireProfile: locWireProfileForDraft(18), locVersion: 4 }),
+  });
+  try {
+    player.play(); await player.seek(player.duration!); await flush(512);
+    const id = f.fetchIds[0]!;
+    await f.server.acceptFetch(id, { endOfTrack: 0, endLocation: { group: 4n, object: 0n } });
+    const stream = await f.server.openFetchStream(id);
+    await f.server.sendFetchObject(stream, { groupId: 4n, subgroupId: 0n, objectId: 0n, publisherPriority: 128, ...frame(3000n) });
+    await f.server.closeFetchStream(stream); await flush(512);
+    // Advance the index beyond the seek group so preparation can prove its boundary.
+    const entries = [[1000, [3, 0], 0], [3000, [4, 0], 0], [3200, [5, 0], 0], [3300, [5, 1], 0]] as const;
+    await f.updateTimeline(entries);
+    const next = f.fetchIds[1]!;
+    await f.server.acceptFetch(next, { endOfTrack: 0, endLocation: { group: 5n, object: 0n } });
+    const page = await f.server.openFetchStream(next);
+    await f.server.sendFetchObject(page, { groupId: 5n, subgroupId: 0n, objectId: 0n, publisherPriority: 128, ...frame(3200n) });
+    await f.server.closeFetchStream(page); await flush(512);
+    expect(f.seeked).toHaveBeenCalledOnce();
+    now += 300; f.advance(400_000); await flush(512);
+    await f.updateTimeline([...entries, [4100, [6, 0], 0]]);
+    const subs = f.requests.filter(r => r.name === 'video');
+    expect(subs).toHaveLength(2);
+    const head = { group: 6n, object: 0n }; f.publishHead('video', head);
+    await f.server.acceptSubscribe(subs[1]!.id, 401n, { parameters: new Map([[MessageParam.LARGEST_OBJECT, [head]]]) }); await flush(512);
+    const join = f.joins.at(-1)!;
+    await f.server.acceptFetch(join.id, { endOfTrack: 0, endLocation: f.server.resolveJoiningFetch(join.id).endLocation });
+    const prefix = await f.server.openFetchStream(join.id);
+    await f.server.sendFetchObject(prefix, { groupId: 6n, subgroupId: 0n, objectId: 0n, publisherPriority: 128, ...frame(4100n) });
+    await f.server.closeFetchStream(prefix); await flush(512);
+    now += 800; f.advance(1_200_000); await flush(512);
+    expect(f.outputs[0]!.draw).toHaveBeenCalledTimes(2);
+    now += 700; f.advance(1_900_000);
+    expect(stall).toHaveBeenCalledExactlyOnceWith({ durationMs: 700 });
+    const live = await f.server.openSubgroup(401n, 7n, 0n, { publisherPriority: 128, hasExtensions: true, endOfGroup: true });
+    const { payload, extensions } = frame(5000n);
+    await f.server.sendObject(live, 0n, payload, extensions); await f.server.closeSubgroup(live); await flush(512);
+    now += 200; f.advance(2_100_000);
+    expect(f.outputs[0]!.draw).toHaveBeenCalledTimes(3);
+    expect(unstall).toHaveBeenCalledExactlyOnceWith({ durationMs: 900 });
+    expect(f.player.stats).toMatchObject({ stallCount: 1, totalStallDurationMs: 900 });
+  } finally { clock.mockRestore(); await f.destroy(); }
 });

@@ -71,6 +71,10 @@ for (const draft of [18, 22] as const) {
     for (const action of ['live', 'fatal', 'pause', 'seek', 'destroy', 'newer', 'newer-fails', 'newer-lands', 'empty', 'deadline', 'partial', 'observer', 'unsupported', 'position-timeout', 'position-ended', 'nonlive', 'ended', 'selection', 'migration', 'goaway'] as const) {
     if (action !== 'unsupported' && action !== 'position-timeout' && action !== 'position-ended') it(`draft ${draft} resumes frame output at live after a landed page ${refusal ? 'refusal' : 'timeout'} (${action})`, async () => {
       vi.useFakeTimers();
+      const recovered = vi.fn();
+      const returning = action === 'live' && refusal;
+      let now = 1000;
+      if (returning) vi.spyOn(performance, 'now').mockImplementation(() => now);
       let releaseLate!: () => void, holdLate = false;
       const late = new Promise<void>(resolve => { releaseLate = resolve; });
       const transform = async <T>(object: T): Promise<T> => { if (holdLate) await late; return object; };
@@ -79,7 +83,13 @@ for (const draft of [18, 22] as const) {
       const errors = vi.fn(); f.player.on('error', errors);
       try {
         await f.player.seek(2000); await flush(256);
+        if (returning) f.player.on('stall_recovered', recovered);
         await landFrame(f, 0);
+        if (returning) {
+          now += 700;
+          f.outputs[0]!.renderer.renderTick?.(100_000);
+          expect(f.player.stats.stallCount).toBe(1);
+        }
         expect(f.seeked).toHaveBeenCalledOnce(); expect(f.fetchIds).toHaveLength(2);
         const continuity = vi.spyOn(f.outputs[0]!.renderer, 'breakVideoContinuity');
         if (action.startsWith('newer')) { await vi.advanceTimersByTimeAsync(50); await f.player.seek(2000); await flush(512); }
@@ -193,7 +203,16 @@ for (const draft of [18, 22] as const) {
           const draws = f.outputs[0]!.draw.mock.calls.length; await f.player.destroy(); releaseLate(); await flush(512);
           expect(f.outputs[0]!.draw).toHaveBeenCalledTimes(draws); expect(errors).toHaveBeenCalledOnce(); return;
         }
+        if (returning) {
+          expect(f.player.stats.totalStallDurationMs).toBe(0);
+          expect(recovered).not.toHaveBeenCalled();
+          now += 200;
+        }
         f.advance(200_000); await flush(512);
+        if (returning) {
+          expect(recovered).toHaveBeenCalledExactlyOnceWith({ type: 'stall_recovered', durationMs: 900 });
+          expect(f.player.stats.totalStallDurationMs).toBe(900);
+        }
         expect(errors).toHaveBeenCalledOnce();
         if (action === 'ended') { expect(f.player.state).toBe('playing'); return; }
         expect(f.outputs[0]!.draw.mock.calls.length).toBeGreaterThan(1);
@@ -746,4 +765,68 @@ for (const draft of [18, 22] as const) it(`draft ${draft} settles an interrupted
       expect(errors.mock.calls.map(([event]) => event.error.severity)).toEqual(['degraded', 'degraded', 'fatal']);
       expect(f.player.state).toBe('error');
     } finally { await f.destroy(); }
+});
+
+it.each(['preparing', 'rejected', 'adopted', 'pause', 'destroy', 'end', 'fatal'] as const)(
+  'keeps only the current seek stall during %s', async action => {
+    const f = await locSeekFixture(18, false, true, { isLive: true, producingOutput: true,
+      timeline: [[1000, [3, 0], 0], [3000, [4, 0], 0], [5000, [5, 0], 0]] });
+    const stalled = vi.fn(), recovered = vi.fn(), recovery = vi.fn();
+    f.player.on('stall', stalled); f.player.on('stall_recovered', recovered); f.player.on('recovery_action', recovery);
+    try {
+      await f.player.seek(2000); await flush(256); await landFrame(f, 0);
+      const { renderer } = f.outputs[0]!;
+      const complete = renderer.onStallRecovered;
+      if (action === 'pause') delete renderer.cancelStallEpisode;
+      renderer.onStall?.(650);
+      expect(stalled).toHaveBeenCalledExactlyOnceWith({ type: 'stall', durationMs: 650 });
+      expect(recovery).not.toHaveBeenCalled();
+      expect(f.player.stats).toMatchObject({ stallCount: 1, totalStallDurationMs: 0 });
+      if (action === 'pause') f.player.pause();
+      else if (action === 'destroy') await f.player.destroy();
+      else if (action === 'end') {
+        // End delivery while the renderer still owns the last queued frame.
+        const { activeLocSeek } = f.player as unknown as { activeLocSeek: { playback: LocSeekPlayback } };
+        activeLocSeek.playback.endInput('video');
+        renderer.onStall?.(700);
+      } else if (action === 'fatal') {
+        await f.server.rejectFetch(f.fetchIds[1]!, 3n, 'history unavailable'); await flush(512);
+        await f.server.rejectSubscribe(f.requests.at(-1)!.id, 3n, 'live unavailable'); await flush(512);
+        expect(f.player.state).toBe('error');
+      } else {
+        await f.player.seek(2000); await flush(512);
+        expect(f.fetchIds).toHaveLength(3);
+        if (action === 'adopted') { await landFrame(f, 2); expect(f.seeked).toHaveBeenCalledTimes(2); }
+        if (action === 'rejected') { await f.server.rejectFetch(f.fetchIds[2]!, 3n, 'unavailable'); await flush(512); }
+      }
+      complete?.(900); complete?.(1000);
+      const resumes = action === 'preparing' || action === 'rejected';
+      expect(stalled).toHaveBeenCalledOnce();
+      expect(recovered).toHaveBeenCalledTimes(resumes ? 1 : 0);
+      expect(f.player.stats.totalStallDurationMs).toBe(resumes ? 900 : 0);
+    } finally { await f.destroy(); }
+  });
+
+it('reports a historical draw after a stall and ignores a paused preview', async () => {
+  let now = 1000;
+  vi.spyOn(performance, 'now').mockImplementation(() => now);
+  const f = await locSeekFixture(22, false, true, { isLive: true, producingOutput: true,
+    timeline: [[1000, [3, 0], 0], [3000, [4, 0], 0], [5000, [5, 0], 0]] });
+  const stall = vi.fn(), recovered = vi.fn();
+  f.player.on('stall', stall); f.player.on('stall_recovered', recovered);
+  try {
+    await f.player.seek(2000); await flush(256); await landFrame(f, 0);
+    now += 700; f.advance(800_000);
+    expect(stall).toHaveBeenCalledExactlyOnceWith({ type: 'stall', durationMs: 700 });
+    now += 200; f.advance(1_000_000);
+    expect(f.outputs[0]!.draw).toHaveBeenCalledTimes(2);
+    expect(recovered).toHaveBeenCalledExactlyOnceWith({ type: 'stall_recovered', durationMs: 900 });
+    f.player.pause(); await f.player.seek(2000); await flush(512);
+    await landFrame(f, f.fetchIds.length - 1);
+    expect(f.seeked).toHaveBeenCalledTimes(2);
+    const preview = f.outputs.at(-1)!.renderer;
+    preview.onStall?.(700); preview.onStallRecovered?.(950);
+    expect(stall).toHaveBeenCalledOnce(); expect(recovered).toHaveBeenCalledOnce();
+    expect(f.player.stats).toMatchObject({ stallCount: 1, totalStallDurationMs: 900 });
+  } finally { await f.destroy(); }
 });

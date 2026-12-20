@@ -407,3 +407,69 @@ for (const reenter of [false, true]) it(`commits terminal state before seek clea
     expect.soft(errors).toHaveBeenCalledOnce(); expect.soft(closed).toHaveBeenCalledOnce();
   } finally { await f.destroy(); }
 });
+
+it.each(['draw', 'pause', 'refused'] as const)('settles an open seek stall at quality handover (%s)', async outcome => {
+  const { f, video, audio } = await playingWithFutureCut();
+  const stalled = vi.fn(), recovered = vi.fn();
+  f.player.on('stall', stalled); f.player.on('stall_recovered', recovered);
+  try {
+    video.renderer.onStall?.(700);
+    const operation = f.player.selectVideoTrack({ name: 'alternate-video', namespace: ns }).then(() => 'ok', () => 'failed');
+    await flush(512);
+    const target = f.outputs[1]!;
+    target.renderer.onStall?.(600);
+    expect(stalled).toHaveBeenCalledExactlyOnceWith({ type: 'stall', durationMs: 700 });
+    if (outcome === 'refused') {
+      await f.server.rejectFetch(f.fetchIds.at(-1)!, 3n, 'unavailable'); await flush(512);
+      expect(await operation).toBe('failed');
+      expect(f.player.selection.video?.name).toBe('video');
+      video.renderer.onStallRecovered?.(900);
+    } else {
+      await supplyTarget(f);
+      expect(f.player.selection.video?.name).toBe('alternate-video');
+      expect(target.draw).not.toHaveBeenCalled();
+      video.renderer.onStallRecovered?.(800); video.renderer.onStall?.(600);
+      expect(stalled).toHaveBeenCalledOnce();
+      expect(recovered).not.toHaveBeenCalled();
+      expect(f.player.stats.totalStallDurationMs).toBe(0);
+      if (outcome === 'pause') {
+        f.player.pause(); await flush(512);
+        expect(await operation).toBe('failed');
+        target.renderer.onStallRecovered?.(900);
+        expect(recovered).not.toHaveBeenCalled();
+        expect(f.player.stats.totalStallDurationMs).toBe(0);
+        return;
+      }
+      await drawTarget(f, audio);
+      expect(await operation).toBe('ok');
+      expect(target.draw).toHaveBeenCalledOnce();
+      target.renderer.onStallRecovered?.(901);
+    }
+    expect(recovered).toHaveBeenCalledExactlyOnceWith({ type: 'stall_recovered', durationMs: 900 });
+    expect(f.player.stats).toMatchObject({ stallCount: 1, totalStallDurationMs: 900 });
+    if (outcome === 'draw') {
+      target.renderer.onStall?.(600); target.renderer.onStallRecovered?.(750);
+      expect(recovered).toHaveBeenCalledTimes(2);
+      expect(f.player.stats).toMatchObject({ stallCount: 2, totalStallDurationMs: 1650 });
+    }
+  } finally { await f.destroy(); }
+});
+
+it('keeps live audio intact when restarting only stalled historical video', async () => {
+  const f = await landed(true, true, true);
+  try {
+    await bridge(f, 'audio', 402n);
+    const { renderer, decoder } = f.outputs[0]!, audio = f.audioOutputs[0]!;
+    const audioFlush = vi.spyOn(audio.output, 'flush');
+    vi.mocked(decoder.reset).mockClear();
+    renderer.onStall?.(600);
+    // Force just the restart boundary after one role has bridged.
+    const { activeLocSeek } = f.player as unknown as { activeLocSeek: { playback: { restartInput(): void } } };
+    activeLocSeek.playback.restartInput();
+    expect(audioFlush).not.toHaveBeenCalled();
+    expect(decoder.reset).toHaveBeenCalledTimes(2);
+    expect(f.player.stats.totalStallDurationMs).toBe(0);
+    renderer.onStallRecovered?.(750);
+    expect(f.player.stats).toMatchObject({ stallCount: 1, totalStallDurationMs: 750 });
+  } finally { await f.destroy(); }
+});

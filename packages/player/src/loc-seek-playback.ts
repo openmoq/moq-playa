@@ -134,6 +134,8 @@ interface Options {
   readonly isCurrent: () => boolean;
   readonly adopt: (prepared: PreparedFramePipelines) => void;
   readonly onPosition: (positionMs: number, location: LocVideoRolePreparation['location']) => void;
+  readonly onStall?: (durationMs: number) => boolean;
+  readonly onStallRecovered?: (durationMs: number, countDuration: boolean) => void;
   readonly onFirstFrame: () => void;
   readonly onFrameRendered: (captureTimestampUs: bigint, actualRenderUs: number) => void;
   readonly onCommand: (command: DecoderCommand) => void;
@@ -181,6 +183,8 @@ export class LocSeekPlayback {
   private audioOffset = 0n;
   private stopped = false;
   private adopted = false;
+  private videoDisplaced = false;
+  private stallOnsetMs: number | null = null;
   private positioned = false;
   private playing: boolean;
   private frozen = false;
@@ -300,6 +304,11 @@ export class LocSeekPlayback {
         videoReplacement: { sync: graph.pipelines.syncController, placement, playbackDelayUs: () => graph.pipelines.getRenderCushionUs?.() ?? 0, onReady: options.onReady },
         isCurrent: current, adopt() {}, onPosition: time => {
           const failures: unknown[] = [];
+          // Only the new picture proves recovery across a renderer change.
+          if (child.stallOnsetMs !== null) {
+            try { child.completeStall(Math.max(0, child.options.clock.now() / 1000 - child.stallOnsetMs), true); }
+            catch (error) { failures.push(error); }
+          }
           try { retireOld(); } catch (error) { failures.push(error); }
           if (current()) { try { options.onPresented(time); } catch (error) { failures.push(error); } }
           if (failures.length) {
@@ -338,6 +347,8 @@ export class LocSeekPlayback {
               || this.videoOwner !== expected || this.videoCandidate !== handle) throw new Error('Video candidate cannot commit at its cut');
           // Publication precedes all callback-bearing retirement and adoption.
           committed = true; this.videoCandidate = null; this.preparingVideo = null; this.checkVideoCut = null; this.videoOwner = owner; this.activeVideo = child;
+          child.stallOnsetMs = old.stallOnsetMs;
+          old.stallOnsetMs = null;
           if (old !== this) this.retiringVideos.add(old);
           const failures: unknown[] = [];
           try { old.detachVideoInput(); } catch (error) { failures.push(error); }
@@ -365,7 +376,19 @@ export class LocSeekPlayback {
     } catch (error) { cancel(); throw error; }
   }
 
+  private ownsStall(): boolean {
+    // Displaced video can still be current while its last frames drain.
+    return this.adopted && this.playing && !this.changingPlayback && !this.frozen && !this.videoDisplaced && this.current();
+  }
+
+  private completeStall(durationMs: number, countDuration: boolean): void {
+    if (!this.ownsStall() || !countDuration || this.stallOnsetMs === null) return;
+    this.stallOnsetMs = null;
+    this.options.onStallRecovered?.(durationMs, countDuration);
+  }
+
   private detachVideoInput(): void {
+    this.videoDisplaced = true;
     const state = this.roles.get('video');
     if (!state) return;
     if (state.live) state.live.closed = true;
@@ -465,7 +488,14 @@ export class LocSeekPlayback {
         graph = createFramePipelines(this.options.config, this.options.clock, info, {
           onFirstFrame: () => { if (this.adopted && this.current() && !this.frozen) this.options.onFirstFrame(); },
           onFrameRendered: (capture, actual) => { if (this.adopted && this.current() && !this.frozen) this.options.onFrameRendered(capture, actual); },
-          onStall() {},
+          onStall: durationMs => {
+            if (!this.ownsStall()) return false;
+            this.stallOnsetMs = this.options.clock.now() / 1000 - durationMs;
+            if (this.ownsStall() && this.options.onStall?.(durationMs)) return true;
+            this.stallOnsetMs = null;
+            return false;
+          },
+          onStallRecovered: (durationMs, countDuration = true) => this.completeStall(durationMs, countDuration),
           onDecodeError: (_role, error) => this.fail(error),
           onFeedback: feedback => { this.pipeline(feedback.mediaType)?.handleFeedback(feedback); this.wake(); },
           onCommand: command => this.command(command),
@@ -592,6 +622,7 @@ export class LocSeekPlayback {
     // preparation until existing children have completed their pause cleanup.
     const priorTransition = this.changingPlayback;
     this.changingPlayback = true;
+    if (!playing) this.stallOnsetMs = null;
     try {
       const failures: unknown[] = [];
       for (const release of [() => this.videoCandidate?.cancel(), () => this.activeVideo?.setPlaying(playing, positionMs),
@@ -659,6 +690,7 @@ export class LocSeekPlayback {
   cancel(): void {
     if (this.stopped) return;
     this.stopped = true;
+    this.stallOnsetMs = null;
     this.borrowed = null;
     if (this.timer !== null) { clearTimeout(this.timer); this.timer = null; }
     const failures: unknown[] = [];

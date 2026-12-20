@@ -2327,11 +2327,20 @@ export class MoqtPlayer {
     preparing?: boolean; drained?: boolean; attach?: () => void;
   }>>();
   private readonly terminalMediaSubscriptions = new WeakSet<object>();
+  private reportStallRecovery(durationMs: number, countDuration = true): void {
+    if (!countDuration || this.videoDeliveryEnding()) return;
+    this._stats.recordStallRecovered(durationMs);
+    this.emitter.emit('stall_recovered', { type: 'stall_recovered', durationMs });
+  }
+
   private videoDeliveryEnding(): boolean {
-    if (this.isTerminalState() || this.videoPipeline?.isEnding) return true;
+    if (this.isTerminalState()) return true;
     const loc = this.activeLocSeek;
-    if (loc && !loc.retired && loc.connection === this.connection
-        && (loc.playback.isEnding('video') || [...loc.bridges].some(owner => owner.role === 'video' && owner.ending))) return true;
+    // Seek playback holds pipeline track end across pages, even while more input is expected.
+    if (loc && !loc.retired && loc.connection === this.connection) {
+      return loc.playback.isEnding('video') || [...loc.bridges].some(owner => owner.role === 'video' && owner.ending);
+    }
+    if (this.videoPipeline?.isEnding) return true;
     const attempt = this.activeMseSeek, output = this.ownedSeekOutput;
     const selected = this.mseSelection('video');
     if (attempt && !attempt.retired && output && attempt.connection === this.connection && attempt.source === this.mediaSource
@@ -14535,13 +14544,11 @@ export class MoqtPlayer {
         this.log.info('First frame rendered');
         this.emitter.emit('first_frame', { type: 'first_frame' });
       },
-      onStallRecovered: (durationMs, countDuration = true) => {
-        if (this.videoDeliveryEnding()) return;
-        if (countDuration) this._stats.recordStallRecovered(durationMs);
-        this.emitter.emit('stall_recovered', { type: 'stall_recovered', durationMs });
+      onStallRecovered: (durationMs, countDuration) => {
+        if (ownsCommands()) this.reportStallRecovery(durationMs, countDuration);
       },
       onStall: (durationMs) => {
-        if (this.videoDeliveryEnding()) return false;
+        if (!ownsCommands() || this.videoDeliveryEnding()) return false;
         this._stats.recordStall(durationMs);
         this.emitter.emit('stall', { type: 'stall', durationMs });
         if (this.connection?.session.state === SessionState.CLOSED) return;
@@ -18576,6 +18583,15 @@ export class MoqtPlayer {
         if (!continuation) this._stats.recordSeek('landed', epoch);
         if (!continuation) this.emitter.emit('seeked', { type: 'seeked', actualTimeMs,
           groupId: Number(actualLocation.groupId), objectId: Number(actualLocation.objectId) });
+      },
+      onStall: durationMs => {
+        if (this.activeLocSeek !== attempt || this.videoDeliveryEnding()) return false;
+        this._stats.recordStall(durationMs);
+        this.emitter.emit('stall', { type: 'stall', durationMs });
+        return true;
+      },
+      onStallRecovered: (durationMs, countDuration) => {
+        if (this.activeLocSeek === attempt) this.reportStallRecovery(durationMs, countDuration);
       },
       onFirstFrame: () => { if (live()) this.handleFirstFrameRendered(); },
       onFrameRendered: () => { if (live()) this.handleFrameRendered(); },

@@ -3562,6 +3562,25 @@ describe('MoqtPlayer', () => {
         return { player, renderer };
       }
 
+      it.each(['excluded', 'duplicate', 'paused'])('ignores %s LOC completion without an admitted episode', async kind => {
+        const { player, renderer } = await playerWithRenderer(createMockAdapter());
+        const recovered = vi.fn();
+        player.on('stall_recovered', recovered);
+        try {
+          // The catalog double leaves startup pending. Exercise pause from playing.
+          (player as unknown as { stateMachine: { transition(state: 'playing'): void } }).stateMachine.transition('playing');
+          // Model an ending delivery at detection only.
+          if (kind === 'excluded') vi.spyOn(player as unknown as { videoDeliveryEnding(): boolean }, 'videoDeliveryEnding').mockReturnValueOnce(true);
+          delete renderer.cancelStallEpisode;
+          renderer.onStall(600);
+          if (kind === 'paused') player.pause();
+          if (kind === 'duplicate') renderer.onStallRecovered(700);
+          renderer.onStallRecovered(800);
+          expect(recovered).toHaveBeenCalledTimes(kind === 'duplicate' ? 1 : 0);
+          expect(player.stats.totalStallDurationMs).toBe(kind === 'duplicate' ? 700 : 0);
+        } finally { await player.destroy(); }
+      });
+
       it('publishes detection and completion, and totals only the completion', async () => {
         const adapter = createMockAdapter();
         const { player, renderer } = await playerWithRenderer(adapter);
