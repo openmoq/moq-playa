@@ -513,7 +513,7 @@ describe.each([16, 18, 22, 23] as const)('draft-%i graceful session handover', d
     const vod = JSON.parse(dec.decode(catalog())) as { tracks: Array<{ isLive: boolean }> };
     for (const track of vod.tracks) track.isLive = false;
     const payload = enc.encode(JSON.stringify(vod));
-    const h = await fixture(draft, { oldCatalog: payload, config: { deliveryTimeoutMs: 3000 } });
+    const h = await fixture(draft, { oldCatalog: payload, config: { deliveryTimeoutMs: 3000, subgroupDeliveryTimeoutMs: 2500 } });
     const subscribe = vi.spyOn(h.next.client, 'subscribe');
     try {
       await h.old.goaway();
@@ -522,6 +522,13 @@ describe.each([16, 18, 22, 23] as const)('draft-%i graceful session handover', d
       await flush(512);
       const media = subscribe.mock.calls.filter(c => ['video', 'audio'].includes(dec.decode(c[1])));
       expect(media).toHaveLength(2);
+      for (const name of ['catalog', 'video', 'audio']) {
+        const request = h.next.requests.find(row => row.name === name);
+        expect(request, name).toBeDefined();
+        expect(request?.parameters?.get(MessageParam.DELIVERY_TIMEOUT)).toEqual(name === 'catalog' ? undefined : [3000n]);
+        expect(request?.parameters?.get(MessageParam.SUBGROUP_DELIVERY_TIMEOUT))
+          .toEqual(name === 'catalog' || draft === 16 ? undefined : [2500n]);
+      }
       for (const call of media) {
         expect(call[2]).toMatchObject({ subscriptionFilter: { type: 'AbsoluteStart', startGroup: varint(0n), startObject: varint(0n) },
           deliveryTimeout: varint(3000n) });

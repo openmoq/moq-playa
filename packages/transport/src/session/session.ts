@@ -443,11 +443,19 @@ function authorizationParameters(options: AuthorizationOptions, base?: Parameter
 
 /** Options for creating a subscription (draft-16 section 9.2.2). */
 export interface SubscribeOptions extends AuthorizationOptions {
-  /** §9.2.2.2: Duration in milliseconds. MUST be > 0. Draft 18 and later: OBJECT_DELIVERY_TIMEOUT. */
+  /**
+   * DELIVERY_TIMEOUT in milliseconds. Use a positive value or omit it to send
+   * no parameter. On draft 16, zero causes a protocol violation (§9.2.2.2).
+   * From draft 18, OBJECT_DELIVERY_TIMEOUT (0x02) accepts zero for no
+   * subscriber timeout (§8, §10.2.4). Publisher limits still apply.
+   */
   deliveryTimeout?: Varint;
   /**
-   * draft-18 §10.2.3: SUBGROUP_DELIVERY_TIMEOUT (0x06), in milliseconds. Draft 18
-   * and later only; a SUBSCRIBE on an earlier draft with it set is refused.
+   * SUBGROUP_DELIVERY_TIMEOUT (0x06) in milliseconds on draft 18 and later
+   * (§8, §10.2.3). To send no parameter, omit it. A value of zero sets no
+   * subscriber timeout. Publisher limits still apply. On earlier drafts,
+   * subscribe() throws RangeError before request ID allocation
+   * if this option is supplied.
    */
   subgroupDeliveryTimeout?: Varint;
   /** §9.2.2.3: Priority relative to other subscriptions. Range 0-255. Lower = higher priority. */

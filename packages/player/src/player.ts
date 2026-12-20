@@ -7281,8 +7281,8 @@ export class MoqtPlayer {
       return result.value;
     };
     try {
-      const subscribeOptions = buildSubscribeOptions(this.config);
-      const liveOptions = subscribeOptions ?? defaultMediaSubscriptionFilter(true);
+      const subscribeOptions = buildSubscribeOptions(this.config, txn.conn.draftVersion);
+      const liveOptions = withDefaultFilter(subscribeOptions, defaultMediaSubscriptionFilter(true));
       const ceiling = txn.outputs.get('video')?.target.isLive === true && liveOptions.subscriptionFilter?.type === 'NextGroupStart'
         ? MEDIA_SELECTION_NEXT_GROUP_TIMEOUT_MS : SWITCH_STAGING_TIMEOUT_MS;
       const budget = Math.min(this.config.connectionTimeoutMs || SWITCH_STAGING_TIMEOUT_MS, ceiling);
@@ -8109,7 +8109,7 @@ export class MoqtPlayer {
     };
     prep.controller = chosen.controller;
 
-    await this.issuePreparedMedia(txn, required, catalog, buildSubscribeOptions(this.config), () => this.assertMigrationLive(txn), undefined, true);
+    await this.issuePreparedMedia(txn, required, catalog, buildSubscribeOptions(this.config, txn.conn.draftVersion), () => this.assertMigrationLive(txn), undefined, true);
     this.revalidateCandidateSelection(prep);
 
     // ── Changed initialization: reconfigure, or decline ─────────────────

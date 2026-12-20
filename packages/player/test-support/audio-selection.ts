@@ -1,6 +1,6 @@
 /** Real MoQT peers and public adapter witnesses; no engine internals or PCM claims. */
 import { MoqtConnection } from '@openmoq/webtransport';
-import { MessageParam, createControlCodec, encodeSubgroupHeader, encodeSubgroupHeader18, encodeSubgroupObject, encodeSubgroupObject18, varint } from '@openmoq/transport';
+import { type Parameters as MessageParameters, MessageParam, createControlCodec, encodeSubgroupHeader, encodeSubgroupHeader18, encodeSubgroupObject, encodeSubgroupObject18, varint } from '@openmoq/transport';
 import { encodeLocHeaders, locWireProfileForDraft } from '@openmoq/loc';
 import { codecDescriptionFromInit, LocmafEncoder, LocmafGroupState, parseLocmafTrackContext, serializeLocmafObject } from '@openmoq/locmaf';
 import { CmafAssembler } from '../../browser/src/cmaf-assembler.js';
@@ -35,14 +35,14 @@ export function gate() {
 export function audioPeer(draft: AudioDraft) {
   const { a, b } = createLoopback();
   const client = new MoqtConnection(draft), server = new MoqtConnection(draft, { role: 'server' });
-  const requests: Array<AudioRef & { id: bigint }> = [], stopped: bigint[] = [], errors: Error[] = [];
+  const requests: Array<AudioRef & { id: bigint; parameters: MessageParameters }> = [], stopped: bigint[] = [], errors: Error[] = [];
   const control: Array<{ type: string; requestId?: string }> = [];
   const priorities = new Map<bigint, bigint>();
   const aliases = new Map<string, bigint>(), streams = new Map<string, bigint>();
   const heldResponses: Array<() => void> = [];
   let connected: Promise<void> | undefined;
-  server.onSubscribe = (id, namespace, name) => {
-    requests.push({ id, name: dec.decode(name), namespace: namespace.map(field => dec.decode(field)) });
+  server.onSubscribe = (id, namespace, name, parameters) => {
+    requests.push({ id, parameters, name: dec.decode(name), namespace: namespace.map(field => dec.decode(field)) });
   };
   server.onSubscribeClosed = id => { stopped.push(id); };
   server.onMessage = message => {

@@ -1,5 +1,6 @@
 /** Real request streams and CMAF assembly; observable append calls are not native MSE playback. */
 import { expect, it, vi } from 'vitest';
+import { MessageParam } from '@openmoq/transport';
 import { LocmafEncoder, LocmafGroupState, parseLocmafTrackContext, serializeLocmafObject } from '@openmoq/locmaf';
 import { inspectChunk } from '../../locmaf/test-support/inspect.js';
 import { buildInit } from '../../locmaf/test-support/cmaf.js';
@@ -75,12 +76,32 @@ function oldPhysicalStateRetained(f: Fixture) {
   expect(f.sourceMutations.filter(event => ['reset', 'destroy', 'changeType'].includes(event.kind))).toEqual([]);
 }
 
-it.each(['view', 'program', 'explicit NextGroupStart'] as const)('waits for a delayed live Group for %s', async mode => {
-  const f = await mediaSelectionMseFixture({ timeoutMs: 10_000, config: mode === 'explicit NextGroupStart'
-    ? { subscriptionFilter: { type: 'NextGroupStart' }, subscriberPriority: 100 } : {} });
+const deliveryTimeouts = { deliveryTimeoutMs: 3000, subgroupDeliveryTimeoutMs: 2500 };
+it.each(['view', 'program'] as const)('requests both delivery timeouts on every prepared %s output', async mode => {
+  const f = await mediaSelectionMseFixture({ timeoutMs: 10_000, config: deliveryTimeouts });
+  try {
+    if (mode === 'program') await beginProgram(f);
+    else await beginView(f);
+    const targets = mode === 'program' ? [mseMediaRefs.nextVideo, mseMediaRefs.nextAudio] : [mseMediaRefs.viewVideo];
+    for (const target of targets) {
+      const params = f.wire.request(target).parameters;
+      expect(params.get(MessageParam.DELIVERY_TIMEOUT)).toEqual([3000n]);
+      expect(params.get(MessageParam.SUBGROUP_DELIVERY_TIMEOUT)).toEqual([2500n]);
+    }
+  } finally { await f.destroy(); }
+});
+
+it.each([
+  { label: 'view', program: false, config: {} },
+  { label: 'program', program: true, config: {} },
+  { label: 'explicit NextGroupStart', program: false, config: { subscriptionFilter: { type: 'NextGroupStart' as const }, subscriberPriority: 100 } },
+  { label: 'view with delivery timeouts', program: false, config: deliveryTimeouts },
+  { label: 'program with delivery timeouts', program: true, config: deliveryTimeouts },
+])('waits for a delayed live Group for $label', async ({ program, config }) => {
+  const f = await mediaSelectionMseFixture({ timeoutMs: 10_000, config });
   vi.useFakeTimers();
   try {
-    const program = mode === 'program', target = program ? 'nextVideo' : 'viewVideo';
+    const target = program ? 'nextVideo' : 'viewVideo';
     const operation = program ? await beginProgram(f) : await beginView(f);
     await f.accept(target);
     if (program) await f.accept('nextAudio');
@@ -125,13 +146,17 @@ it.each([
   { label: 'short connection timeout', options: { timeoutMs: 100 }, deadline: 100 },
   { label: 'finite video', options: { finiteView: true }, deadline: 3_000 },
   { label: 'explicit LargestObject', options: { config: { subscriptionFilter: { type: 'LargestObject' as const } } }, deadline: 3_000 },
-  { label: 'priority without filter', options: { config: { subscriberPriority: 100 } }, deadline: 3_000 },
-])('bounds a silent view by $label', async ({ options, deadline }) => {
+  { label: 'priority without filter', options: { config: { subscriberPriority: 100 } }, deadline: 10_000 },
+])('bounds a silent view by $label', async ({ label, options, deadline }) => {
   const f = await mediaSelectionMseFixture({ timeoutMs: 60_000, ...options });
   vi.useFakeTimers();
   try {
     const operation = await beginView(f);
     await f.accept('viewVideo');
+    if (label === 'priority without filter') {
+      const id = f.wire.request(mseMediaRefs.viewVideo).id;
+      expect(f.wire.server.session.getIncomingSubscription(id)?.remoteFilterType).toBe('NextGroupStart');
+    }
     await vi.advanceTimersByTimeAsync(deadline - 1);
     expect(operation.state.status).toBe('pending');
     await vi.advanceTimersByTimeAsync(1);

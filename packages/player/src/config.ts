@@ -264,20 +264,27 @@ export interface PlaybackTuningConfig {
   readonly maxBufferDepth?: number;
 
   /**
-   * Delivery timeout in milliseconds to request from the publisher.
-   * If set, included in every media SUBSCRIBE as DELIVERY_TIMEOUT (drafts 14
-   * and 16), which draft 18 and later name OBJECT_DELIVERY_TIMEOUT.
-   * @see draft-ietf-moq-transport-16 §9.2.2.2 (DELIVERY_TIMEOUT)
+   * Object delivery timeout in milliseconds. If omitted, the player sends no
+   * DELIVERY_TIMEOUT (drafts 14 and 16) or OBJECT_DELIVERY_TIMEOUT (draft 18 and later).
+   * Applies to media subscriptions, including switches, recovery and handover,
+   * and to media and event timelines. The player excludes catalog and init
+   * subscriptions, FETCH requests and the seek-to-live bridge.
+   * A short timeout can cause a relay to reset streams or drop datagrams,
+   * losing late media or timeline updates.
+   * @see draft-ietf-moq-transport-16 §9.2.2.2 and draft-ietf-moq-transport-18 §10.2.4
    */
   readonly deliveryTimeoutMs?: number;
 
   /**
-   * Subgroup delivery timeout in milliseconds to request from the publisher.
-   * If set, included in every media SUBSCRIBE as SUBGROUP_DELIVERY_TIMEOUT on
-   * draft 18 and later, and omitted on earlier drafts, which do not define it.
-   * A relay that honours it can drop a subgroup's late objects instead of
-   * delivering them after the player has moved on.
-   * @see draft-ietf-moq-transport-18 §10.2.3 (SUBGROUP_DELIVERY_TIMEOUT)
+   * Subgroup delivery timeout in milliseconds. Set a positive safe integer
+   * or validation throws RangeError. The player requests SUBGROUP_DELIVERY_TIMEOUT
+   * on draft 18 and later. If omitted or on earlier drafts, it sends no such parameter.
+   * Applies to media subscriptions, including switches, recovery and handover,
+   * and to media and event timelines. The player excludes catalog and init
+   * subscriptions, FETCH requests and the seek-to-live bridge.
+   * A short timeout can cause a relay to reset streams or drop datagrams,
+   * losing late media or timeline updates.
+   * @see draft-ietf-moq-transport-18 §8 and §10.2.3
    */
   readonly subgroupDeliveryTimeoutMs?: number;
 
@@ -310,7 +317,10 @@ export interface PlaybackTuningConfig {
 
   /**
    * Subscription filter for media track subscriptions.
-   * Default: omitted (unfiltered — publisher sends all objects).
+   * Live tracks default to NextGroupStart and finite tracks to AbsoluteStart
+   * at group 0, object 0. Warm starts and continuing live handovers use
+   * LargestObject by default. A video switch can choose its own start group.
+   * Recovery resubscriptions use the live or finite default.
    * @see draft-ietf-moq-transport-16 §5.1.2 (Subscription Filters)
    * @see draft-ietf-moq-transport-16 §9.2.2.5 (SUBSCRIPTION_FILTER parameter)
    */

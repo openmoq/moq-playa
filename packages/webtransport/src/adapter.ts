@@ -151,15 +151,20 @@ export interface TrackSubscribeOptions extends AuthorizationOptions, RequestOwne
   /** Subscription filter (LargestObject, NextGroupStart, AbsoluteStart, etc.). */
   readonly filter?: SubscribeOptions['subscriptionFilter'];
   /**
-   * DELIVERY_TIMEOUT (§9.2.2.2), in the encoded unit expected by SUBSCRIBE — the
-   * window during which the publisher may still deliver Objects. The terminal-alias
-   * guard is floored by this so it cannot expire while late old-alias streams are
-   * still legitimately in flight (§10.11).
+   * DELIVERY_TIMEOUT in milliseconds. Use a positive value or omit it to send
+   * no parameter. On draft 16, zero causes a protocol violation (§9.2.2.2).
+   * From draft 18, OBJECT_DELIVERY_TIMEOUT (0x02) accepts zero for no
+   * subscriber timeout (§8, §10.2.4). Publisher limits still apply.
+   * The effective timeout floors the terminal-alias guard (draft 18 §10.11).
    */
   readonly deliveryTimeout?: SubscribeOptions['deliveryTimeout'];
   /**
-   * SUBGROUP_DELIVERY_TIMEOUT (d18 §10.2.3, 0x06), in milliseconds; draft 18 and
-   * later only. It also floors the terminal-alias guard (§10.11).
+   * SUBGROUP_DELIVERY_TIMEOUT (0x06) in milliseconds on draft 18 and later
+   * (§8, §10.2.3). To send no parameter, omit it. A value of zero sets no
+   * subscriber timeout. Publisher limits still apply. On earlier drafts,
+   * subscribeTrack() rejects with RangeError before request ID allocation
+   * if this option is supplied.
+   * The effective timeout floors the terminal-alias guard (draft 18 §10.11).
    */
   readonly subgroupDeliveryTimeout?: SubscribeOptions['subgroupDeliveryTimeout'];
   /**

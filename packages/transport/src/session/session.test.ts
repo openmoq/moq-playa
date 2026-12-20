@@ -4384,7 +4384,7 @@ describe('Session', () => {
         type: 'SUBSCRIBE_OK', requestId: subId, trackAlias: varint(5n),
         parameters: new Map(), trackExtensions: [],
       } as SubscribeOk);
-      // SUBGROUP_DELIVERY_TIMEOUT (0x06) is draft-18-only — emitting it on draft-16
+      // SUBGROUP_DELIVERY_TIMEOUT (0x06) starts in draft 18. Sending it on draft 16 (§9.2)
       // would make a conformant peer close, so reject the option locally.
       expect(() => s.requestUpdate(subId, { subgroupDeliveryTimeout: varint(45_000n) })).toThrow(/draft 18 or later/i);
     });
