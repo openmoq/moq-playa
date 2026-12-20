@@ -44,3 +44,28 @@ it.each([undefined, 9000])('delivers the first duration and subsequent changes w
     await f.server.closeSubgroup(stream); await facade.destroy(); await f.destroy();
   }
 });
+
+it('the facade reports the engine\'s seekableStart', async () => {
+  const f = await fixture(22, false, true, { skipInitialTimeline: true });
+  // The facade owns its own engine; route its read to the loopback engine's real getter.
+  const seekableStart = Object.getOwnPropertyDescriptor(MoqtPlayer.prototype, 'seekableStart')!.get!;
+  vi.spyOn(MoqtPlayer.prototype, 'seekableStart', 'get').mockImplementation(() => seekableStart.call(f.player));
+  vi.stubGlobal('document', { hidden: true, removeEventListener: vi.fn() });
+  vi.stubGlobal('MediaSource', class {});
+  vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1));
+  vi.stubGlobal('cancelAnimationFrame', vi.fn());
+  const facade = new Player(null, { url: 'https://seek.example/moq', namespace: 'live/show',
+    audioActivation: 'gesture', canvas: {} as HTMLCanvasElement,
+    video: { volume: 1, muted: false, hidden: true } as HTMLVideoElement,
+    moqtPlayerConfig: { logLevel: 'none' },
+  });
+  const stream = await f.server.openSubgroup(300n, 1n, 0n, { publisherPriority: 128 });
+  try {
+    expect(facade.seekableStart).toBeUndefined();
+    await f.server.sendObject(stream, 0n, new TextEncoder().encode(JSON.stringify([[1000, [3, 0], 0], [3000, [4, 0], 0]])));
+    await flush(128);
+    expect(facade.seekableStart).toBe(1000);
+  } finally {
+    await f.server.closeSubgroup(stream); await facade.destroy(); await f.destroy();
+  }
+});

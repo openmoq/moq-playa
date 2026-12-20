@@ -28,6 +28,8 @@ export interface CatalogBuilderTrack {
   readonly role?: string;
   /** Codec string (WebCodecs Codec Registry). @see §5.1.24 */
   readonly codec?: string;
+  /** MIME type; "application/json" for timeline tracks. @see §5.1.25, §7.2 */
+  readonly mimeType?: string;
   /** Encoded width in pixels. @see §5.1.29 */
   readonly width?: number;
   /** Encoded height in pixels. @see §5.1.30 */
@@ -48,6 +50,8 @@ export interface CatalogBuilderTrack {
   readonly lang?: string;
   /** Human-readable track label. */
   readonly label?: string;
+  /** Names of the tracks this track depends on; required for timeline tracks. @see §5.1.21, §7.2 */
+  readonly depends?: readonly string[];
   /** Base64-encoded initialization data (MSF-00 inline form). @see §5.1.20 */
   readonly initData?: string;
   /** Reference to a root {@link BuildCatalogOptions.initDataList} id (MSF-01 init-by-reference). @see draft-ietf-moq-msf-01 §5.2.13 */
@@ -105,6 +109,7 @@ export function buildCatalog(options: BuildCatalogOptions): Uint8Array {
     if (t.locmafVersion !== undefined) track.locmafVersion = t.locmafVersion;
     if (t.role !== undefined) track.role = t.role;
     if (t.codec !== undefined) track.codec = t.codec;
+    if (t.mimeType !== undefined) track.mimeType = t.mimeType;
     if (t.width !== undefined) track.width = t.width;
     if (t.height !== undefined) track.height = t.height;
     if (t.framerate !== undefined) track.framerate = t.framerate;
@@ -115,6 +120,7 @@ export function buildCatalog(options: BuildCatalogOptions): Uint8Array {
     if (t.altGroup !== undefined) track.altGroup = t.altGroup;
     if (t.lang !== undefined) track.lang = t.lang;
     if (t.label !== undefined) track.label = t.label;
+    if (t.depends !== undefined) track.depends = [...t.depends];
     if (t.initData !== undefined) track.initData = t.initData;
     if (t.initRef !== undefined) track.initRef = t.initRef;
     tracks.push(track);

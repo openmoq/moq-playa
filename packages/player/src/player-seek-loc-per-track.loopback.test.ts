@@ -199,6 +199,7 @@ describe.each([18, 22] as const)('LOC seek with a media timeline per track, draf
       // Video's [6,0] is inside the window; audio's own entry for 150 s, [8,0] at 0 s, is not.
       await expect(f.player.seek(150000)).rejects.toThrow(RangeError);
       expect(f.fetches).toEqual([]);
+      expect(f.player.seekableStart).toBe(250000);
       await f.player.seek(250000); await flush(128);
       expect(starts(f)).toEqual([['video', 8n, 0n], ['audio', 3n, 0n]]); expect(f.errors).toEqual([]);
     } finally { await f.destroy(); clock.mockRestore(); }

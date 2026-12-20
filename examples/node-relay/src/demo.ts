@@ -14,6 +14,7 @@ export const MEDIA_TRACKS = [
   'catalog',
   'video-1080', 'video-720', 'video-360',
   'audio-en', 'audio-es',
+  'timeline',
 ] as const;
 export type MediaTrack = (typeof MEDIA_TRACKS)[number];
 
