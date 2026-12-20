@@ -3348,6 +3348,10 @@ export class MoqtPlayer {
 
     // A later in-band CMAF Header re-seeds this track's reconstruction (§6, §9.3).
     if (rawBoxes && MoqtPlayer.looksLikeCmafInitSegment(rawBoxes)) {
+      // A late media chunk may fill a hole, but its header would reset newer delta references.
+      const floor = sourceKey === undefined ? this.mediaSource?.getCommittedGroupFloor?.(mediaType, trackName)
+        : this.mediaSource?.getCommittedGroupFloor?.(mediaType, trackName, sourceKey);
+      if (floor !== undefined && groupId < floor) { this.discardMediaInput(input, 'stale group'); return; }
       this.noteLocmafInBandHeader(trackName, rawBoxes, BigInt(obj.trackAlias), delivery);
       return;
     }
@@ -5599,9 +5603,7 @@ export class MoqtPlayer {
         return;
       }
 
-      // Early stale-group drop: skip objects from groups older than what
-      // MSE has already committed. Prevents late-arriving old groups from
-      // poisoning the assembler's patchEpoch (false backward-bmd detection).
+      // Check the sink's verdict before assembly.
       const groupId = BigInt(obj.groupId);
       if (this.isStaleMediaGroup(mediaType, trackName, groupId, sourceKey)) { this.discardMediaInput(input, 'stale group'); return; }
 

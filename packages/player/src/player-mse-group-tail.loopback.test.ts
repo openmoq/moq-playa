@@ -1,12 +1,14 @@
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 import { MoqtPlayer } from './player.js';
+import type { MediaSourceLike } from './interfaces.js';
 import type { MoqtPlayerConfig } from './config.js';
 import { MseMediaSource } from '../../browser/src/mse-adapter.js';
 import { CmafAssembler } from '../../browser/src/cmaf-assembler.js';
 import { MoqtConnection, type ObjectReceipt } from '@openmoq/webtransport';
 import { createLoopback } from '../../webtransport/src/testkit/loopback.js';
 import { buildInit, buildChunk, SYNC_FLAGS, NON_SYNC_FLAGS } from '../../locmaf/test-support/cmaf.js';
-import { parseLocmafTrackContext, readCmafChunkSamples } from '@openmoq/locmaf';
+import { headers, sequence } from '../test-support/locmaf-replay.js';
+import { parseLocmafTrackContext, readCmafChunkSamples, serializeLocmafObject } from '@openmoq/locmaf';
 import { varint } from '@openmoq/transport';
 import type { CatalogTrack } from '@openmoq/msf';
 import { createMediaDiagnostics } from './media-diagnostics.js';
@@ -449,5 +451,111 @@ it.each([true, false])('early stale-group drop follows the sink verdict for an o
     expect(verdict).toHaveBeenCalledWith('video', 'video', 1n, JSON.stringify([['review', 'picture'], 'video']));
     expect(appended.mock.calls.some(call => call[3] === 1n)).toBe(!stale);
     expect(f.errors).toEqual([]);
+  } finally { await f.destroy(); }
+});
+
+const audioKey = JSON.stringify([['review', 'sound'], 'audio']);
+async function audioFixture(packaging: 'cmaf' | 'locmaf', sink?: MediaSourceLike) {
+  const pair = await connectedPair(18), requests: bigint[] = [];
+  pair.server.onSubscribe = id => { requests.push(id); };
+  const video = new MockVideoElement();
+  const adapter = new MseMediaSource(video as unknown as HTMLVideoElement);
+  source.open();
+  const player = new MoqtPlayer({
+    url: 'https://review.invalid/live', namespace: ['review', 'sound'], draftVersion: 18,
+    connection: pair.client, createTransport: async () => pair.a, disableVideo: true, locmafDecoding: 'mse',
+    catalog: { tracks: [{ name: 'audio', namespace: 'review/sound', role: 'audio', codec: 'mp4a.40.2',
+      packaging, ...(packaging === 'locmaf' ? { locmafVersion: '0.3' } : {}),
+      isLive: false, initData: Buffer.from(headers.audio).toString('base64') }] },
+    createMediaSource: () => sink ?? adapter, createCmafAssembler: options => new CmafAssembler(options),
+  });
+  const stages: MediaStageObservation[] = [], errors: string[] = [];
+  player.on('error', event => { errors.push(event.error.message); });
+  const stop = player.observeMediaStages(event => { stages.push(event); }, { createTracker: createMediaDiagnostics });
+  await player.load(); await settle();
+  expect(requests).toHaveLength(1);
+  await pair.server.acceptSubscribe(requests[0]!, 10n); await settle();
+  const streams = new Map<bigint, bigint>();
+  const send = async (group: bigint, object: bigint, payload: Uint8Array) => {
+    let stream = streams.get(group);
+    if (stream === undefined) {
+      stream = await pair.server.openSubgroup(10n, group, 0n, { publisherPriority: 128 });
+      streams.set(group, stream);
+    }
+    await pair.server.sendObject(stream, object, payload); await settle();
+  };
+  const destroy = async () => {
+    stop(); await player.destroy(); await pair.client.close(); await pair.server.close();
+  };
+  return { adapter, video, stages, errors, wireErrors: pair.errors, send, destroy };
+}
+
+it('keeps the committed LOCMAF audio header and delta reference when an older header arrives', async () => {
+  const f = await audioFixture('locmaf');
+  const raw = (boxes: Uint8Array) => serializeLocmafObject({ kind: 'rawBoxes', boxes });
+  const [full, delta] = sequence('audio');
+  try {
+    // Anchor at zero so group 2 starts one second ahead of the playhead.
+    await f.send(0n, 0n, raw(buildChunk({ trackId: 22, bmdt: 0n,
+      samples: [{ duration: 1024, size: 4, flags: SYNC_FLAGS }], mdat: Uint8Array.of(1, 2, 3, 4) })));
+    await f.send(2n, 0n, full!.payload);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(f.adapter.getCommittedGroupFloor('audio', 'audio', audioKey)).toBe(2n);
+    f.video.currentTime = 0.5;
+    expect(f.adapter.isStaleGroup('audio', 'audio', 1n, audioKey)).toBe(false);
+    const before = f.stages.length;
+    await f.send(1n, 0n, raw(buildInit({ trackId: 22, timescale: 44100, handler: 'soun' })));
+    const headerStages = f.stages.slice(before);
+    await f.send(2n, 1n, delta!.payload);
+    expect(source.audioBuffer.appendedPayloads.at(-1)).toEqual(delta!.bytes);
+    expect(headerStages).toMatchObject([{ stage: 'discarded', reason: 'stale group' }]);
+    expect(f.errors).toEqual([]); expect(f.wireErrors).toEqual([]);
+  } finally { await f.destroy(); }
+});
+
+const audioChunk = (start: bigint) => buildChunk({
+  trackId: 22, bmdt: start, samples: [{ duration: 960, size: 4, flags: SYNC_FLAGS }],
+  mdat: Uint8Array.of(1, 2, 3, Number(start / 960n)),
+});
+
+it.each([0.01, 0.04])('routes a late CMAF audio tail against the committed successor at playhead %s', async position => {
+  const f = await audioFixture('cmaf');
+  try {
+    const prefix = audioChunk(0n), tail = audioChunk(960n), head = audioChunk(1920n);
+    await f.send(1n, 0n, prefix);
+    await f.send(2n, 0n, head);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(f.adapter.getCommittedGroupFloor('audio', 'audio', audioKey)).toBe(2n);
+    expect(source.audioBuffer.appendedPayloads.slice(1)).toEqual([prefix, head]);
+    f.video.currentTime = position;
+    const before = f.stages.length;
+    await f.send(1n, 1n, tail);
+    const stages = f.stages.slice(before);
+    if (position < 0.04) {
+      expect(stages.map(event => event.stage)).toEqual(['reconstructed', 'appended']);
+      expect(source.audioBuffer.appendedPayloads.slice(1)).toEqual([prefix, head, tail]);
+    } else {
+      expect(stages).toMatchObject([{ unit: null, stage: 'discarded', reason: 'stale group' }]);
+      expect(source.audioBuffer.appendedPayloads.slice(1)).toEqual([prefix, head]);
+    }
+    expect(f.errors).toEqual([]); expect(f.wireErrors).toEqual([]);
+  } finally { await f.destroy(); }
+});
+
+it('uses the keyed committed floor when the audio sink omits the stale group hook', async () => {
+  const groups: bigint[] = [];
+  const f = await audioFixture('cmaf', {
+    supportsTrackIdentity: true, initialize: () => true,
+    getCommittedGroupFloor: (role, name, key) => role === 'audio' && name === 'audio' && key === audioKey ? 2n : undefined,
+    appendChunk: (_role, _bytes, _name, group) => { if (group !== undefined) groups.push(group); },
+    reset() {}, endOfStream() {}, destroy() {}, mediaElement: null, onFirstFrame: null, onError: null, onStall: null,
+  });
+  try {
+    await f.send(1n, 0n, audioChunk(0n));
+    expect(groups).toEqual([]);
+    expect(f.stages).toMatchObject([{ unit: null, stage: 'discarded', reason: 'stale group' }]);
+    await f.send(2n, 0n, audioChunk(960n));
+    expect(groups).toEqual([2n]);
+    expect(f.errors).toEqual([]); expect(f.wireErrors).toEqual([]);
   } finally { await f.destroy(); }
 });

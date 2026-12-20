@@ -5437,6 +5437,120 @@ describe.each(['audio', 'video'] as const)('MSE %s append scheduling', mediaType
             } finally { h.adapter.destroy(); vi.useRealTimers(); }
         });
     });
+    if (mediaType === 'audio') describe('late audio start evidence', () => {
+        const frame = (bmd: number) => makeSegment({ bmd, defaultDur: 100, sampleCount: 1 });
+        const expectStale = async (h: Awaited<ReturnType<typeof ready>>, group: bigint, bmd: number) => {
+            const token = {}, events: unknown[] = [], before = h.buffer.appendedPayloads.length;
+            const stop = h.adapter.observeAppends(event => { events.push(event); });
+            try {
+                h.adapter.appendChunk('audio', frame(bmd), 'track', group, token); await flush();
+                expect(events).toEqual([{ token, state: 'discarded', reason: 'stale group' }]);
+                expect(h.buffer.appendedPayloads).toHaveLength(before);
+            } finally { stop(); }
+        };
+        it('keeps the boundary of an evicted start after 65 commits', async () => {
+            const h = await ready({}, 1000);
+            try {
+                for (let i = 1; i <= 65; i++) {
+                    h.adapter.appendChunk('audio', frame(i * 100), 'track', BigInt(i + 1)); await flush();
+                }
+                expect(h.adapter.getCommittedGroupFloor('audio', 'track')).toBe(66n);
+                h.video.currentTime = 0.15;
+                await expectStale(h, 1n, 0);
+                expect(h.adapter.isStaleGroup('audio', 'track', 2n)).toBe(false);
+            } finally { h.adapter.destroy(); }
+        });
+        it.each([2n, 3n])('keeps an unknown start in group 2 after a scored chunk in group %s', async group => {
+            const h = await ready({}, 1000);
+            try {
+                h.adapter.appendChunk('audio', box('mdat', new Uint8Array(32)), 'track', 2n); await flush();
+                expect(h.adapter.getCommittedGroupFloor('audio', 'track')).toBe(2n);
+                h.adapter.appendChunk('audio', frame(3000), 'track', group); await flush();
+                h.video.currentTime = 2.5;
+                await expectStale(h, 1n, 1000);
+            } finally { h.adapter.destroy(); }
+        });
+        it.each(['clear', 'retype', 'discard', 'quota'])('retires timing across %s even after a new commit', async action => {
+            const h = await ready({}, 1000);
+            const initData = makeInit(1, 100, 'soun', 1000);
+            const resyncs: string[] = [];
+            h.adapter.onLiveEdgeResync = reason => resyncs.push(reason);
+            try {
+                h.video.currentTime = 0.5;
+                h.adapter.appendChunk('audio', frame(2000), 'track', 2n); await flush();
+                if (action === 'clear') {
+                    h.adapter.appendChunk('audio', frame(2000), 'other', 2n); await flush();
+                    h.adapter.clearTimeline('audio', 'track');
+                    expect(h.adapter.isStaleGroup('audio', 'other', 1n)).toBe(false);
+                } else if (action === 'quota') {
+                    h.buffer.buffered = makeTimeRanges([[2, 2.1]]);
+                    h.buffer.throwNextAppend = new DOMException('quota', 'QuotaExceededError');
+                    h.adapter.appendChunk('audio', frame(2100), 'track', 3n); await flush();
+                    expect(h.buffer.removeCalls).toContainEqual([2, 2.1]);
+                    h.video.buffered = makeTimeRanges([[1, 1.1]]);
+                } else {
+                    const hold = action === 'discard' ? h.adapter.holdQueuedAppends(['audio']) : undefined;
+                    await h.adapter.changeType('audio', 'mp4a.40.2', initData);
+                    hold?.discard();
+                }
+                expect(h.adapter.getCommittedGroupFloor('audio', 'track')).toBe(2n);
+                expect(h.adapter.isStaleGroup('audio', 'track', 2n)).toBe(false);
+                await expectStale(h, 1n, 1000);
+                expect(resyncs).toEqual([]);
+                if (action === 'quota') h.video.buffered = makeTimeRanges([[3, 3.1]]);
+                h.adapter.appendChunk('audio', frame(3000), 'track', 3n); await flush();
+                expect(h.adapter.getCommittedGroupFloor('audio', 'track')).toBe(3n);
+                if (action === 'quota') {
+                    expect(resyncs).toEqual(['quota']);
+                    expect(h.video.currentTime).toBe(3);
+                    h.video.currentTime = 0.5;
+                }
+                await expectStale(h, 1n, 1000);
+                await expectStale(h, 2n, 2100);
+                h.adapter.appendChunk('audio', frame(3100), 'track', 4n); await flush();
+                expect(h.adapter.isStaleGroup('audio', 'track', 3n)).toBe(false);
+                h.adapter.reset();
+                h.adapter.initialize({ audio: { codec: 'mp4a.40.2', initData } }); await flush();
+                h.adapter.appendChunk('audio', frame(2000), 'track', 2n); await flush();
+                expect(h.adapter.getCommittedGroupFloor('audio', 'track')).toBe(2n);
+                expect(h.adapter.isStaleGroup('audio', 'track', 1n)).toBe(false);
+            } finally { h.adapter.destroy(); }
+        });
+        it('preserves timing when a held audio reconfiguration rolls back', async () => {
+            const h = await ready({}, 1000);
+            try {
+                h.adapter.appendChunk('audio', frame(2000), 'track', 2n); await flush();
+                const hold = h.adapter.holdQueuedAppends(['audio']);
+                await h.adapter.changeType('audio', 'mp4a.40.2', makeInit(1, 100, 'soun', 1000));
+                hold.resume();
+                expect(h.adapter.isStaleGroup('audio', 'track', 1n)).toBe(false);
+            } finally { h.adapter.destroy(); }
+        });
+        it('logs late audio eligibility only on submission, suppressing consecutive repeats', async () => {
+            const h = await ready({}, 1000);
+            const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+            const messages = () => log.mock.calls.map(([format]) => String(format)).filter(msg => msg.includes('late audio group'));
+            try {
+                h.adapter.debug = true;
+                h.adapter.appendChunk('audio', frame(3000), 'track', 3n); await flush();
+                h.video.currentTime = 0.5;
+                expect(h.adapter.isStaleGroup('audio', 'track', 1n)).toBe(false);
+                expect(h.adapter.isStaleGroup('audio', 'track', 1n)).toBe(false);
+                expect(messages()).toEqual([]);
+                h.adapter.appendChunk('audio', frame(1000), 'track', 1n); await flush();
+                expect(messages()).toEqual([expect.stringContaining('eligible')]);
+            } finally { h.adapter.destroy(); log.mockRestore(); }
+        });
+        it('accepts an earlier group when the intervening group never committed', async () => {
+            const h = await ready({}, 1000);
+            try {
+                h.adapter.appendChunk('audio', frame(3000), 'track', 3n); await flush();
+                h.video.currentTime = 0.5;
+                h.adapter.appendChunk('audio', frame(1000), 'track', 1n); await flush();
+                expect(h.buffer.appendedPayloads.slice(h.initial)).toEqual([frame(3000), frame(1000)]);
+            } finally { h.adapter.destroy(); }
+        });
+    });
     it('follows the latest init timescale across same-codec changes', async () => {
         const h = await ready();
         try {

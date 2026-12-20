@@ -178,3 +178,26 @@ it('crosses exhausted video-only CMAF without requiring an audio buffer', async 
     expect(f.errors).toEqual([]);
   } finally { f.adapter.destroy(); }
 });
+
+it('recovers a wide hole when a later audio group committed but the older stream remains open', async () => {
+  const f = await ready();
+  const release = f.adapter.retainReceivingGroup('audio', 'audio', 8n, () => true);
+  const audio = (start: bigint, duration: number) => buildChunk({
+    trackId: 2, bmdt: start, samples: [{ duration, size: 4, flags: SYNC_FLAGS }], mdat: Uint8Array.of(1, 2, 3, 4),
+  });
+  try {
+    (await appendGroup8(f))();
+    f.adapter.appendChunk('audio', audio(0n, 2000), 'audio', 8n); await settle();
+    f.adapter.appendChunk('audio', audio(4500n, 7500), 'audio', 9n);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(f.adapter.getCommittedGroupFloor('audio', 'audio')).toBe(9n);
+    holeAfterGroup8(f);
+    f.video.advancePlayback(2);
+    source.audioBuffer.buffered = makeTimeRanges([[0, 2], [4.5, 12]]);
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(f.errors).toEqual([]);
+    expect(f.jumps).toHaveLength(1);
+    expect(f.video.seekCount).toBe(1);
+    expect(f.video.currentTime).toBeCloseTo(4.51, 5);
+  } finally { release(); f.adapter.destroy(); }
+});

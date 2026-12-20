@@ -226,10 +226,12 @@ The shared outcome vocabulary currently contains:
 
 `decoder reset` names a reset of the media processing path, including MSE.
 
-Under MSE, `stale group` and `late segment` refuse audio only once playback has
-passed it. An audio group older than the committed group, or late audio inside a
-skipped gap, is still appended while playback has not reached a later committed
-group or the media's end. Video keeps both refusals unconditionally.
+MSE rejects video below the committed floor as `stale group`. Older audio remains
+eligible only when the playhead is readable and precedes every later committed
+group's estimated start. Missing or retired later timing makes it stale. For
+media wholly within the skipped-gap limit, video still gets `late segment` and
+audio needs at least one estimated end after the playhead to avoid that refusal.
+Replay and other append checks still apply.
 Reasons describe an observed local outcome; they do not infer publisher age or
 prove that every copy of an Object was lost.
 

@@ -756,8 +756,10 @@ export class MseMediaSource implements MediaSourceLike {
    * one playback has already passed. Bounded to AUDIO_GROUP_STARTS_MAX.
    */
   private readonly audioGroupStarts = new Map<string, Map<bigint, number>>();
+  /** Later chunks cannot prove where a group with missing or evicted timing began. */
+  private readonly audioUnknownStartFloor = new Map<string, bigint>();
   private static readonly AUDIO_GROUP_STARTS_MAX = 64;
-  /** Last older audio group kept per track identity, so the debug line is once per group. */
+  /** Last eligible older audio group per track identity, suppressing consecutive repeats. */
   private readonly lateAudioGroupLogged = new Map<string, bigint>();
 
   private readonly video: HTMLVideoElement;
@@ -1889,7 +1891,8 @@ export class MseMediaSource implements MediaSourceLike {
   private currentReceivingGroups(mediaType: 'video' | 'audio') {
     const groups = this.receivingGroups[mediaType];
     for (const group of [...groups]) {
-      if (this.staleGroup(mediaType, group.trackIdentity, group.groupId)) { this.retireReceivingGroup(mediaType, group); continue; }
+      const floor = this.committedGroupFloor.get(`${mediaType}:${group.trackIdentity}`);
+      if (floor !== undefined && group.groupId < floor) { this.retireReceivingGroup(mediaType, group); continue; }
       let current = false;
       try { current = group.isCurrent?.() === true; } catch { /* Retired owner cannot hold playback. */ }
       if (!current) this.retireReceivingGroup(mediaType, group);
@@ -1947,11 +1950,9 @@ export class MseMediaSource implements MediaSourceLike {
       return;
     }
 
-    // Stale-group drop: if this group is older than what MSE has
-    // already committed, skip it. Prevents late-arriving old-group
-    // data from causing blocky artifacts or false discontinuities.
+    // Apply the sink's group admission rule before queueing.
     const trackIdentity = mediaTrackIdentity(trackName, sourceKey);
-    if (groupId !== undefined && this.staleGroup(mediaType, trackIdentity, groupId)) {
+    if (groupId !== undefined && this.staleGroup(mediaType, trackIdentity, groupId, true)) {
       this.appendOutcome(token, 'discarded', 'stale group');
       return;
     }
@@ -2005,6 +2006,7 @@ export class MseMediaSource implements MediaSourceLike {
         if (hold.reconfigured.has(type)) {
           (type === 'video' ? this.videoTimelines : this.audioTimelines).clear();
           this.lateAppendFloor[type].clear();
+          if (type === 'audio') this.invalidateAudioStarts();
         }
       }
       // Clear every owned queue before any observer can reenter or take a successor lease.
@@ -2134,6 +2136,7 @@ export class MseMediaSource implements MediaSourceLike {
       if (!hold) {
         timelines.clear();
         this.lateAppendFloor[mediaType].clear();
+        if (mediaType === 'audio') this.invalidateAudioStarts();
       }
     } finally {
       if (generation === this.bufferGen) this.changingType[mediaType] = false;
@@ -2340,26 +2343,25 @@ export class MseMediaSource implements MediaSourceLike {
   }
 
   /**
-   * Whether media from `groupId` must be dropped as stale: older than the
-   * committed group floor and, for audio, already passed by playback.
+   * Read-only stale-group verdict for the current source and playhead.
    */
   isStaleGroup(mediaType: 'video' | 'audio', trackName: string, groupId: bigint, sourceKey?: string): boolean {
     return this.staleGroup(mediaType, mediaTrackIdentity(trackName, sourceKey), groupId);
   }
 
   /**
-   * A group below the committed floor is stale for video. For audio it is stale
-   * only once playback has reached a later committed group: groups are delivered
-   * on separate streams (MOQT §2.4.1), so on a constrained link group N+1 can
-   * arrive while N is still in flight, or before it when N's first bytes are
-   * lost. Every audio frame is a random access point, so N's media can still be
-   * appended into the unbuffered range ahead of the playhead; dropping it leaves
-   * a hole that nothing will fill.
+   * MOQT drafts 14/16/18/22/23 §§2.2 and 2.3.1 allow objects on separate
+   * subgroup streams to arrive out of group order. Keep the strict video floor.
+   * Try late audio while later groups are ahead. CMSF-01 §3.4 requires a SAP
+   * type 1 or 2 in the first object of each group. It gives no per-frame audio
+   * guarantee.
    */
-  private staleGroup(mediaType: 'video' | 'audio', trackIdentity: string, groupId: bigint): boolean {
+  private staleGroup(mediaType: 'video' | 'audio', trackIdentity: string, groupId: bigint, log = false): boolean {
     const floor = this.committedGroupFloor.get(`${mediaType}:${trackIdentity}`);
     if (floor === undefined || groupId >= floor) return false;
     if (mediaType !== 'audio') return true;
+    const unavailable = this.audioUnknownStartFloor.get(trackIdentity);
+    if (unavailable !== undefined && groupId < unavailable) return true;
     const starts = this.audioGroupStarts.get(trackIdentity);
     if (starts === undefined) return true;
     let position: number;
@@ -2372,9 +2374,9 @@ export class MseMediaSource implements MediaSourceLike {
       if (start <= position) return true;
     }
     if (!later) return true;
-    if (this.lateAudioGroupLogged.get(trackIdentity) !== groupId) {
+    if (log && this.debug && this.lateAudioGroupLogged.get(trackIdentity) !== groupId) {
       this.lateAudioGroupLogged.set(trackIdentity, groupId);
-      this.diag('late audio group %s kept on %s (floor %s): playback at %s has not reached a later group',
+      this.diag('late audio group %s eligible on %s (floor %s): playback at %s has not reached a later group',
         String(groupId), trackIdentity, String(floor), position.toFixed(3));
     }
     return false;
@@ -2395,16 +2397,35 @@ export class MseMediaSource implements MediaSourceLike {
     return ranges.every(range => Number(range.endTime) / scale + offset <= position);
   }
 
+  private raiseAudioUnknownStartFloor(trackIdentity: string, groupId: bigint): void {
+    const prior = this.audioUnknownStartFloor.get(trackIdentity);
+    if (prior === undefined || groupId > prior) this.audioUnknownStartFloor.set(trackIdentity, groupId);
+  }
+
+  private invalidateAudioStarts(trackIdentity?: string): void {
+    if (trackIdentity === undefined) {
+      for (const key of this.committedGroupFloor.keys()) {
+        if (key.startsWith('audio:')) this.invalidateAudioStarts(key.slice('audio:'.length));
+      }
+      return;
+    }
+    // Once a newer group commits, even the previous floor belongs to the retired timeline.
+    const priorFloor = this.committedGroupFloor.get(`audio:${trackIdentity}`);
+    if (priorFloor !== undefined) this.raiseAudioUnknownStartFloor(trackIdentity, priorFloor + 1n);
+    this.audioGroupStarts.delete(trackIdentity);
+    this.lateAudioGroupLogged.delete(trackIdentity);
+  }
+
   /** Remember where a committed audio group starts on the presentation timeline. */
   private recordAudioGroupStart(trackIdentity: string, groupId: bigint, ranges: readonly { startTime: bigint }[]): void {
     const scale = this.timescale.audio;
     const buffer = this.audioBuffer;
-    if (!scale || !buffer || ranges.length === 0) return;
+    if (!scale || !buffer || ranges.length === 0) return this.raiseAudioUnknownStartFloor(trackIdentity, groupId);
     let first = ranges[0]!.startTime;
     for (const range of ranges) if (range.startTime < first) first = range.startTime;
     let start: number;
-    try { start = Number(first) / scale + buffer.timestampOffset; } catch { return; }
-    if (!Number.isFinite(start)) return;
+    try { start = Number(first) / scale + buffer.timestampOffset; } catch { start = NaN; }
+    if (!Number.isFinite(start)) return this.raiseAudioUnknownStartFloor(trackIdentity, groupId);
     let starts = this.audioGroupStarts.get(trackIdentity);
     if (starts === undefined) { starts = new Map(); this.audioGroupStarts.set(trackIdentity, starts); }
     const known = starts.get(groupId);
@@ -2413,7 +2434,10 @@ export class MseMediaSource implements MediaSourceLike {
     if (starts.size > MseMediaSource.AUDIO_GROUP_STARTS_MAX) {
       let oldest: bigint | undefined;
       for (const group of starts.keys()) if (oldest === undefined || group < oldest) oldest = group;
-      if (oldest !== undefined) starts.delete(oldest);
+      if (oldest !== undefined) {
+        this.raiseAudioUnknownStartFloor(trackIdentity, oldest);
+        starts.delete(oldest);
+      }
     }
   }
 
@@ -2441,7 +2465,7 @@ export class MseMediaSource implements MediaSourceLike {
     }
     const timelines = mediaType === 'video' ? this.videoTimelines : this.audioTimelines;
     timelines.delete(trackIdentity);
-    if (mediaType === 'audio') this.audioGroupStarts.delete(trackIdentity);
+    if (mediaType === 'audio') this.invalidateAudioStarts(trackIdentity);
     if (mediaType === 'video' && this.pendingVideoTrackIdentity === trackIdentity) {
       this.pendingVideoRanges = []; this.pendingVideoTrackName = null; this.pendingVideoGroupId = undefined;
       this.pendingVideoTrackIdentity = null;
@@ -2513,6 +2537,7 @@ export class MseMediaSource implements MediaSourceLike {
     this.audioTimelines.clear();
     this.committedGroupFloor.clear();
     this.audioGroupStarts.clear();
+    this.audioUnknownStartFloor.clear();
     this.lateAudioGroupLogged.clear();
     this.pendingVideoRanges = [];
     this.pendingAudioRanges = [];
@@ -2777,7 +2802,7 @@ export class MseMediaSource implements MediaSourceLike {
       const index = this.nextAppendIndex(mediaType, queue);
       const entry = queue[index]!;
       if (entry.groupId !== undefined) {
-        if (this.staleGroup(mediaType, entry.trackIdentity, entry.groupId)) {
+        if (this.staleGroup(mediaType, entry.trackIdentity, entry.groupId, true)) {
           queue.splice(index, 1);
           if (this.appendGapWait[mediaType]?.entry === entry) this.clearAppendGap(mediaType);
           this.appendOutcome(entry.token, 'discarded', 'stale group');
@@ -4773,6 +4798,7 @@ export class MseMediaSource implements MediaSourceLike {
     this.lateAppendFloor.video.clear(); this.lateAppendFloor.audio.clear();
     this.videoTimelines.clear();
     this.audioTimelines.clear();
+    this.invalidateAudioStarts();
     this.quotaRetried.video = false;
     this.quotaRetried.audio = false;
     this.chaseAfterFlush = true;
