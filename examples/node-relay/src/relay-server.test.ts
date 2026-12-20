@@ -9,6 +9,8 @@ afterEach(() => { vi.unstubAllEnvs(); vi.clearAllMocks(); });
 it.each(['4', '8'])('passes a history depth of %s to the server', async groups => {
   vi.resetModules();
   vi.stubEnv('RELAY_HISTORY_GROUPS', groups);
+  vi.stubEnv('RELAY_HISTORY_OBJECTS', undefined);
+  vi.stubEnv('RELAY_HISTORY_BYTES', undefined);
   vi.stubEnv('RELAY_MAX_PENDING_OBJECTS', '4096');
   vi.stubEnv('RELAY_MAX_PENDING_BYTES', '33554432');
   await import('./relay-server.js');

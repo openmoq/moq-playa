@@ -358,11 +358,11 @@ function codecsCompatible(a: string, b: string): boolean {
 }
 
 /** MSF-02 §5.2.45: an entry's time is outside the trailing accessible window. */
-function outsideWindow(entry: MediaTimelineEntry, entries: readonly MediaTimelineEntry[], window: number): boolean {
+function outsideWindow(entry: MediaTimelineEntry, entries: readonly MediaTimelineEntry[], window: number, now = Date.now()): boolean {
   // Playback's microsecond clock is monotonic; indexed wallclocks are UTC milliseconds.
   return entry.wallclockTime === 0
     ? entry.mediaPts <= (entries.at(-1)?.mediaPts ?? 0) - window
-    : entry.wallclockTime <= Date.now() - window;
+    : entry.wallclockTime <= now - window;
 }
 
 /** Exact byte equality — MSE initialization is compared, never approximated. */
@@ -3177,30 +3177,42 @@ export class MoqtPlayer {
   }
 
   /**
-   * The oldest media PTS a seek can target, in ms, or undefined when not seekable:
-   * the latest first entry across the roles' timelines, since every role needs an
-   * entry at or before the target. Received entries are kept for the session, so on
-   * a long session it can precede what the relay still caches; a seek there fails
-   * with `SEEK_FAILED`. On MSF-02 catalogs with `accessibleWindowTime`, each role's start
-   * is its earliest entry inside that window, so the value moves as the window slides,
-   * and it is undefined while some role has no entry inside the window, even though
-   * seekable stays true. It can change without an event of its own (new or late timeline
-   * entries, the sliding window, track selection, catalog or connection changes): read
-   * it again on `durationchange` and periodically.
-   * @see draft-ietf-moq-msf-00 §7 (Media Timeline track)
-   * @see draft-ietf-moq-msf-02 §7 (accessibleWindowTime)
+   * Earliest indexed media time (ms) with a floor entry for every selected track.
+   * With accessibleWindowTime, each floor and its group's first indexed Object
+   * must both be in the window. Without a common start this returns undefined,
+   * even when seekable still reports coverage. The relay may have evicted older media.
+   * Recheck periodically and on duration_changed. There is no dedicated event.
+   * @see draft-ietf-moq-msf-02 §5.2.45 and §7
    */
   get seekableStart(): number | undefined {
     const context = this.getSeekContext();
     if ('error' in context) return undefined;
     const window = this.accessibleWindowMs();
-    let start = -Infinity;
-    for (const { timeline: { entries } } of context.roles.values()) {
-      const first = entries.find(entry => window === undefined || !outsideWindow(entry, entries, window));
-      if (!first) return undefined;
-      start = Math.max(start, first.mediaPts);
+    const indexes = [...new Set([...context.roles.values()].map(role => role.timeline.entries))];
+    if (window === undefined) return Math.max(...indexes.map(entries => entries[0]!.mediaPts));
+
+    const now = Date.now();
+    const cursors = indexes.map(entries => {
+      // The first retrieval starts at Object 0 even for a later target in the Group.
+      const heads = new Map<number, MediaTimelineEntry>();
+      for (const entry of entries) {
+        const [group, object] = entry.location, head = heads.get(group);
+        if (!head || object < head.location[1]) heads.set(group, entry);
+      }
+      return { entries, heads, next: 0 };
+    });
+    // Mixed clocks can make a later floor expire before an earlier one.
+    for (;;) {
+      let pts = Infinity;
+      for (const c of cursors) pts = Math.min(pts, c.entries[c.next]?.mediaPts ?? Infinity);
+      if (pts === Infinity) return undefined;
+      for (const c of cursors) while (c.entries[c.next]?.mediaPts === pts) c.next++;
+      if (cursors.every(({ entries, heads, next }) => {
+        const floor = entries[next - 1];
+        return floor && !outsideWindow(floor, entries, window, now)
+          && !outsideWindow(heads.get(floor.location[0])!, entries, window, now);
+      })) return pts;
     }
-    return start;
   }
 
   // ─── Track switching (§5.1.19 altGroup, §4.2 group boundaries) ───
@@ -6327,9 +6339,7 @@ export class MoqtPlayer {
   }
 
   /**
-   * Send REQUEST_UPDATE with FORWARD parameter to all active subscriptions
-   * except the media timeline, which stays forwarded so that `duration`
-   * keeps following the live edge while paused.
+   * Send REQUEST_UPDATE with FORWARD parameter to all active subscriptions.
    *
    * Each call is independent — a failure on one subscription must not
    * prevent the update from being sent to others. Errors are surfaced
@@ -6342,8 +6352,7 @@ export class MoqtPlayer {
    */
   private sendForwardUpdate(forward: 0 | 1): void {
     if (!this.connection) return;
-    for (const [requestId, sub] of this.activeSubscriptions) {
-      if (sub.mediaType === 'mediatimeline') continue;
+    for (const [requestId] of this.activeSubscriptions) {
       this.connection.requestUpdate(varint(requestId), { forward }).catch((err: unknown) => {
         const cause = err instanceof Error ? err : new Error(String(err));
         this.log.warn('REQUEST_UPDATE forward:%d failed for reqId=%s: %s', forward, requestId, cause.message);

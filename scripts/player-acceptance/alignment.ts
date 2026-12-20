@@ -2,6 +2,13 @@ import type { LoadedTrack } from '../../examples/node-publisher/src/fixture.js';
 import { parseLocmafTrackContext, parseCmafChunk, sliceFrames } from '../../packages/locmaf/src/index.js';
 import { analyzeCmafTimeline } from '../../examples/node-publisher/src/cmaf-loop-rebase.js';
 
+export function provenanceTiming(initData: Uint8Array, chunks: readonly Uint8Array[]) {
+  // Both the fixture file and downstream reports serialize this record.
+  const timing = analyzeCmafTimeline(initData, chunks);
+  if (!timing) return null;
+  return { ...timing, firstPts: timing.firstPts.map(String), spanTicks: String(timing.spanTicks) };
+}
+
 /** Sample-level proof for the harness's no-B-frame, independently coded fragments. */
 export function inspectAlternatives(tracks: readonly LoadedTrack[]) {
   const inspected = tracks.map((track) => {

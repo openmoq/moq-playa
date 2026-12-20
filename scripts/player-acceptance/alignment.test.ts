@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { inspectAlternatives } from './alignment.js';
+import { inspectAlternatives, provenanceTiming } from './alignment.js';
 import type { LoadedTrack } from '../../examples/node-publisher/src/fixture.js';
 import { buildInit, buildChunk, SYNC_FLAGS, NON_SYNC_FLAGS } from '../../packages/locmaf/test-support/cmaf.js';
 
@@ -14,6 +14,16 @@ function track(name: string, timescale = 90000, offset = 0, cto = 0, flags = SYN
 }
 
 describe('acceptance fixture alignment', () => {
+  it('serializes exact CMAF ticks in fixture provenance and preserves numeric pacing', () => {
+    const chunk = buildChunk({ bmdt: 9007199254740994n,
+      samples: [{ duration: 45000, size: 4, flags: SYNC_FLAGS, cto: -1 }], mdat: new Uint8Array(4) });
+    const timing = { video: provenanceTiming(track('video').initData, [chunk]) };
+    expect(JSON.parse(JSON.stringify({ timing })).timing.video).toEqual({
+      firstPts: ['9007199254740993'], spanTicks: '45000', timescale: 90000,
+      offsetsMs: [0], durationsMs: [500], durationMs: 500, syncStarts: true,
+    });
+  });
+
   it('records each sample and accepts exact rational alignment across timescales', () => {
     const result = inspectAlternatives([track('low'), track('high', 48000)]);
     expect(result).toHaveLength(2);

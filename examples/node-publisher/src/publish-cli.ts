@@ -25,7 +25,7 @@ import { withPublicationStats } from './publication-stats.js';
 import { createConnectionStatsSource } from '@openmoq/webtransport/stats';
 import { resolve } from 'node:path';
 import { connectClient } from './client.js';
-import { publishFixture, type CatalogFormat, type MediaPackaging } from './publisher.js';
+import { fixtureTiming, publishFixture, type CatalogFormat, type MediaPackaging } from './publisher.js';
 import { loadSyntheticFixture } from './synthetic-fixture.js';
 import { loadFixtureFromDisk, validateFixtureLayout, validateFixtureBoxes } from './fixture.js';
 
@@ -121,6 +121,10 @@ if (fixtureDir) {
     process.exit(1);
   }
   fixture = loadFixtureFromDisk(dir);
+  if (timelineWindowMs !== undefined || groupPerChunk) {
+    try { fixtureTiming(fixture, timelineWindowMs !== undefined, catalogFormat, startLoop, loops, groupPerChunk); }
+    catch (err) { console.error((err as Error).message); process.exit(2); }
+  }
   console.log(`[publish] loaded REAL fixture from ${dir} (${fixture.tracks.length} tracks)`);
 } else {
   fixture = loadSyntheticFixture();

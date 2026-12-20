@@ -286,19 +286,25 @@ output. LOC mapping is relative to the indexed sample; the MSF timestamp roundin
 limits nominal content precision to approximately 1 ms, not universal browser
 landing accuracy or capture-clock synchronization.
 
-`seekable` reports that every selected track's own timeline is loaded and covers it, and
-`seekableStart` is then the oldest media PTS a seek can target: the latest first entry
-across those timelines, so each track has an entry at or before it (`undefined`
-while not seekable). Received entries are kept for the session, so on a long session
-`seekableStart` can precede what the relay still caches; a seek there fails with
-`SEEK_FAILED`. On MSF-02 catalogs with `accessibleWindowTime`, `seek()` refuses a
-target outside that window synchronously with a `RangeError`, and `seekableStart` is
-the earliest entry inside that window: it moves forward as the window slides, and it is
-`undefined` while no entry is inside the window, even though `seekable` stays true. It
-can change without an event of its own: new or late timeline entries, the sliding
-window, track selection (selecting audio makes it `undefined`), and catalog or
-connection changes all move it. Read it again on `durationchange` and
-periodically. Custom outputs must also supply owned seek
+`seekable` reports whether a loaded media timeline covers each selected track.
+`seekableStart` is the earliest indexed media time in milliseconds where every
+track has an entry at or before the target. On MSF-02 streams with
+`accessibleWindowTime`, each such entry and its group's first indexed Object
+must still be inside the window. An expired target makes the `seek()` promise
+reject asynchronously with `RangeError` before retrieval.
+
+Without a common start, `seekableStart` is `undefined`. For example, selecting
+an uncovered audio track can make it `undefined`. If all entries expire,
+`seekable` can stay true. The primary timeline's `duration` may precede a
+secondary timeline's start. Only show a seek range when both bounds are
+defined and the start is at or before the end.
+
+Playa keeps received entries for the session. A seek to media the relay has
+evicted can fail with `SEEK_FAILED`. Late entries, a sliding window, track
+selection, catalog updates and reconnections can change `seekableStart`
+without a dedicated event. Read it again on `durationchange` and periodically.
+
+Custom outputs must also supply owned seek
 capabilities (`beginSeek` for MSE, `createFrameOutput` for frame playback). Unsupported
 capabilities or unproven mappings refuse the request. The legacy fallback for other
 output configurations updates subscription filters in place and emits `seeked`

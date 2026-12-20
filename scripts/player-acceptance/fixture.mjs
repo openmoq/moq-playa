@@ -52,8 +52,7 @@ export async function prepareFixture(directory, namespace, frozen = false, signa
   }
   const hashes = {};
   const loaded = [];
-  const { analyzeCmafTimeline } = await tsImport('../../examples/node-publisher/src/cmaf-loop-rebase.ts', import.meta.url);
-  const { inspectAlternatives } = await tsImport('./alignment.ts', import.meta.url);
+  const { inspectAlternatives, provenanceTiming } = await tsImport('./alignment.ts', import.meta.url);
   const { inspectLocmafTrack } = await tsImport('./locmaf.ts', import.meta.url);
   const { rewriteTrackIds } = await tsImport('./track-ids.ts', import.meta.url);
   const { parseLocmafTrackContext } = await tsImport('../../packages/locmaf/src/index.ts', import.meta.url);
@@ -97,7 +96,7 @@ export async function prepareFixture(directory, namespace, frozen = false, signa
       || (options.trackId !== undefined && context.trackId !== options.trackId)) {
       throw new Error(`${track.name}: muxed header read-back differs from requested timing/ID`);
     }
-    timing[track.name] = analyzeCmafTimeline(initData, chunkBytes);
+    timing[track.name] = provenanceTiming(initData, chunkBytes);
     if (!timing[track.name]) throw new Error(`${track.name}: missing CMAF timing`);
     tracks.push({ name: track.name, packaging: 'cmaf', role: track.role, codec: track.codec,
       init: 'init.mp4', chunks, ...track.metadata });

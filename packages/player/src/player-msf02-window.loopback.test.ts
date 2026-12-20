@@ -60,3 +60,47 @@ it.each([false, true])('uses timeline time with descending group identifiers; ze
     } finally { await f.destroy(); }
   } finally { clock.mockRestore(); }
 });
+
+it.each([
+  { reason: 'expired group head', timeline: [[100000, [5, 0], now - 300000], [101000, [5, 1], now - 299000]] },
+  { reason: 'expired last floor at a tied PTS', timeline: [[101000, [4, 0], now], [101000, [5, 0], now - 300000]] },
+] as const)('skips an otherwise fresh entry with an $reason', async ({ timeline }) => {
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+  try {
+    const f = await locSeekFixture(22, true, true, { catalogDocument: windowCatalog, timeline: [...timeline, [400000, [6, 0], now]] });
+    try {
+      clock.mockClear();
+      const start = f.player.seekableStart;
+      expect(start).toBe(400000);
+      expect(clock).toHaveBeenCalledOnce();
+      await f.player.seek(start!); await flush(128);
+      expect(f.fetches.map(t => [t.name, t.group, t.object])).toEqual([['video', 6n, 0n], ['audio', 6n, 0n]]);
+      expect(f.errors).toEqual([]);
+    } finally { await f.destroy(); }
+  } finally { clock.mockRestore(); }
+});
+
+it.each([true, false])('checks both floors at each mixed-clock boundary (common boundary: %s)', async common => {
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+  const index = { packaging: 'mediatimeline', isLive: true, mimeType: 'application/json' };
+  try {
+    const f = await locSeekFixture(22, true, true, {
+      catalogDocument: { version: 'draft-02', tracks: [
+        ...windowCatalog.tracks.slice(0, 2),
+        { ...index, name: 'timeline', depends: ['video'] }, { ...index, name: 'audio-timeline', depends: ['audio'] },
+      ] },
+      timeline: [[0, [3, 0], now - 200000], [100000, [4, 0], 0], [400000, [5, 0], now]],
+      audioTimeline: [[150000, [3, 0], now - 100000], [400000, [4, 0], common ? now : now - 300000]],
+    });
+    try {
+      await expect(f.player.seek(150000)).rejects.toThrow(RangeError);
+      expect(f.fetches).toEqual([]);
+      expect(f.player.seekable).toBe(true);
+      expect(f.player.seekableStart).toBe(common ? 400000 : undefined);
+      if (common) {
+        await f.player.seek(400000); await flush(128);
+        expect(f.fetches.map(t => [t.name, t.group])).toEqual([['video', 5n], ['audio', 4n]]);
+      }
+    } finally { await f.destroy(); }
+  } finally { clock.mockRestore(); }
+});

@@ -340,14 +340,14 @@ export class Player {
   /** Whether the current timeline covers the selected media identities. */
   get seekable(): boolean { return this.engine.seekable; }
 
-  /** The oldest media PTS a seek can target, in ms, or undefined when not seekable.
-   * Received entries are kept for the session, so on a long session it can precede
-   * what the relay still caches; a seek there fails with `SEEK_FAILED`. On MSF-02
-   * catalogs with `accessibleWindowTime` it is the earliest entry inside that window,
-   * so it moves as the window slides, and it is undefined while no entry is inside the
-   * window, even though `seekable` stays true. It can change without an event of its
-   * own (new or late timeline entries, the sliding window, track selection, catalog or
-   * connection changes): read it again on `durationchange` and periodically. */
+  /**
+   * Earliest indexed media time (ms) with a floor entry for every selected track.
+   * With accessibleWindowTime, each floor and its group's first indexed Object
+   * must both be in the window. Without a common start this returns undefined,
+   * even when seekable still reports coverage. The relay may have evicted older media.
+   * Recheck periodically and on durationchange. There is no dedicated event.
+   * @see draft-ietf-moq-msf-02 §5.2.45 and §7
+   */
   get seekableStart(): number | undefined { return this.engine.seekableStart; }
 
   /** Current volume (0–1). */

@@ -8,7 +8,7 @@ import type { VideoDecoderLike, VideoRendererLike, AudioDecoderLike, AudioOutput
 
 const enc = new TextEncoder(), dec = new TextDecoder();
 
-export async function fixture(draft: 14 | 16 | 18 | 22, audio = false, coverAudio = true, options: {
+export async function fixture(draft: 14 | 16 | 18 | 22 | 23, audio = false, coverAudio = true, options: {
   emptyTimeline?: boolean;
   controls?: boolean; isLive?: boolean;
   holdTimelineOk?: boolean; playerConfig?: Partial<MoqtPlayerConfig>;

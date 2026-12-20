@@ -28,7 +28,7 @@ export interface CatalogBuilderTrack {
   readonly role?: string;
   /** Codec string (WebCodecs Codec Registry). @see §5.1.24 */
   readonly codec?: string;
-  /** MIME type; "application/json" for timeline tracks. @see §5.1.25, §7.2 */
+  /** MIME type; "application/json" for timeline tracks. Omitted from JSON when absent. @see §5.1.25, §7.2 */
   readonly mimeType?: string;
   /** Encoded width in pixels. @see §5.1.29 */
   readonly width?: number;
@@ -50,7 +50,7 @@ export interface CatalogBuilderTrack {
   readonly lang?: string;
   /** Human-readable track label. */
   readonly label?: string;
-  /** Names of the tracks this track depends on; required for timeline tracks. @see §5.1.21, §7.2 */
+  /** Names of the tracks this track depends on; required for timeline tracks. Omitted from JSON when absent. @see §5.1.21, §7.2 */
   readonly depends?: readonly string[];
   /** Base64-encoded initialization data (MSF-00 inline form). @see §5.1.20 */
   readonly initData?: string;

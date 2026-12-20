@@ -125,10 +125,8 @@ function timelinePublisher(
     const cto = parsed.fits ? parsed.effective.compositionTimeOffsets[0] : undefined;
     if (!parsed.fits || cto === undefined) throw new Error(`no first-sample presentation time in group ${groupId} object ${objectId}`);
     const pts = parsed.effective.baseMediaDecodeTime + BigInt(cto);
-    // MSF-00 section 7.1 rounds the first sample's PTS to ms; MSF-01 section 7.1.1 floors it.
-    const exactMs = Number(pts) * 1000 / context.timescale;
-    const ptsMs = catalogFormat === 'msf-00' ? Math.round(exactMs) : Math.floor(exactMs);
-    entries.push([ptsMs, [Number(groupId), Number(objectId)], Date.now()]);
+    const ptsMs = timelineMs(pts, context.timescale, catalogFormat);
+    entries.push([ptsMs, [Number(groupId), Number(objectId)], 0]); // Unknown encode time (MSF-01 §7.1.1).
     while (ptsMs - entries[0]![0] > windowMs) entries.shift();
     const sid = await conn.openSubgroup(alias, groupId, objectId, {
       publisherPriority: 64, firstObject: true, endOfGroup,
@@ -153,6 +151,15 @@ export async function publishObjects(
   log(`published ${track}: ${objects.length} object(s) (alias=${alias})`);
 }
 
+// MSF-00 §5.1.11 / MSF-01 §5.2.3: all fixture tracks share one namespace.
+function checkTrackNames(fixture: LoadedFixture, withTimeline: boolean): void {
+  const names = new Set(withTimeline ? [TIMELINE_TRACK_NAME] : []);
+  for (const { meta } of fixture.tracks) {
+    if (names.has(meta.name)) throw new Error(`duplicate track name: ${meta.name}`);
+    names.add(meta.name);
+  }
+}
+
 /**
  * Map fixture metadata → MSF catalog bytes. In `msf-00` mode each init segment
  * rides inline as base64 `initData`; in `cmsf-01` mode the init segments become a
@@ -169,6 +176,7 @@ export function buildFixtureCatalog(
   packaging: MediaPackaging = 'cmaf',
   withTimeline = false,
 ): Uint8Array {
+  checkTrackNames(fixture, withTimeline);
   if (packaging === 'locmaf' && format !== 'cmsf-01') {
     throw new Error('LOCMAF publication requires a CMSF-01 catalog with initDataList/initRef');
   }
@@ -247,9 +255,68 @@ function assertExactGroup(group: number): number {
   return group;
 }
 
-function sameChunkTiming(a: CmafTimeline, b: CmafTimeline): boolean {
-  return a.durationMs === b.durationMs && a.offsetsMs.length === b.offsetsMs.length
-    && a.offsetsMs.every((offset, k) => offset === b.offsetsMs[k]);
+// MSF-00 §7.1 rounds to nearest, MSF-01 §7.1.1 floors. BigInt division truncates toward zero.
+function timelineMs(pts: bigint, timescale: number, format: CatalogFormat): number {
+  const scale = BigInt(timescale);
+  const ticks = pts * 1000n + (format === 'msf-00' ? scale / 2n : 0n);
+  const ms = Number((ticks < 0n ? ticks - scale + 1n : ticks) / scale);
+  if (!Number.isSafeInteger(ms)) throw new Error('Timeline PTS in ms must be a safe integer');
+  return ms;
+}
+
+function sameGroupTiming(a: CmafTimeline, b: CmafTimeline, perChunk: boolean, startLoop: number, loops: number): boolean {
+  const equal = (x: bigint, y: bigint) => x * BigInt(b.timescale) === y * BigInt(a.timescale);
+  if (perChunk) return equal(a.spanTicks, b.spanTicks) && a.firstPts.length === b.firstPts.length
+    && a.firstPts.every((pts, k) => equal(pts, b.firstPts[k]!));
+  // Only the first chunk starts a Group. Later iterations advance by each track's span.
+  const start = (t: CmafTimeline) => t.firstPts[0]! + BigInt(startLoop) * t.spanTicks;
+  return equal(start(a), start(b)) && (loops === 1 || equal(a.spanTicks, b.spanTicks));
+}
+
+// CMSF-01 §3.2: compare Group starts within each switching set. prepare-fixture
+// produces one untagged video ladder per program. A shared timeline indexes all video.
+function checkGroupAlignment(fixture: LoadedFixture, timelines: readonly (CmafTimeline | null)[] | null,
+  withTimeline: boolean, groupPerChunk: boolean, startLoop: number, loops: number): void {
+  const references = new Map<string, { name: string; timing: CmafTimeline | null }>();
+  for (const [i, { meta, initData, chunks }] of fixture.tracks.entries()) {
+    if (meta.role === 'audio' && meta.altGroup === undefined) continue;
+    const indexed = withTimeline && meta.role === 'video';
+    const set = indexed ? 'timeline' : meta.altGroup !== undefined
+      ? `alt:${meta.altGroup}` : `program:${meta.renderGroup ?? fixture.manifest.renderGroup}`;
+    const timing = timelines ? timelines[i]! : analyzeCmafTimeline(initData, chunks);
+    const first = references.get(set);
+    if (!first) { references.set(set, { name: meta.name, timing }); continue; }
+    // The unpaced synthetic protocol smoke has no CMAF samples or switching metadata.
+    if (!first.timing && !timing && meta.altGroup === undefined) continue;
+    if (!first.timing || !timing || !sameGroupTiming(first.timing, timing, indexed || groupPerChunk, startLoop, loops)) {
+      const reason = indexed ? 'is chunked differently from' : 'has unaligned Groups relative to';
+      throw new Error(`${meta.role} track ${meta.name} ${reason} ${first.name}`);
+    }
+  }
+}
+
+export function fixtureTiming(fixture: LoadedFixture, withTimeline: boolean, catalogFormat: CatalogFormat,
+  startLoop: number, loops: number, groupPerChunk: boolean) {
+  if (withTimeline) checkTrackNames(fixture, true);
+  const timelines = fixture.tracks.map((t) => analyzeCmafTimeline(t.initData, t.chunks));
+  if (timelines.some((t) => t === null)) throw new Error('Media-time pacing requires valid CMAF timing for every track');
+  // CMSF-01 §3.4 requires SAP 1 or 2 at each new Group boundary.
+  if (groupPerChunk && timelines.some(t => !t!.syncStarts)) {
+    throw new Error('Per-chunk groups require a sync sample at the start of every chunk');
+  }
+  checkGroupAlignment(fixture, timelines, withTimeline, groupPerChunk, startLoop, loops);
+  if (withTimeline) {
+    const timelineVideo = fixture.tracks.findIndex(t => t.meta.role === 'video');
+    if (timelineVideo < 0) throw new Error('cannot publish a media timeline: fixture has no video track');
+    const reference = timelines[timelineVideo]!;
+    // Loop offsets grow monotonically. Check both ends of finite runs before the catalog.
+    const last = BigInt(startLoop) + (loops === Infinity ? 0n : BigInt(loops) - 1n);
+    for (const pts of reference.firstPts) {
+      timelineMs(pts + BigInt(startLoop) * reference.spanTicks, reference.timescale, catalogFormat);
+      timelineMs(pts + last * reference.spanTicks, reference.timescale, catalogFormat);
+    }
+  }
+  return timelines;
 }
 
 /**
@@ -320,24 +387,13 @@ export async function publishFixture(
     throw new Error(`timelineWindowMs must be a positive safe integer, got ${String(timelineWindowMs)}`);
   }
   const timelineVideo = fixture.tracks.findIndex((t) => t.meta.role === 'video');
-  if (timelineWindowMs !== undefined && timelineVideo < 0) {
-    throw new Error('cannot publish a media timeline: fixture has no video track');
-  }
 
   // Built before anything is sent: in locmaf mode this rejects a fixture without CMAF Headers.
   const sources = fixture.tracks.map((t) => new TrackObjectSource(t, packaging));
-  const timelines = opts.paceByMediaTime ? fixture.tracks.map((t) => analyzeCmafTimeline(t.initData, t.chunks)) : null;
-  if (timelines?.some((t) => t === null)) throw new Error('Media-time pacing requires valid CMAF timing for every track');
-  if (timelineWindowMs !== undefined) {
-    // The timeline's Locations come from one video track, so every video track must share its chunking.
-    const reference = timelines![timelineVideo]!;
-    const misaligned = fixture.tracks.find((t, i) => t.meta.role === 'video'
-      && !sameChunkTiming(timelines![i]!, reference));
-    if (misaligned) {
-      throw new Error(`cannot publish a media timeline: video track ${misaligned.meta.name} is chunked`
-        + ` differently from ${fixture.tracks[timelineVideo]!.meta.name}`);
-    }
-  }
+  const timelines = opts.paceByMediaTime
+    ? fixtureTiming(fixture, timelineWindowMs !== undefined, catalogFormat, startLoop, loops, groupPerChunk) : null;
+
+  if (!timelines) checkGroupAlignment(fixture, null, false, false, startLoop, loops);
 
   // An origin is only usable if the decode times it produces still FIT the
   // fixture's tfdt fields. Rebasing one group proves that for the whole run's

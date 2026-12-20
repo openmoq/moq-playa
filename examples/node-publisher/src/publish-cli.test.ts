@@ -1,4 +1,7 @@
-import { readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { buildChunk, videoInit, SYNC_FLAGS } from '../../../packages/locmaf/test-support/cmaf.js';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -23,6 +26,24 @@ describe('publisher CLI media timeline flags', () => {
     fileURLToPath(new URL('./publish-cli.ts', import.meta.url)), ...args], {
     cwd: fileURLToPath(new URL('../', import.meta.url)), encoding: 'utf8', timeout: 5000,
     env: { ...process.env, RELAY_CERT: '/nonexistent-relay-cert.pem' },
+  });
+
+  it('exits 2 before connecting when rendition PTS disagree', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'timeline-'));
+    try {
+      const tracks = ['video', 'second'].map((name, i) => {
+        mkdirSync(join(dir, name));
+        writeFileSync(join(dir, name, 'init.mp4'), videoInit());
+        writeFileSync(join(dir, name, '1.m4s'), buildChunk({ bmdt: 0,
+          samples: [{ duration: 90000, size: 8, flags: SYNC_FLAGS, cto: i * 9000 }], mdat: new Uint8Array(8) }));
+        return { name, packaging: 'cmaf', role: 'video', codec: 'avc1.42c01e', init: 'init.mp4', chunks: ['1.m4s'] };
+      });
+      writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ namespace: ['demo'], renderGroup: 1, chunkDurationMs: 1000, tracks }));
+      const result = runCli(['--timeline', '--pace-media', dir]);
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain('second is chunked differently');
+      expect(result.stdout).not.toContain('connecting');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
   it('parses the timeline window and per-chunk groups before connecting', () => {

@@ -4,7 +4,7 @@ import { parseCatalogAuto, parseMsf01Delta, applyMsf01Delta } from '@openmoq/msf
 import type { MoqtConnection } from '@openmoq/webtransport';
 import type { LoadedFixture } from './fixture.js';
 import { buildFixtureCatalog, buildFixtureDelta, publishFixture } from './publisher.js';
-import { videoInit, audioInit, buildInit, buildChunk, SYNC_FLAGS } from '../../../packages/locmaf/test-support/cmaf.js';
+import { videoInit, audioInit, buildInit, buildChunk, SYNC_FLAGS, NON_SYNC_FLAGS } from '../../../packages/locmaf/test-support/cmaf.js';
 
 const fixture = (tracks: LoadedFixture['tracks']): LoadedFixture => ({
   manifest: {
@@ -135,7 +135,7 @@ describe('media timeline and per-chunk group publication', () => {
     sent.filter((s) => s.alias === alias).map((s) => [s.group, s.object]);
 
   async function publishPaced(f: LoadedFixture, opts: Parameters<typeof publishFixture>[2]) {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    vi.useFakeTimers({ now: 1800000000000, toFake: ['Date', 'setTimeout', 'clearTimeout', 'performance'] });
     try {
       const recorded = connection();
       const publishing = publishFixture(recorded.conn, f, { paceByMediaTime: true, ...opts });
@@ -150,15 +150,28 @@ describe('media timeline and per-chunk group publication', () => {
     expect(catalog.tracks[2]).toMatchObject({ packaging: 'mediatimeline', mimeType: 'application/json', depends: ['video'] });
   });
 
+  it.each(['msf-00', 'cmsf-01'] as const)('checks track name collisions in the %s catalog', format => {
+    const video = timedFixture().tracks[0]!;
+    const named = fixture([{ ...video, meta: { ...video.meta, name: 'timeline' } }]);
+    expect(parseCatalogAuto(buildFixtureCatalog(named, format)).tracks[0]?.name).toBe('timeline');
+    expect(() => buildFixtureCatalog(named, format, 'cmaf', true)).toThrow(/duplicate track name.*timeline/);
+  });
+
+  it('rejects a duplicate track name in an in-memory fixture', () => {
+    const video = timedFixture().tracks[0]!;
+    expect(() => buildFixtureCatalog(fixture([video, video]))).toThrow(/duplicate track name.*video/);
+  });
+
   it('sends one timeline Object per video Object at the same Location, each carrying the window', async () => {
     const recorded = await publishPaced(timedFixture(), { loops: 2, timelineWindowMs: 60_000 });
     expect(locations(recorded.sent, TIMELINE)).toEqual(locations(recorded.sent, VIDEO));
     const timeline = recorded.sent.filter((s) => s.alias === TIMELINE).map((s) => entriesOf(s.payload));
-    expect(timeline.map((entries) => entries.map(([pts, location]) => [pts, location]))).toEqual([
-      [[0, [0, 0]]],
-      [[0, [0, 0]], [1000, [0, 1]]],
-      [[0, [0, 0]], [1000, [0, 1]], [2000, [1, 0]]],
-      [[0, [0, 0]], [1000, [0, 1]], [2000, [1, 0]], [3000, [1, 1]]],
+    // Prerecorded samples have no known encoding instant, even when sent live.
+    expect(timeline).toEqual([
+      [[0, [0, 0], 0]],
+      [[0, [0, 0], 0], [1000, [0, 1], 0]],
+      [[0, [0, 0], 0], [1000, [0, 1], 0], [2000, [1, 0], 0]],
+      [[0, [0, 0], 0], [1000, [0, 1], 0], [2000, [1, 0], 0], [3000, [1, 1], 0]],
     ]);
     const timelineOpens = recorded.opens.filter((o) => o.alias === TIMELINE);
     expect(timelineOpens.map((o) => o.endOfGroup)).toEqual([false, true, false, true]);
@@ -194,6 +207,19 @@ describe('media timeline and per-chunk group publication', () => {
     expect(entriesOf(last.payload).map(([pts]) => pts)).toEqual(expected);
   });
 
+  it('allows a dependent second chunk only within the original group', async () => {
+    const video = timedFixture().tracks[0]!;
+    const dependent = buildChunk({ bmdt: 90000,
+      samples: [{ duration: 90000, size: 8, flags: NON_SYNC_FLAGS }], mdat: new Uint8Array(8) });
+    const f = fixture([{ ...video, chunks: [video.chunks[0]!, dependent] }]);
+    const ordinary = await publishPaced(f, { catalogFormat: 'cmsf-01' });
+    expect(locations(ordinary.sent, VIDEO)).toEqual([[0n, 0n], [0n, 1n]]);
+    const recorded = connection(), publish = vi.spyOn(recorded.conn, 'publish');
+    await expect(publishFixture(recorded.conn, f, { catalogFormat: 'cmsf-01', paceByMediaTime: true, groupPerChunk: true }))
+      .rejects.toThrow(/sync sample/);
+    expect(publish).not.toHaveBeenCalled();
+  });
+
   it('sends each chunk as its own group with group-per-chunk', async () => {
     const recorded = await publishPaced(timedFixture(), { loops: 2, startLoop: 1, groupPerChunk: true, timelineWindowMs: 60_000 });
     expect(locations(recorded.sent, VIDEO)).toEqual([[2n, 0n], [3n, 0n], [4n, 0n], [5n, 0n]]);
@@ -216,6 +242,98 @@ describe('media timeline and per-chunk group publication', () => {
     const recorded = connection();
     await expect(publishFixture(recorded.conn, timedFixture(), { loops: 2, ...opts })).rejects.toThrow(error);
     expect(recorded.opens).toHaveLength(0);
+  });
+
+  const timedVideo = (name: string, scale: number, origin: bigint, offsets: number[], extraTicks = 0) => ({
+    meta: { ...timedFixture().tracks[0]!.meta, name },
+    initData: buildInit({ trackId: 1, timescale: scale, handler: 'vide' }),
+    chunks: offsets.map((cto, i) => buildChunk({ bmdt: origin + BigInt(i * scale),
+      samples: [{ duration: scale + (i === offsets.length - 1 ? extraTicks : 0), size: 8, flags: SYNC_FLAGS, cto }],
+      mdat: new Uint8Array(8) })),
+  });
+
+  it.each([
+    ['per chunk', { paceByMediaTime: true, groupPerChunk: true, timelineWindowMs: 60000 }, 24001, 48000],
+    ['per loop', { loops: 2 }, 24000, 48001],
+  ] as const)('rejects misaligned audio Groups %s within an altGroup', async (_, opts, cut, end) => {
+    const [video, audio] = timedFixture().tracks;
+    const rendition = (name: string, boundary: number, span: number) => ({
+      ...audio!, meta: { ...audio!.meta, name, altGroup: 3 },
+      chunks: [0, boundary].map(bmdt => buildChunk({ trackId: 2, bmdt, mdat: new Uint8Array(8),
+        samples: [{ duration: bmdt ? span - boundary : boundary, size: 8, flags: SYNC_FLAGS }] })),
+    });
+    const f = fixture([video!, rendition('first', 24000, 48000), rendition('second', cut, end)]);
+    const { conn } = connection();
+    const publish = vi.spyOn(conn, 'publish').mockRejectedValue(new Error('unexpected PUBLISH'));
+    await expect(publishFixture(conn, f, { catalogFormat: 'cmsf-01', ...opts })).rejects.toThrow(/^audio track second.*first/);
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  describe('Group alignment without a timeline', () => {
+    const rendition = (name: string, offsets: number[], extraTicks = 0, altGroup = 0) => {
+      const video = timedVideo(name, 90000, 0n, offsets, extraTicks);
+      return { ...video, meta: { ...video.meta, altGroup } };
+    };
+    const first = rendition('first', [0, 0]);
+    const shifted = rendition('second', [0, 1]);
+
+    it.each([
+      ['untagged ladder', timedVideo('first', 1000, 0n, [0, 0]), timedVideo('second', 1000, 0n, [0, 1]),
+        { paceByMediaTime: true, groupPerChunk: true }],
+      ['per-chunk Groups', first, shifted, { paceByMediaTime: true, groupPerChunk: true }],
+      ['paced loop origin', first, rendition('second', [1, 0]), { paceByMediaTime: true }],
+      ['paced loop span', first, rendition('second', [0, 0], 1), { paceByMediaTime: true, loops: 2 }],
+      ['fixed-pace loop span', first, rendition('second', [0, 0], 1), { loops: 2 }],
+    ] as const)('rejects misaligned %s before publishing', async (_, reference, second, opts) => {
+      const { conn } = connection();
+      const publish = vi.spyOn(conn, 'publish').mockRejectedValue(new Error('unexpected PUBLISH'));
+      await expect(publishFixture(conn, fixture([reference, second]), { catalogFormat: 'cmsf-01', ...opts }))
+        .rejects.toThrow(/^video track second.*first/);
+      expect(publish).not.toHaveBeenCalled();
+    });
+
+    it('allows different internal chunk times and independent switching sets', async () => {
+      const loop = await publishPaced(fixture([first, shifted]), { loops: 2 });
+      expect(locations(loop.sent, 12n)).toEqual([[0n, 0n], [0n, 1n], [1n, 0n], [1n, 1n]]);
+      const separate = await publishPaced(fixture([first, rendition('other', [0, 1], 0, 2)]), { groupPerChunk: true });
+      expect(locations(separate.sent, 12n)).toEqual([[0n, 0n], [1n, 0n]]);
+    });
+  });
+
+  it.each([
+    ['first composition offset', timedVideo('second', 90000, 0n, [9000, 0])],
+    ['later sub-ms offset', timedVideo('second', 90000, 0n, [0, 1])],
+    ['decode origin', timedVideo('second', 90000, 1n, [0, 0])],
+    ['loop span', timedVideo('second', 90000, 0n, [0, 0], 1)],
+  ] as const)('refuses different %s before publishing the catalog', async (_, second) => {
+    const recorded = connection(), publish = vi.spyOn(recorded.conn, 'publish');
+    await expect(publishFixture(recorded.conn, fixture([timedFixture().tracks[0]!, second]),
+      { paceByMediaTime: true, timelineWindowMs: 60000 })).rejects.toThrow(/second is chunked differently/);
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  it('accepts equal absolute presentation times across timescales and loops', async () => {
+    const recorded = await publishPaced(fixture([timedFixture().tracks[0]!, timedVideo('second', 1000, 10n, [-10, -10])]),
+      { loops: 2, timelineWindowMs: 60000 });
+    expect(entriesOf(recorded.sent.filter(o => o.alias === TIMELINE).at(-1)!.payload).map(e => e[0])).toEqual([0, 1000, 2000, 3000]);
+  });
+
+  it.each([
+    ['cmsf-01', 9007199254741139n, 0, 100079991719345],
+    ['msf-00', 9007199254741005n, 0, 100079991719345],
+    ['cmsf-01', 0n, -1, -1],
+    ['msf-00', 0n, -46, -1],
+  ] as const)('converts %s ticks %s with offset %i exactly', async (catalogFormat, origin, cto, expected) => {
+    const recorded = await publishPaced(fixture([timedVideo('video', 90000, origin, [cto])]), { catalogFormat, timelineWindowMs: 60000 });
+    expect(entriesOf(recorded.sent.find(o => o.alias === VIDEO_ONLY_TIMELINE)!.payload)[0]![0]).toBe(expected);
+  });
+
+  it('refuses an unsafe last-loop PTS before publishing', async () => {
+    const recorded = connection(), publish = vi.spyOn(recorded.conn, 'publish');
+    const video = timedVideo('video', 1000, BigInt(Number.MAX_SAFE_INTEGER), [0]);
+    await expect(publishFixture(recorded.conn, fixture([video]), { loops: 2, paceByMediaTime: true, timelineWindowMs: 60000 }))
+      .rejects.toThrow(/PTS.*safe integer/);
+    expect(publish).not.toHaveBeenCalled();
   });
 
   it('refuses a timeline over video tracks with different chunking before publishing anything', async () => {

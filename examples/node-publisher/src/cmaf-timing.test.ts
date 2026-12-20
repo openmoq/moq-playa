@@ -18,7 +18,7 @@ describe('CMAF timestamp pacing', () => {
   });
   it('uses the header timescale and includes the final chunk duration', () => {
     expect(analyzeCmafTimeline(videoInit(), [chunk(90000), chunk(135000)])).toEqual({
-      timescale: 90000, offsetsMs: [0, 500], durationsMs: [500, 500], durationMs: 1000,
+      timescale: 90000, syncStarts: true, firstPts: [90000n, 135000n], spanTicks: 90000n, offsetsMs: [0, 500], durationsMs: [500, 500], durationMs: 1000,
     });
   });
   it('does not pace a different track with the selected header timescale', () => {

@@ -24,7 +24,7 @@
  *
  * @module
  */
-import { parseLocmafTrackContext, parseCmafChunk } from '@openmoq/locmaf';
+import { isSyncSampleFlags, parseLocmafTrackContext, parseCmafChunk } from '@openmoq/locmaf';
 
 /** Largest value a version-0 (32-bit) tfdt can carry. */
 const U32_MAX = 0xffff_ffffn;
@@ -160,6 +160,9 @@ export function firstFragmentBmd(chunks: readonly Uint8Array[]): bigint | null {
 }
 
 export interface CmafTimeline {
+  readonly syncStarts: boolean;
+  readonly firstPts: readonly bigint[];
+  readonly spanTicks: bigint;
   readonly timescale: number;
   readonly offsetsMs: readonly number[];
   readonly durationsMs: readonly number[];
@@ -178,6 +181,8 @@ export function analyzeCmafTimeline(init: Uint8Array, chunks: readonly Uint8Arra
       const parsed = parseCmafChunk(chunk, context);
       if (!parsed.fits) return null;
       return { bmd: parsed.effective.baseMediaDecodeTime,
+        sync: isSyncSampleFlags(parsed.effective.flags[0]!),
+        pts: parsed.effective.baseMediaDecodeTime + BigInt(parsed.effective.compositionTimeOffsets[0]!),
         durationTicks: parsed.effective.durations.reduce((sum, duration) => sum + BigInt(duration), 0n) };
     });
     if (timings.some((t) => !t || t.durationTicks <= 0n)) return null;
@@ -190,7 +195,8 @@ export function analyzeCmafTimeline(init: Uint8Array, chunks: readonly Uint8Arra
     const ms = (ticks: bigint) => Number(ticks) / timescale * 1000;
     const span = last.bmd + last.durationTicks - first.bmd;
     if (span > BigInt(Number.MAX_SAFE_INTEGER)) return null;
-    return { timescale, offsetsMs: timings.map((t) => ms(t!.bmd - first.bmd)),
+    return { timescale, syncStarts: timings.every(t => t!.sync),
+      firstPts: timings.map(t => t!.pts), spanTicks: span, offsetsMs: timings.map((t) => ms(t!.bmd - first.bmd)),
       durationsMs: timings.map((t) => ms(t!.durationTicks)), durationMs: ms(span) };
   } catch { return null; }
 }
