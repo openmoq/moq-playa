@@ -1695,7 +1695,7 @@ it('flushes scheduled native audio and queued video, then schedules both on the 
     expect(jumps).toEqual([]); // Every selected role must have received the excess.
     await sendJumpMedia(f, 11n, 10_000_000n, true); advance(1_200_000); advance(2_300_000);
     expect(jumps).toHaveLength(1);
-    expect(flushOutput).toHaveBeenCalledTimes(2); expect(f.renderer.flush).toHaveBeenCalledOnce();
+    expect(flushOutput).toHaveBeenCalledOnce(); expect(f.renderer.flush).toHaveBeenCalledOnce();
     expect(nodes[0]!.stop).toHaveBeenCalledOnce();
     await sendJumpMedia(f, 12n, 10_020_000n, true); await sendJumpMedia(f, 12n, 10_020_000n); advance(2_300_000);
     const audioTime = schedules.mock.calls.at(-1)![1];
@@ -1752,7 +1752,7 @@ it('keeps a delayed decoder completion aligned across the jump', async () => {
     expect(pending).toBeDefined(); const before = schedules.mock.calls.length; pending!();
     expect(jumps).toHaveLength(1);
     expect(schedules.mock.calls.length, 'pre-jump completion cannot schedule').toBe(before);
-    expect(flushOutput).toHaveBeenCalledTimes(2);
+    expect(flushOutput).toHaveBeenCalledOnce();
     await sendJumpMedia(f, 12n, 4_520_000n, true);
     await sendJumpMedia(f, 12n, 4_520_000n); advance(1_200_000);
     const audioTime = schedules.mock.calls.at(-1)![1];

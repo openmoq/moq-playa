@@ -946,12 +946,9 @@ export class CommandDispatcher {
   /**
    * Flush all pending output — stop scheduled audio and discard queued frames.
    *
-   * Pause, seek and live latency jumps supersede queued output, so any
-   * in-flight stall episode is abandoned. The
-   * `reset` command path deliberately does not do this: that flush is owned by
-   * stall recovery, and its episode must survive to be completed by the next
-   * rendered frame. Returns the cancelled episode's elapsed milliseconds for
-   * callers that count catch-up endings; pause and seek ignore the value.
+   * Pause and seek abandon any in-flight stall. Return its elapsed milliseconds.
+   * Recovery, including live catch-up, uses reset so a detected episode
+   * survives until the next rendered frame.
    */
   flush(): number | undefined {
     this.outputRevision++;

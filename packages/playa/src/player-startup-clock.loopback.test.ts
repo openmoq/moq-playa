@@ -1,3 +1,4 @@
+import { CanvasRenderer } from '../../browser/src/canvas-renderer.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { MoqtConnection } from '@openmoq/webtransport';
 import { encodeLocHeaders, locWireProfileForDraft } from '../../loc/src/index.js';
@@ -20,7 +21,7 @@ afterEach(async () => { for (const close of cleanup.splice(0)) await close(); vi
 const enc = new TextEncoder(), dec = new TextDecoder();
 
 // Real facade, engine and transport; native output callbacks are controlled.
-async function fixture(options: { timeline?: 'empty' | 'reject' | 'veto' | 'other' | 'namespace' | 'malformed' | 'rollback'; audio?: boolean; rate?: number; draft?: 18 | 22; earlyPlay?: boolean; audioEnabled?: boolean } = {}) {
+async function fixture(options: { canvasRenderer?: CanvasRenderer; timeline?: 'empty' | 'reject' | 'veto' | 'other' | 'namespace' | 'malformed' | 'rollback'; audio?: boolean; rate?: number; draft?: 18 | 22; earlyPlay?: boolean; audioEnabled?: boolean } = {}) {
   const { a, b } = createLoopback();
   let transport = a;
   const client = new MoqtConnection(options.draft ?? 18), server = new MoqtConnection(options.draft ?? 18, { role: 'server' });
@@ -49,7 +50,7 @@ async function fixture(options: { timeline?: 'empty' | 'reject' | 'veto' | 'othe
   const player = new Player(null, { url: 'https://clock.example/moq', namespace: 'live', audioActivation: 'gesture',
     canvas: {} as HTMLCanvasElement, video: native as HTMLVideoElement, moqtPlayerConfig: {
       draftVersion: options.draft ?? 18, logLevel: 'none', catalogBootstrap: 'subscribe', disableAudio: !options.audio && !options.audioEnabled, disableVideo: !!options.audio,
-      createConnection: () => client, createTransport: async () => transport, createRenderer: renderer, createVideoDecoder: videoDecoder,
+      createConnection: () => client, createTransport: async () => transport, createRenderer: options.canvasRenderer ? () => options.canvasRenderer! : renderer, createVideoDecoder: videoDecoder,
       createAudioDecoder: audioDecoder, createAudioOutput: audioOutput, maxCatchUpRate: options.rate ?? 1,
       createFrameOutput: ({ video, audio }) => ({ ...(video ? { renderer: renderer(), videoDecoder: videoDecoder() } : {}),
         ...(audio ? { audioDecoder: audioDecoder(), audioOutput: audioOutput() } : {}) }),
@@ -416,4 +417,52 @@ it('control: unavailable native evidence holds accumulated time', async () => {
   Object.defineProperty(f.native, 'currentTime', { get: () => { throw new Error('Unavailable'); } });
   selectPath(f, true); expect(f.player.currentTime).toBe(1000);
   selectPath(f, false); expect(f.player.currentTime).toBe(1000);
+});
+
+it.each(['automatic', 'public', 'short', 'pause'] as const)('holds the LOC clock until the next draw after a stall (%s)', async mode => {
+  // Real live lead and renderer, with modeled decoder output and canvas.
+  vi.stubGlobal('document', { hidden: false, addEventListener() {}, removeEventListener() {} });
+  const draw = vi.fn();
+  const renderer = new CanvasRenderer({ getContext: () => ({ drawImage: draw, canvas: { width: 640, height: 360 } }) } as unknown as HTMLCanvasElement,
+    { clock: { now: () => now * 1000 } });
+  const { engine, player, server } = await fixture({ canvasRenderer: renderer });
+  const stall = vi.fn(), unstall = vi.fn(), jumps: string[] = [];
+  player.on('stall', stall); player.on('unstall', unstall);
+  engine.on('recovery_action', ({ action }) => { if (action.type === 'jump_to_live') jumps.push(action.trigger ?? 'unknown'); });
+  const present = () => {
+    renderer.enqueue({ timestamp: now * 1000, close() {} }, now * 1000);
+    renderer.renderTick(now * 1000);
+  };
+  present(); now += 900; renderer.renderTick(now * 1000);
+  expect(stall).toHaveBeenCalledExactlyOnceWith({ durationMs: 900 });
+  const held = player.currentTime;
+  if (mode !== 'short') {
+    now += 4000;
+    for (const group of [1n, 2n]) {
+      const stream = await server.openSubgroup(200n, group, 0n, { publisherPriority: 128, hasExtensions: true, endOfGroup: true });
+      await server.sendObject(stream, 0n, Uint8Array.of(0, 0, 0, 2, 0x65, 0x88), encodeLocHeaders({ captureTimestamp: group * 6_000_000n,
+        videoFrameMarking: { independent: true, startOfFrame: true, endOfFrame: true, discardable: false, baseLayerSync: false, temporalId: 0 } },
+        { wireProfile: locWireProfileForDraft(18) }));
+      await server.closeSubgroup(stream); await flush(256); engine.tick();
+    }
+    if (mode === 'public') expect(engine.jumpToLive()).toBe(true);
+    now += 1100; engine.tick();
+  }
+  expect(jumps).toEqual(mode === 'automatic' || mode === 'pause' ? ['latency'] : []);
+  now += 300;
+  expect(player.currentTime).toBe(held);
+  expect(unstall).not.toHaveBeenCalled();
+  expect(engine.stats.totalStallDurationMs).toBe(0);
+  if (mode === 'pause') player.pause();
+  present(); present();
+  expect(draw).toHaveBeenCalledTimes(3);
+  expect(engine.stats.stallCount).toBe(1);
+  if (mode === 'pause') {
+    expect(unstall).not.toHaveBeenCalled();
+    expect(engine.stats.totalStallDurationMs).toBe(0);
+  } else {
+    expect(unstall).toHaveBeenCalledExactlyOnceWith({ durationMs: now - 1000 });
+    expect(engine.stats.totalStallDurationMs).toBe(now - 1000);
+    now += 1000; expect(player.currentTime).toBe(held + 1000);
+  }
 });

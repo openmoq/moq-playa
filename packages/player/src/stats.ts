@@ -238,7 +238,7 @@ export interface PlayerStats {
    *  @see draft-einarsson-moq-locmaf-01 §3, §18 */
   readonly locmafObjectsRejected: number;
   /**
-   * Summed length of stalls that recovered or ended in a live catch-up jump or late-audio reference slip.
+   * Summed length of stalls that recovered. LOC catch-up jumps and slips wait for a drawn frame.
    * MSE stalls start from a stopped media clock (`waiting`); LOC stalls use the
    * renderer's missing-frame timeout. See {@link stallCount} for freeze/pause counters.
    *
@@ -566,7 +566,7 @@ export class StatsAccumulator {
   }
 
   /**
-   * Record a stall that recovered or ended in a live catch-up jump or late-audio reference slip.
+   * Record a stall that recovered. LOC catch-up jumps and slips wait for a drawn frame.
    *
    * A completed episode contributes to `totalStallDurationMs`. Detection
    * reports elapsed-at-threshold, which is a fixed latency, not the outage —

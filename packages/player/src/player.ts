@@ -11391,8 +11391,7 @@ export class MoqtPlayer {
     this.lateAudioDebtUs = Math.max(0, this.lateAudioDebtUs - byUs);
     this.lastLiveJumpUs = now;
     record.since = null;
-    const stallDurationMs = dispatcher.flush();
-    if (stallDurationMs !== undefined) this._stats.recordStallRecovered(stallDurationMs);
+    dispatcher.dispatch({ type: 'reset', mediaType: 'video', reason: 'live latency jump' }, { preserveDecoder: true });
     // LOC audio is independently decodable; retire decodes carrying pre-jump render times.
     dispatcher.dispatch({ type: 'reset', mediaType: 'audio', reason: 'live latency jump' });
   }
@@ -11445,8 +11444,7 @@ export class MoqtPlayer {
     this.lateAudioAsksUs.length = 0;
     this.lateAudioDebtUs += byUs;
     sync.slipReference(byUs);
-    const stallDurationMs = dispatcher.flush();
-    if (stallDurationMs !== undefined) this._stats.recordStallRecovered(stallDurationMs);
+    dispatcher.dispatch({ type: 'reset', mediaType: 'video', reason: 'sustained late audio' }, { preserveDecoder: true });
     dispatcher.dispatch({ type: 'reset', mediaType: 'audio', reason: 'sustained late audio' });
     return true;
   }
@@ -18589,7 +18587,6 @@ export class MoqtPlayer {
         this.emitter.emit('decoder_command', { type: 'decoder_command', command });
       },
       onEvent: (role, event) => { if (live()) this.handlePipelineEvent(role, event); },
-      onStallRecovered: duration => this._stats.recordStallRecovered(duration),
       onDiscard: (input, reason) => this.discardMediaInput(input, reason),
       onPageDrained: (role, identity) => attempt.retrievals.get(role)?.onPageDrained(identity),
       onPageError: (role, identity, error) => attempt.retrievals.get(role)?.onPageError(identity, error), onError: failed,

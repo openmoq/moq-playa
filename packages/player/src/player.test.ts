@@ -3612,14 +3612,14 @@ describe('MoqtPlayer', () => {
         expect(internal.absorbLateAudio(-200_000, late, internal.audioPipeline, internal.syncController)).toBe(true);
         expect(slip).toHaveBeenCalledWith(700_000);
         expect(renderer.flush).toHaveBeenCalledOnce();
-        expect(player.stats.totalStallDurationMs).toBe(episode === 'ignored' ? 0 : 7250);
+        expect(player.stats.totalStallDurationMs).toBe(0);
         renderer.onStallRecovered(8000);
         expect(recovered).toEqual(episode === 'ignored' ? [] : [8000]);
-        expect(player.stats.totalStallDurationMs).toBe(episode === 'ignored' ? 0 : 7250);
+        expect(player.stats.totalStallDurationMs).toBe(episode === 'ignored' ? 0 : 8000);
         await player.destroy();
       });
 
-      it.each(['jump', 'slip', 'pause', 'recovery'] as const)('totals a stall ended by %s without changing output or events', async (ending) => {
+      it.each(['jump', 'slip', 'pause', 'recovery'] as const)('credits only genuine stall recovery across %s', async (ending) => {
         const adapter = createMockAdapter();
         const { player, renderer } = await playerWithRenderer(adapter);
         // Model the live edge while exercising the real jump and dispatcher.
@@ -3672,20 +3672,27 @@ describe('MoqtPlayer', () => {
         expect(events).toEqual([...detectionEvents, ...(ending === 'jump'
           ? [{ type: 'recovery_action', action: { type: 'jump_to_live', trigger: 'latency', byMs: 4500 } }]
           : ending === 'recovery' ? [{ type: 'stall_recovered', durationMs: 7250 }] : [])]);
-        expect(dispatch.mock.calls).toEqual(ending === 'jump'
-          ? [[{ type: 'reset', mediaType: 'audio', reason: 'live latency jump' }]]
-          : ending === 'slip' ? [[{ type: 'reset', mediaType: 'audio', reason: 'sustained late audio' }]] : []);
+        const reason = ending === 'jump' ? 'live latency jump' : 'sustained late audio';
+        expect(dispatch.mock.calls).toEqual(ending === 'jump' || ending === 'slip' ? [
+          [{ type: 'reset', mediaType: 'video', reason }, { preserveDecoder: true }],
+          [{ type: 'reset', mediaType: 'audio', reason }],
+        ] : []);
         expect(advance.mock.calls).toEqual(ending === 'jump' ? [[4_500_000]] : []);
         expect(slip.mock.calls).toEqual(ending === 'slip' ? [[700_000]] : []);
         expect(renderer.flush).toHaveBeenCalledTimes(ending === 'recovery' ? 0 : 1);
-        expect(renderer.cancelStallEpisode).toHaveBeenCalledTimes(ending === 'recovery' ? 0 : 1);
+        expect(renderer.cancelStallEpisode).toHaveBeenCalledTimes(ending === 'pause' ? 1 : 0);
         expect(player.stats.recoveryActionCount).toBe(ending === 'jump' ? 2 : 1);
         expect(player.stats.stallCount).toBe(1);
-        expect(player.stats.totalStallDurationMs).toBe(ending === 'pause' ? 0 : 7250);
+        expect(player.stats.totalStallDurationMs).toBe(ending === 'recovery' ? 7250 : 0);
         // Another catch-up cannot count a recovered or cancelled episode again.
         clockTime = 14_000_000;
         internal.checkLiveJump();
-        expect(player.stats.totalStallDurationMs).toBe(ending === 'pause' ? 0 : 7250);
+        expect(player.stats.totalStallDurationMs).toBe(ending === 'recovery' ? 7250 : 0);
+        if (ending === 'jump' || ending === 'slip') {
+          renderer.onStallRecovered(13_250);
+          expect(events.at(-1)).toEqual({ type: 'stall_recovered', durationMs: 13_250 });
+          expect(player.stats.totalStallDurationMs).toBe(13_250);
+        }
         await player.destroy();
       });
 

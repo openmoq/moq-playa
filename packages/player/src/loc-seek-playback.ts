@@ -139,7 +139,6 @@ interface Options {
   readonly onCommand: (command: DecoderCommand) => void;
   readonly onConfiguration: (role: Role, configuration: InstalledDecoderConfiguration) => void;
   readonly onEvent: (role: Role, event: PlaybackEvent) => void;
-  readonly onStallRecovered?: (durationMs: number) => void;
   readonly onDiscard: (input: object, reason: MediaDiscardReason) => void;
   readonly onPageDrained: (role: Role, identity: object) => void;
   readonly onPageError: (role: Role, identity: object, error: Error) => void;
@@ -635,8 +634,8 @@ export class LocSeekPlayback {
       else if (!preserveClock) { this.graph?.pipelines.syncController.reset(); this.restartingAudio = true; }
     }
     if (roles.length === this.roles.size) {
-      const duration = dispatcher?.flush();
-      if (duration !== undefined) this.options.onStallRecovered?.(duration);
+      // Purge output even if commandTransform vetoes the pipeline's decoder reset below.
+      for (const state of roles) dispatcher?.dispatch({ type: 'reset', mediaType: state.track.role, reason: 'seek' }, { preserveDecoder: true });
     } else for (const state of roles) dispatcher?.dispatch({ type: 'reset', mediaType: state.track.role, reason: 'seek' });
     for (const state of roles) {
       if (!this.current() || this.frozen) return;

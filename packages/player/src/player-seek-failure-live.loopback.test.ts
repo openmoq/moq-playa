@@ -482,16 +482,25 @@ for (const draft of [18, 22] as const) for (const media of [false, true]) {
   }
 }
 
-it('counts a detected frame stall when a live return resets output', async () => {
-  vi.useFakeTimers();
+it.each([false, true])('live return preserves a detected stall and respects decoder reset veto=%s', async veto => {
+  let restarting = false;
   const f = await locSeekFixture(18, false, true, { isLive: true, producingOutput: true,
+    commandTransform: command => restarting && veto && command.type === 'reset' ? null : command,
     timeline: [[1000, [3, 0], 0], [3000, [4, 0], 0], [5000, [5, 0], 0]] });
   try {
     await f.player.seek(2000); await flush(256); await landFrame(f, 0);
-    f.outputs[0]!.renderer.onStall?.(200);
-    const before = f.player.stats.totalStallDurationMs;
+    const { renderer, decoder } = f.outputs[0]!;
+    const cancel = vi.spyOn(renderer, 'cancelStallEpisode');
+    const purge = vi.spyOn(renderer, 'flush');
+    vi.mocked(decoder.reset).mockClear();
+    renderer.onStall?.(600);
+    restarting = true;
     await f.server.rejectFetch(f.fetchIds[1]!, 3n, 'history unavailable'); await flush(512);
-    expect(f.player.stats.totalStallDurationMs).toBeGreaterThanOrEqual(before + 200);
+    expect(f.requests.filter(r => r.name === 'video')).toHaveLength(2);
+    expect(purge).toHaveBeenCalled();
+    expect(decoder.reset).toHaveBeenCalledTimes(veto ? 0 : 1);
+    expect(cancel).not.toHaveBeenCalled();
+    expect(f.player.stats.totalStallDurationMs).toBe(0);
   } finally { await f.destroy(); }
 });
 
