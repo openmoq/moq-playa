@@ -6,7 +6,8 @@ import type { ExpectedPlayback, PlaybackSample } from './assessment.mjs';
 const epoch = 1_790_000_000_000;
 function observation(origin = 90_000_000, hz = 880): ProgramPauseResumeObservation {
   const point = (timeMs: number, state: ProgramPlaybackPoint['state'], frames: number, raw: number): ProgramPlaybackPoint => ({
-    timeMs, state, presentedFrames: frames, nativeDrawTimestampUs: raw, nativeDrawTimeMs: state === 'paused' ? 19990 : timeMs - 10,
+    timeMs, state, presentedFrames: frames, nativeDrawCount: frames,
+    nativeDrawTimestampUs: raw, nativeDrawTimeMs: state === 'paused' ? 19990 : timeMs - 10,
     currentProgram: 'program-2', currentView: 'view-2', currentAudioTrackId: 'audio-es' });
   const pause = { ...point(20000, 'paused', 480, origin + 20_000_000), actionAtMs: 20000 };
   const paused = point(22000, 'paused', 480, origin + 20_000_000);
@@ -63,8 +64,21 @@ it('rejects resumed program output which falls back to English PCM', () => {
   expect(assessProgramPauseResume(observed, expected(), '90000000').failures).toContain('audio-identity');
 });
 
-it('requires native frames to remain stopped during the declared pause', () => {
-  const observed = observation(); observed.paused.presentedFrames++;
+it.each([0, 1])('accepts a refresh delta of %i for the last pre-pause canvas draw', delta => {
+  const observed = observation(700_000_000, 440);
+  Object.assign(observed.pause, { presentedFrames: 299, nativeDrawTimestampUs: 714_166_666 });
+  Object.assign(observed.paused, { presentedFrames: 299 + delta, nativeDrawTimestampUs: 714_166_666 });
+  expect(assessProgramPauseResume(observed, expected(440), '700000000').failures).toEqual([]);
+});
+
+it.each([
+  ['two refreshes', { presentedFrames: 482 }],
+  ['a counter reset', { presentedFrames: 0 }],
+  ['a changed timestamp', { nativeDrawTimestampUs: 110_000_001 }],
+  ['another draw with the same timestamp', { nativeDrawCount: 481 }],
+] as const)('rejects %s during pause', (_, change) => {
+  const observed = observation();
+  Object.assign(observed.paused, change);
   expect(assessProgramPauseResume(observed, expected(), '90000000').failures).toContain('pause-did-not-stop-native-frames');
 });
 

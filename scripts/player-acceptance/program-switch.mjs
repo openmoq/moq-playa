@@ -63,7 +63,12 @@ export function assessProgramPauseResume(observation, expected, sourceOriginUs) 
   const failures = new Set([...assessProgramSwitchOutput(samples, expected, sourceOriginUs).failures,
     ...assessProgramSwitchSession(active).failures]);
   if (before.state !== 'playing' || pause.state !== 'paused' || paused.state !== 'paused') failures.add('pause-not-entered');
-  if (pause.presentedFrames !== paused.presentedFrames || pause.nativeDrawTimestampUs !== paused.nativeDrawTimestampUs) failures.add('pause-did-not-stop-native-frames');
+  // The next animation frame can still count the one pending pre-pause draw.
+  const refreshes = paused.presentedFrames - pause.presentedFrames;
+  if (!Number.isSafeInteger(pause.nativeDrawCount) || pause.nativeDrawCount <= 0 || pause.nativeDrawCount !== paused.nativeDrawCount
+      || pause.nativeDrawTimestampUs !== paused.nativeDrawTimestampUs || (refreshes !== 0 && refreshes !== 1)) {
+    failures.add('pause-did-not-stop-native-frames');
+  }
   if (resume.state !== 'playing' || ready.state !== 'playing' || after.state !== 'playing') failures.add('resume-not-playing');
   if (![pause.actionAtMs, resume.actionAtMs, ready.timeMs].every(Number.isFinite)
       || !(before.timeMs <= pause.actionAtMs && pause.actionAtMs <= pause.timeMs && pause.timeMs <= paused.timeMs

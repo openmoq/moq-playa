@@ -409,6 +409,7 @@ const acceptance = {
 function playbackPoint() {
   return { timeMs: performance.now(), state: player.state,
     presentedFrames: canvasObserver?.frames ?? presentedFrames,
+    nativeDrawCount: canvasObserver?.draws ?? 0,
     nativeDrawTimestampUs: canvasObserver?.lastDrawTimestampUs ?? null,
     nativeDrawTimeMs: canvasObserver?.lastDrawTimeMs ?? null,
     currentProgram: player.currentProgram, currentView: player.currentView,
