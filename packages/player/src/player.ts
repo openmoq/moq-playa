@@ -525,7 +525,7 @@ interface MigrationTxn {
   /** Registrations the adopted session superseded, pruned once the old
    *  session has actually been retired — never at commit, because until then
    *  it may still be delivering the media playback is running on. */
-  superseded?: { ids: Set<bigint>; aliases: Set<bigint> } | undefined;
+  superseded?: { ids: Map<bigint, object>; pending: Map<bigint, object>; aliases: Map<bigint, object> } | undefined;
   /** The session being REPLACED died while this attempt was still preparing.
    *  Held rather than announced: a healthy replacement makes it a non-event,
    *  and only an attempt that then fails has to report it. */
@@ -6687,7 +6687,16 @@ export class MoqtPlayer {
         commitFault = { error };
         this.failMigrationCommit(txn, newConnection, error);
       }
-      if (commitFault === undefined) this.drainStagedCandidate(txn);
+      if (commitFault === undefined) {
+        this.drainStagedCandidate(txn);
+        // A slow close must not postpone live metadata on the adopted session.
+        if (txn.prep && !txn.terminated && !this._destroyed && !this.isTerminalState()
+            && this.connection === newConnection && newConnection.session?.state === SessionState.ESTABLISHED
+            && !this.catalogReselection) {
+          this.timelineConnection = newConnection;
+          this.subscribeTimelinesAfterChange(txn.prep);
+        }
+      }
     } finally {
       try {
         // Never retire a session the player is still holding: a commit that
@@ -8941,7 +8950,7 @@ export class MoqtPlayer {
       const replaced = prep.state ? this.invalidateLocmafDeclarations(prep.state, prep) : new Set<string>();
       if (prep.state !== null) this._catalogState = prep.state;
       const seek = this.activeMseSeek;
-      if (seek && [...seek.tracks.values()].some(track => replaced.has(track.sourceKey))) {
+      if (seek && (seek.connection === retiring || [...seek.tracks.values()].some(track => replaced.has(track.sourceKey)))) {
         this.retireMseSeek(seek);
         if (this._destroyed || this.connection !== newConnection || this.isTerminalState()) {
           txn.terminated = true;
@@ -9021,33 +9030,22 @@ export class MoqtPlayer {
           return;
         }
       }
-      // The old session's registrations are SUPERSEDED, not deleted. Until its
-      // close completes it may still be delivering media, and that media is
-      // what playback is running on — dropping it at the instant of commit
-      // would open exactly the gap this handover exists to avoid. Each object
-      // carries its own connection and draft through routing, so old and new
-      // deliveries stay distinguishable; what the replacement reuses it
-      // overwrites, and the rest is pruned once the old session is retired.
-      const preparedIds = new Set(prep.media.keys());
-      const preparedAliases = new Set<bigint>();
-      for (const sub of prep.media.values()) if (sub.alias !== null) preparedAliases.add(sub.alias);
-      const supersededIds = new Set<bigint>();
-      const supersededAliases = new Set<bigint>();
+      // Keep old A/V routes delivering during close unless the replacement took their alias.
+      // Timeline metadata can survive, but its request, alias and join belong to one session.
+      this.timelineConnection = null;
+      for (const record of this.timelines.values()) { record.source = null; record.requestId = null; }
+      const supersededAliases = new Map<bigint, object>();
+      const preparedAliases = new Set([...prep.media.values()].map(sub => sub.alias));
       for (const [reqId, sub] of this.activeSubscriptions) {
-        // The ALIAS is collected even when the replacement reuses this entry's
-        // request id: ids and aliases are independent namespaces, and an old
-        // alias left registered because its id happened to be reused would
-        // keep delivering through a retired track forever.
-        if (sub.trackAlias !== null && !preparedAliases.has(sub.trackAlias)) {
-          supersededAliases.add(sub.trackAlias);
+        if (sub.mediaType === 'mediatimeline' || sub.mediaType === 'eventtimeline') {
+          removeSubscription(reqId, { activeSubscriptions: this.activeSubscriptions,
+            pendingMediaSubs: this.pendingMediaSubs, subscriptionManager: this.subscriptionManager });
+          if (sub.trackAlias !== null) this.deliverySubscriptions.delete(sub.trackAlias);
+        } else if (sub.trackAlias !== null && !preparedAliases.has(sub.trackAlias)) {
+          supersededAliases.set(sub.trackAlias, sub);
         }
-        if (preparedIds.has(reqId)) continue;
-        supersededIds.add(reqId);
       }
-      for (const reqId of this.pendingMediaSubs.keys()) if (!preparedIds.has(reqId)) supersededIds.add(reqId);
-      txn.superseded = { ids: supersededIds, aliases: supersededAliases };
-      // Source identity for those retained routes. The old connection is still
-      // `this.connection` at this point in the commit.
+      txn.superseded = { ids: new Map(this.activeSubscriptions), pending: new Map(this.pendingMediaSubs), aliases: supersededAliases };
       // Recorded whenever there IS a session being retired, even with no
       // retained aliases: the gate's other half — that the retiring session
       // may not deliver on an alias the replacement took over — is exactly
@@ -9061,7 +9059,7 @@ export class MoqtPlayer {
         }
       }
       this.supersededRouting = retiring !== null && retiring !== newConnection
-        ? { conn: retiring, aliases: new Set(supersededAliases), reconfigured }
+        ? { conn: retiring, aliases: new Set(supersededAliases.keys()), reconfigured }
         : null;
       this.pendingAliasBinds.clear();
       this.mseCompletions = null;
@@ -9162,11 +9160,13 @@ export class MoqtPlayer {
     // The overlap is over, so the retained routes go with it.
     if (this.supersededRouting) this.notifyConnectionObservation('retired', this.supersededRouting.conn);
     this.supersededRouting = null;
-    for (const reqId of superseded.ids) {
-      this.activeSubscriptions.delete(reqId);
-      this.pendingMediaSubs.delete(reqId);
+    for (const [id, owner] of superseded.ids) if (this.activeSubscriptions.get(id) === owner) this.activeSubscriptions.delete(id);
+    for (const [id, owner] of superseded.pending) if (this.pendingMediaSubs.get(id) === owner) this.pendingMediaSubs.delete(id);
+    for (const [alias, owner] of superseded.aliases) {
+      if (this.deliverySubscriptions.get(alias) !== owner) continue;
+      this.deliverySubscriptions.delete(alias);
+      this.subscriptionManager?.unregisterTrack(alias);
     }
-    for (const alias of superseded.aliases) { this.deliverySubscriptions.delete(alias); this.subscriptionManager?.unregisterTrack(alias); }
     // Current-session completion may have been waiting only for these overlap registrations to retire.
     try { this.reconsiderMseTrackEnds(); }
     catch (error) { try { this.log.warn('Track completion observer failed after retirement: %s', String(error)); } catch { /* observer failure */ } }
@@ -15632,12 +15632,14 @@ export class MoqtPlayer {
   private timelineConnection: MoqtConnection | null = null;
   private lastTimelineDuration: number | undefined;
 
-  private async reconcileTimelines(initial = false): Promise<void> {
+  private async reconcileTimelines(initial = false, handover?: CandidatePrep): Promise<void> {
     const connection = this.connection, catalog = this._catalogState;
     if (!connection || !catalog || !this.subscriptionManager || this._destroyed || this.isTerminalState()
         || this.currentMigration?.adopting || this.timelineConnection !== connection
         || (!initial && this.catalogReselection !== null)) return;
     const previousVideo = this.roleTimeline.video, previousPrimary = this.primaryTimeline(), previousDuration = this.duration;
+    const carried = handover && new Map(this.timelines);
+    if (carried) this.timelines.clear();
     const wanted = new Map<string, CatalogTrack>();
     const pick = (name: string, namespace: readonly string[]) => {
       const track = pickTimeline(catalog, name, namespace, namespaceFields(this.config.namespace),
@@ -15656,6 +15658,11 @@ export class MoqtPlayer {
     const roles = { video: null, audio: null } as Record<'video' | 'audio', string | null>;
     for (const role of ['video', 'audio'] as const) {
       if (role === 'video' ? this.config.disableVideo : this.config.disableAudio) continue;
+      if (handover) {
+        const accepted = [...handover.media.values()].find(sub => sub.mediaType === role);
+        if (accepted) roles[role] = pick(accepted.trackName, accepted.namespace);
+        continue;
+      }
       const adopted = this._selection[role];
       const planned = role === 'video' ? this.qualityController?.currentVideoTrack : this.qualityController?.currentAudioTrack;
       const identity = adopted ?? (planned ? { name: planned.name, namespaceFields: trackNamespaceFields(planned, this.config.namespace) } : null);
@@ -15663,6 +15670,7 @@ export class MoqtPlayer {
     }
     const initIds = new Set(this.initTrackRequestIds.values());
     for (const [id, sub] of this.activeSubscriptions) {
+      if (this.currentMigration?.superseded?.ids.get(id) === sub) continue;
       if (!initIds.has(id) && (sub.mediaType === 'video' || sub.mediaType === 'audio') && sub.namespace) pick(sub.trackName, sub.namespace);
     }
     const reserved: Array<[string, CatalogTrack, TimelineRecord]> = [];
@@ -15670,6 +15678,11 @@ export class MoqtPlayer {
       if (this.timelines.has(key)) continue;
       const record = { state: createTimelineState(track, catalog, namespaceFields(this.config.namespace)),
         source: null, requestId: null, payloadFailure: null };
+      const prior = carried?.get(key)?.state;
+      if (prior && handover && [...handover.media.values()].some(sub =>
+          roles[sub.mediaType] === key && timelineCovers(prior, sub.trackName, sub.namespace))) {
+        record.state.entries = prior.entries;
+      }
       this.timelines.set(key, record); reserved.push([key, track, record]);
     }
     // Reserve every key before binding roles or invoking any reentrant observer.
@@ -15727,8 +15740,8 @@ export class MoqtPlayer {
     return primary !== previous && !!primary?.state?.entries.length;
   }
 
-  private subscribeTimelinesAfterChange(): void {
-    void this.reconcileTimelines().catch(error => this.log.warn('Timeline reconciliation failed: %s', String(error)));
+  private subscribeTimelinesAfterChange(handover?: CandidatePrep): void {
+    void this.reconcileTimelines(false, handover).catch(error => this.log.warn('Timeline reconciliation failed: %s', String(error)));
   }
 
   private async subscribeTimeline(timelineTrack: CatalogTrack, catalog: CatalogState, key: string,
@@ -17968,10 +17981,12 @@ export class MoqtPlayer {
     if (!primary || !timeline || timeline.entries.length === 0) {
       return { error: primary?.payloadFailure ?? 'Cannot seek: no media timeline loaded' };
     }
+    // Issuance alone cannot authorize a seek through entries carried from another session.
+    const pending = (record: TimelineRecord) => record.requestId !== null && this.pendingMediaSubs.has(record.requestId);
     const source = primary.source;
     // Library safety policy: a replacement connection must revalidate the
     // cached timeline's declaring context before using it to move media.
-    if (!source || source.connection !== this.connection || source.trackName !== timeline.trackName) {
+    if (pending(primary) || !source || source.connection !== this.connection || source.trackName !== timeline.trackName) {
       return { error: 'Cannot seek: media timeline declaring identity is unavailable' };
     }
     const initIds = new Set(this.initTrackRequestIds.values());
@@ -17985,7 +18000,7 @@ export class MoqtPlayer {
     const roles = new Map<SeekRole, SeekIndex>([[this.roleTimeline.video === primary ? 'video' : 'audio', { record: primary, source, timeline }]]);
     const coverageError = (role: SeekRole, name: string, namespace: readonly string[] | undefined): string | null => {
       const record = namespace && this.catalogTrackFor(name, namespace) ? this.roleTimeline[role] : primary;
-      if (namespace === undefined || !record?.state?.entries.length || !record.source || this.timelineFor(name, namespace) !== record) {
+      if (namespace === undefined || !record?.state?.entries.length || pending(record) || !record.source || this.timelineFor(name, namespace) !== record) {
         return `Cannot seek: ${role} track "${name}" is not covered by the media timeline`;
       }
       roles.set(role, { record, source: record.source, timeline: record.state });

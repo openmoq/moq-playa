@@ -199,13 +199,13 @@ it.each([[false, false], [true, false], [true, true]])('control: follows the mig
     videoFrameMarking: { independent: true, startOfFrame: true, endOfFrame: true, discardable: false, baseLayerSync: false, temporalId: 0 } },
     { wireProfile: locWireProfileForDraft(18) }));
   await server.closeSubgroup(media); await flush(1024); await moving;
-  expect(requests.some(request => request.name === 'timeline')).toBe(false);
-  expect(f.engine.hasApplicableMediaTimeline).toBe(false);
+  expect(requests.filter(request => request.name === 'timeline')).toHaveLength(destination ? 1 : 0);
+  expect(f.engine.hasApplicableMediaTimeline).toBe(destination);
   expect(f.player.currentTime).toBe(held);
   expect(f.outputs).toHaveLength(1); // Compatible migration retains this presented output.
-  now += 5000; const continued = held + 5000;
+  now += 5000; const continued = destination ? held : held + 5000;
   expect(f.player.currentTime).toBe(continued);
-  f.outputs.at(-1)!.onFirstFrame?.(); now += 1000; expect(f.player.currentTime).toBe(continued + 1000);
+  f.outputs.at(-1)!.onFirstFrame?.(); now += 1000; expect(f.player.currentTime).toBe(destination ? held : continued + 1000);
 });
 
 it('clears a detected stall on explicit play and pause without needing another first frame', async () => {

@@ -1,4 +1,5 @@
 /** Subscriber switchover ordering: transport drafts 16/18/22, sections 8.4.1/9.4.1/7.4.1. */
+import { CmafAssembler } from '../../browser/src/cmaf-assembler.js';
 import { describe, expect, it, vi } from 'vitest';
 import { encodeFetchHeader, encodeFetchObject, encodeSubgroupHeader, encodeSubgroupHeader18,
   encodeSubgroupObject, encodeSubgroupObject18, locationEncodingLength, MessageParam,
@@ -2088,4 +2089,200 @@ describe.each([14, 16, 18] as const)('handover backfill priority draft-%i', draf
       expect(h.fatalErrors).toEqual([]);
     } finally { await h.destroy(); }
   });
+});
+
+const json = (value: unknown) => enc.encode(JSON.stringify(value));
+const indexTrack = (name: string, ...depends: string[]) => ({
+  name, packaging: 'mediatimeline', type: 'mediatimeline', isLive: true, mimeType: 'application/json', depends,
+});
+function withTracks(...extra: object[]) {
+  const { tracks } = JSON.parse(dec.decode(catalog())) as { tracks: object[] };
+  return json({ version: 1, tracks: [...tracks, ...extra] });
+}
+type Handover = Awaited<ReturnType<typeof fixture>>;
+async function move(h: Handover, draft: Draft, manual: boolean, payload: Uint8Array, third = false) {
+  const from = third ? h.next : h.old, to = third ? h.third : h.next;
+  const moving = manual ? h.player.migrate(to.client as unknown as PlayerConnection) : undefined;
+  void moving?.catch(() => {});
+  if (!manual) {
+    // The draft-14 codec receives GOAWAY but has no publisher encoder. Empty URI.
+    if (draft === 14) from.transport.bidiOut[0]!.in.injectRead(Uint8Array.of(0x10, 0, 1, 0));
+    else await from.goaway();
+  }
+  await flush(512);
+  await to.accept('catalog', 100n);
+  await to.send('catalog', payload);
+  await to.accept('video', 200n);
+  if (to.requests.some(r => r.name === 'audio')) await to.accept('audio', 201n);
+  await moving;
+  await flush(512);
+  expect(h.migrated, h.errors.join(', ')).toHaveBeenCalledTimes(third ? 2 : 1);
+}
+
+for (const manual of [true, false]) {
+  it.each([14, 16, 18, 22, 23] as const)(`renews a shared media timeline on ${manual ? 'migrate' : 'GOAWAY'} d%i`, async draft => {
+    const payload = withTracks(indexTrack('timeline', 'video', 'audio'));
+    const h = await fixture(draft, { oldCatalog: payload, noOldMedia: true, config: {
+      autoQuality: false, cmafBootstrapTimeoutMs: 0, livenessTimeoutMs: 0, clock: { now: () => 1000000 },
+      createCmafAssembler: callbacks => new CmafAssembler(callbacks),
+    } });
+    const W = 1759924160000, now = vi.spyOn(Date, 'now').mockReturnValue(W + 75);
+    const loaded = vi.fn(), duration = vi.fn(), updated = vi.fn();
+    h.player.on('timeline_loaded', loaded); h.player.on('duration_changed', duration); h.player.on('timeline_updated', updated);
+    const wire = vi.spyOn(h.next.server.session, 'handleControlMessage');
+    const anchors = [[100, [1, 0], W], [200, [2, 0], W]];
+    try {
+      await h.old.accept('timeline', 300n);
+      await h.old.send('timeline', json(anchors));
+      h.player.play();
+      await h.old.send('video', chunk('video', 1n));
+      expect(h.player.stats.videoEncodeObservation).toMatchObject({ location: { groupId: '1', objectId: '0' }, encodeToReceiptMs: 75 });
+      await move(h, draft, manual, payload);
+      expect(h.next.requests.map(r => r.name).sort()).toEqual(['audio', 'catalog', 'timeline', 'video']);
+      const req = h.next.requests.find(r => r.name === 'timeline')!;
+      expect(h.next.server.session.getIncomingSubscription(req.id)?.remoteFilterType).toBe('LargestObject');
+      expect(wire.mock.calls.filter(([msg]) => msg.type === 'FETCH')).toHaveLength(draft === 16 || draft === 18 ? 1 : 0);
+      expect(h.player.seekable).toBe(false);
+      await h.next.accept('timeline', 300n);
+      if (draft >= 22) expect(req.parameters?.get(0x23n)?.[0]).toEqual(Uint8Array.of(1, 0x21, 1, 1));
+      else expect(h.next.fetches.map(f => f.message.fetch)).toEqual([{ fetchType: 2, joiningRequestId: req.id, joiningStart: 0n }]);
+      expect(h.player.seekable).toBe(true);
+      await h.next.send('video', chunk('video', 2n), 2n);
+      await h.next.send('audio', chunk('audio', 2n), 2n);
+      expect(h.received.slice(-2)).toEqual([{ name: 'video', group: 2n }, { name: 'audio', group: 2n }]);
+      expect(h.player.stats.videoEncodeObservation).toMatchObject({ location: { groupId: '2', objectId: '0' }, encodeToReceiptMs: 75 });
+      await h.next.send('timeline', json(anchors), 2n);
+      await h.next.send('timeline', json([[300, [3, 0], W]]), 2n, 1n);
+      expect(loaded).toHaveBeenCalledOnce();
+      expect(updated.mock.calls.map(([event]) => event.entryCount)).toEqual([2, 3]);
+      expect(duration.mock.calls.map(([event]) => event.durationMs)).toEqual([200, 300]);
+      expect(h.errors).toEqual([]);
+    } finally { now.mockRestore(); await h.destroy(); }
+  });
+}
+
+it('requires acceptance of both renewed indexes and drops refused or removed coverage', async () => {
+  const payload = withTracks(indexTrack('v', 'video'), indexTrack('a', 'audio'));
+  const h = await fixture(18, { oldCatalog: payload });
+  try {
+    for (const [name, alias] of [['v', 300n], ['a', 301n]] as const) {
+      await h.old.accept(name, alias);
+      await h.old.send(name, json([[100, [1, 0], 0]]));
+    }
+    await move(h, 18, true, payload);
+    expect(h.next.requests.map(r => r.name).sort()).toEqual(['a', 'audio', 'catalog', 'v', 'video']);
+    await h.next.accept('v', 300n);
+    expect(h.player.seekable).toBe(false);
+    await h.next.reject('a');
+    expect(h.player.seekable).toBe(false);
+    expect(h.player.duration).toBe(100);
+    await move(h, 18, true, catalog(), true);
+    expect(h.third.requests.map(r => r.name).sort()).toEqual(['audio', 'catalog', 'video']);
+    expect(h.player.duration).toBeUndefined();
+    expect(h.player.seekable).toBe(false);
+    expect(h.fatalErrors).toEqual([]);
+  } finally { await h.destroy(); }
+});
+
+it('renews before old close and protects an index reusing old audio request and alias numbers', async () => {
+  const payload = withTracks(indexTrack('v', 'video'), indexTrack('a', 'audio'));
+  const h = await fixture(22, { oldCatalog: payload });
+  const gate = deferred<void>();
+  h.old.close.mockImplementationOnce(() => gate.promise);
+  try {
+    await h.old.accept('v', 300n);
+    await h.old.accept('a', 301n);
+    h.player.hooks.beforeSubscribe.add(intent => intent.mediaType === 'audio' ? null : intent);
+    await h.old.goaway();
+    await h.next.accept('catalog', 100n);
+    await h.next.send('catalog', payload);
+    await h.next.accept('video', 200n);
+    expect(h.old.close).toHaveBeenCalledOnce();
+    expect(h.next.requests.map(r => r.name)).toEqual(['catalog', 'video', 'v']);
+    expect(h.next.requests[2]!.id).toBe(h.old.requests.find(r => r.name === 'audio')!.id);
+    await h.next.accept('v', 201n);
+    await h.next.send('v', json([[100, [1, 0], 0]]));
+    await h.old.send('v', json([[900, [9, 0], 0]]));
+    expect(h.player.duration).toBe(100);
+    gate.resolve(); await flush(512);
+    await h.next.send('v', json([[200, [2, 0], 0]]), 2n);
+    expect(h.player.duration).toBe(200);
+    expect(h.migrated).toHaveBeenCalledOnce();
+    expect(h.errors).toEqual([]);
+  } finally { gate.resolve(); await h.destroy(); }
+});
+
+it('retains the old index on rollback and excludes vetoed audio even when video takes its alias', async () => {
+  const payload = withTracks(indexTrack('v', 'video'), indexTrack('a', 'audio'));
+  const h = await fixture(18, { oldCatalog: payload });
+  try {
+    await h.old.accept('v', 300n);
+    await h.old.accept('a', 301n);
+    const moving = h.player.migrate(h.next.client as unknown as PlayerConnection);
+    const failed = expect(moving).rejects.toThrow();
+    await h.next.accept('catalog', 100n); await h.next.send('catalog', payload);
+    await h.next.reject('video'); await failed;
+    await h.old.send('v', json([[100, [1, 0], 0]]));
+    expect(h.player.duration).toBe(100);
+    h.player.hooks.beforeSubscribe.add(intent => intent.mediaType === 'audio' ? null : intent);
+    const retry = h.player.migrate(h.third.client as unknown as PlayerConnection);
+    await h.third.accept('catalog', 100n); await h.third.send('catalog', payload);
+    await h.third.accept('video', 201n); await retry;
+    expect(h.third.requests.map(r => r.name)).toEqual(['catalog', 'video', 'v']);
+    await h.third.accept('v', 300n);
+    expect(h.player.duration).toBe(100);
+    expect(h.migrated).toHaveBeenCalledOnce();
+  } finally { await h.destroy(); }
+});
+
+it('follows the queued switch winner and reconciles another switch after migration', async () => {
+  const { tracks } = JSON.parse(dec.decode(catalog())) as { tracks: object[] };
+  const video = { ...tracks[0], altGroup: 1 };
+  const payload = json({ version: 1, tracks: [video, { ...video, name: 'low', bitrate: 100000 },
+    indexTrack('high-index', 'video'), indexTrack('low-index', 'low')] });
+  const h = await fixture(18, { oldCatalog: payload, config: { disableAudio: true, autoQuality: false,
+    selection: { videoTrack: { name: 'video' } }, createCmafAssembler: callbacks => new CmafAssembler(callbacks) } });
+  try {
+    await h.old.accept('high-index', 300n);
+    await h.player.selectVideoTrack('low');
+    await h.old.accept('low', 202n);
+    await h.old.goaway();
+    expect(h.next.requests).toEqual([]);
+    await h.old.send('low', chunk('video', 2n), 2n);
+    await h.next.accept('catalog', 100n); await h.next.send('catalog', payload);
+    await h.next.accept('low', 200n);
+    expect(h.next.requests.map(r => r.name)).toEqual(['catalog', 'low', 'low-index']);
+    await h.next.accept('low-index', 300n);
+    await h.player.selectVideoTrack('video');
+    await h.next.accept('video', 201n);
+    await h.next.send('video', chunk('video', 3n), 3n);
+    expect(h.player.selection.video?.name).toBe('video');
+    await h.next.accept('high-index', 301n);
+    expect(h.fatalErrors).toEqual([]);
+  } finally { await h.destroy(); }
+});
+
+it('uses the renewed LOC timeline for duration and seek', async () => {
+  const payload = json({ version: 1, tracks: [
+    { name: 'video', role: 'video', packaging: 'loc', codec: 'avc1.640028', bitrate: 800000, isLive: true },
+    indexTrack('timeline', 'video')] });
+  const frame = () => ({
+    videoDecoder: { supportsOutputTiming: true as const, configure() {}, decode() {}, reset() {}, destroy() {},
+      flush: async () => {}, queueDepth: 0, onFrame: null, onError: null },
+    renderer: { supportsOutputTiming: true as const, enqueue() {}, flush() {}, destroy() {},
+      observeFrames: () => () => {}, onFirstFrame: null, onFrameRendered: null, onStall: null },
+  });
+  const h = await fixture(22, { oldCatalog: payload, noOldMedia: true, config: { disableAudio: true,
+    createVideoDecoder: () => frame().videoDecoder, createRenderer: () => frame().renderer, createFrameOutput: frame } });
+  try {
+    await h.old.accept('timeline', 300n);
+    await h.old.send('timeline', json([[100, [1, 0], 0]]));
+    h.player.play();
+    await move(h, 22, false, payload);
+    await h.next.accept('timeline', 300n);
+    await h.next.send('timeline', json([[500, [2, 0], 0]]), 2n);
+    expect(h.player.duration).toBe(500);
+    await h.player.seek(100); await flush(256);
+    expect(h.next.fetches[0]?.message.fetch).toMatchObject({ fetchType: 1, startLocation: { group: 1n, object: 0n } });
+  } finally { await h.destroy(); }
 });

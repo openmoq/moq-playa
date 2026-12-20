@@ -701,3 +701,39 @@ it('does not count a superseded unlanded output failure', async () => {
     expect(f.player.stats).toMatchObject({ seeksStarted: 2, seeksLanded: 0, seeksFailed: 0 });
   } finally { await f.destroy(); }
 });
+
+it('keeps landed output but retires its retrieval so replacement video can be dated and sought', async () => {
+  const pair = createLoopback(), next = new MoqtConnection(18), server = new MoqtConnection(18, { role: 'server' });
+  const connected = server.connect(pair.b); void connected.catch(() => {});
+  const f = await fixture(18, 1, undefined, false, { connection: next, transport: pair.a });
+  const subs: Array<{ name: string; id: bigint }> = [], history: bigint[] = [];
+  server.onSubscribe = (id, _ns, name) => { subs.push({ name: dec.decode(name), id }); };
+  server.onFetch = (id, req) => { if (!refuseTimelineJoin(server, id, req, subs)) history.push(id); };
+  const send = async (alias: bigint, payload: Uint8Array) => {
+    const stream = await server.openSubgroup(alias, 4n, 0n, { publisherPriority: 128 });
+    await server.sendObject(stream, 0n, payload); await server.closeSubgroup(stream); await flush(256);
+  };
+  try {
+    await f.player.seek(5000); await flush(256); await f.deliver(); f.append(); await flush(256); f.land(); await flush(256);
+    expect(f.seeked).toHaveBeenCalledOnce();
+    const moving = f.player.migrate(next); void moving.catch(() => {});
+    await connected; await flush(256);
+    await server.acceptSubscribe(subs[0]!.id, 100n);
+    const init = buildInit({ trackId: 1, timescale: 1000, handler: 'vide' });
+    await send(100n, enc.encode(JSON.stringify({ version: '1', tracks: [
+      { name: 'video', packaging: 'cmaf', role: 'video', altGroup: 1, isLive: true, codec: 'avc1.640028',
+        bitrate: 500000, initData: Buffer.from(init).toString('base64') },
+      { name: 'timeline', packaging: 'mediatimeline', isLive: true, mimeType: 'application/json', depends: ['video'] },
+    ] })));
+    await server.acceptSubscribe(subs[1]!.id, 200n); await moving; await flush(256);
+    expect(f.resources[0]!.current).toBe(true);
+    expect(subs.map(s => s.name)).toEqual(['catalog', 'video', 'timeline']);
+    await server.acceptSubscribe(subs[2]!.id, 300n);
+    await send(300n, enc.encode(JSON.stringify([[6000, [4, 0], Date.now()]])));
+    await send(200n, buildChunk({ trackId: 1, bmdt: 6000n, samples: [{ duration: 2000, size: 4, flags: SYNC_FLAGS }],
+      mdat: Uint8Array.of(1, 2, 3, 4) }));
+    expect(f.player.stats.videoEncodeObservation?.location.groupId).toBe('4');
+    await f.player.seek(6000); await flush(256);
+    expect(history).toHaveLength(1);
+  } finally { await f.destroy(); await next.close(); await server.close(); }
+});
