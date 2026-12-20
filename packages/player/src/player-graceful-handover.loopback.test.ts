@@ -2286,3 +2286,114 @@ it('uses the renewed LOC timeline for duration and seek', async () => {
     expect(h.next.fetches[0]?.message.fetch).toMatchObject({ fetchType: 1, startLocation: { group: 1n, object: 0n } });
   } finally { await h.destroy(); }
 });
+
+const eventTrack = (name = 'events', depends: (string | number)[] = ['video'], eventType = 'com.example.captions') =>
+  ({ name, packaging: 'eventtimeline', eventType, isLive: true, mimeType: 'application/json', depends });
+function eventCatalog(draft: Draft, ...events: object[]) {
+  return json({ version: draft >= 22 ? 'draft-02' : 1,
+    initDataList: [{ id: 'init', type: 'inline', data: Buffer.from(videoInit()).toString('base64') }],
+    tracks: [
+      { name: 'video', role: 'video', packaging: 'cmaf', codec: 'avc1.640028', isLive: true, initRef: 'init', bitrate: 600000 },
+      ...events,
+    ] });
+}
+
+it.each([16, 18] as const)('carries delivery timeouts on renewed timelines d%i', async draft => {
+  const payload = eventCatalog(draft, indexTrack('timeline', 'video'), eventTrack());
+  const h = await fixture(draft, { oldCatalog: payload, config: {
+    disableAudio: true, deliveryTimeoutMs: 3000, subgroupDeliveryTimeoutMs: 2500,
+  } });
+  try {
+    await h.old.accept('timeline', 300n);
+    await h.old.accept('events', 301n);
+    await move(h, draft, true, payload);
+    for (const name of ['timeline', 'events']) {
+      const requests = h.next.requests.filter(request => request.name === name);
+      expect(requests, name).toHaveLength(1);
+      const request = requests[0]!;
+      expect(request.parameters?.get(MessageParam.DELIVERY_TIMEOUT), name).toEqual([3000n]);
+      expect.soft(request.parameters?.get(MessageParam.SUBGROUP_DELIVERY_TIMEOUT), name).toEqual(draft === 18 ? [2500n] : undefined);
+      expect(h.next.server.session.getIncomingSubscription(request.id)?.remoteFilterType, name).toBe('LargestObject');
+    }
+  } finally { await h.destroy(); }
+});
+
+for (const manual of [true, false]) {
+  it.each([14, 16, 18, 22, 23] as const)(`renews captions across two ${manual ? 'manual' : 'GOAWAY'} moves d%i`, async draft => {
+    const payload = eventCatalog(draft, eventTrack());
+    const h = await fixture(draft, { oldCatalog: payload, config: { disableAudio: true, autoQuality: false } });
+    const emitted: string[] = [];
+    h.player.on('event_timeline', e => {
+      expect(e.eventType).toBe('com.example.captions');
+      emitted.push((e.records[0]!.data as { text: string }).text);
+    });
+    try {
+      for (const [i, side] of [h.old, h.next, h.third].entries()) {
+        if (i) await move(h, draft, manual, payload, i === 2);
+        const requests = side.requests.filter(r => r.name === 'events');
+        expect(requests, 'one event timeline subscription on session ' + i).toHaveLength(1);
+        expect(requests[0]!.parameters?.has(0x23n)).not.toBe(true);
+        await side.accept('events', 300n);
+        const start = i * 1000, text = 'page ' + i;
+        await side.send('events', json([{ [draft >= 22 ? 'M' : 'm']: start, data: { start, end: start + 160, text } }]), BigInt(i + 1));
+        expect(emitted.at(-1)).toBe(text);
+        expect(side.fetches).toEqual([]);
+      }
+      expect(emitted).toEqual(['page 0', 'page 1', 'page 2']);
+      expect(h.errors).toEqual([]);
+    } finally { await h.destroy(); }
+  });
+}
+
+it('resolves changed event dependencies and SAP headers despite a sibling refusal', async () => {
+  const h = await fixture(23, { oldCatalog: eventCatalog(23, eventTrack()), config: { disableAudio: true } });
+  const sap = vi.fn(), header = Uint8Array.of(9, 8);
+  h.player.on('sap_event', sap);
+  try {
+    await h.old.accept('events', 300n);
+    const payload = eventCatalog(23, { name: 'audio', role: 'audio', packaging: 'loc', codec: 'opus', isLive: true, bitrate: 64000, samplerate: 48000, channelConfig: '2' },
+      eventTrack('events', ['audio']), eventTrack('denied'), eventTrack('sap', ['video'], 'org.ietf.moq.cmsf.sap'));
+    await move(h, 23, true, payload);
+    expect(h.next.requests.map(r => r.name)).toEqual(['catalog', 'video', 'denied', 'sap']);
+    await h.next.reject('denied');
+    await h.next.server.acceptSubscribe(h.next.requests[3]!.id, 301n, { trackProperties: new Map([[0x7Bn, [header]]]) });
+    const stream = await h.next.server.openSubgroup(301n, 1n, 0n, { publisherPriority: 128 });
+    await h.next.server.sendObject(stream, 0n, json([{ L: [3, 0], data: [1, 25] }]));
+    await h.next.server.closeSubgroup(stream); await flush(256);
+    expect(sap).toHaveBeenCalledWith(expect.objectContaining({ header,
+      entries: [{ location: [3, 0], sapType: 1, earliestPresentationTimeMs: 25 }] }));
+    await h.next.send('video', chunk('video', 2n), 2n);
+    expect(h.received.at(-1)).toEqual({ name: 'video', group: 2n });
+    expect(h.fatalErrors).toEqual([]);
+  } finally { await h.destroy(); }
+});
+
+it('keeps LOC cues through rollback and moves them before old close without late delivery', async () => {
+  const payload = json({ version: 1, tracks: [
+    { name: 'video', role: 'video', packaging: 'loc', codec: 'avc1.640028', bitrate: 800000, isLive: true }, eventTrack()] });
+  const h = await fixture(18, { oldCatalog: payload, noOldMedia: true, config: { disableAudio: true } });
+  const gate = deferred<void>(), cues: unknown[] = [];
+  h.player.on('event_timeline', e => cues.push(e.records[0]!.data));
+  const cue = (data: string) => json([{ m: 0, data }]);
+  try {
+    await h.old.accept('events', 300n);
+    const failed = expect(h.player.migrate(h.next.client as unknown as PlayerConnection)).rejects.toThrow();
+    await h.next.accept('catalog', 100n); await h.next.send('catalog', payload);
+    await h.next.reject('video'); await failed;
+    await h.old.send('events', cue('old'));
+    expect(cues).toEqual(['old']);
+    h.old.close.mockImplementationOnce(() => gate.promise);
+    const moving = h.player.migrate(h.third.client as unknown as PlayerConnection);
+    void moving.catch(() => {});
+    await h.third.accept('catalog', 100n); await h.third.send('catalog', payload);
+    await h.third.accept('video', 200n);
+    expect(h.old.close).toHaveBeenCalledOnce();
+    await h.third.accept('events', 300n);
+    await h.old.send('events', cue('late'), 2n);
+    await h.third.send('events', cue('new'), 2n);
+    expect(cues).toEqual(['old', 'new']);
+    gate.resolve(); await moving;
+    await h.third.send('events', cue('after'), 3n);
+    expect(cues).toEqual(['old', 'new', 'after']);
+  } finally { gate.resolve(); await h.destroy(); }
+});

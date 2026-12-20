@@ -6694,7 +6694,15 @@ export class MoqtPlayer {
             && this.connection === newConnection && newConnection.session?.state === SessionState.ESTABLISHED
             && !this.catalogReselection) {
           this.timelineConnection = newConnection;
+          const catalog = this._catalogState, epoch = this.catalogPlaybackEpoch;
           this.subscribeTimelinesAfterChange(txn.prep);
+          if (catalog) {
+            const selected = new Set([...txn.prep.media.values()].map(sub => identityKey(sub.namespace, sub.trackName)));
+            const live = () => !this._destroyed && !this.isTerminalState() && this.connection === newConnection
+              && this.catalogPlaybackEpoch === epoch && this._catalogState === catalog && newConnection.session?.state === SessionState.ESTABLISHED;
+            void this.subscribeEventTimelines(catalog, this.dependsOnSelected(catalog, selected), live, true)
+              .catch(error => this.log.warn('Event timeline renewal failed: %s', String(error)));
+          }
         }
       }
     } finally {
@@ -15535,9 +15543,7 @@ export class MoqtPlayer {
 
     const selectedIdentities = new Set([selected.video, selected.audio]
       .filter((track): track is CatalogTrack => track !== undefined).map(track => this.initKey(track)));
-    const dependsOnSelected = (track: CatalogTrack): boolean => this.catalogTrackAllowed(track, catalog) && (catalog.msfDraft === 'draft-02'
-      ? resolveTrackDependencies(track, catalog.tracks, catalog).some(t => selectedIdentities.has(this.initKey(t)))
-      : track.depends?.some(name => selectedIdentities.has(this.initKey(track, name as string))) === true);
+    const dependsOnSelected = this.dependsOnSelected(catalog, selectedIdentities);
     // ── Auto-subscribe to init tracks (CMSF §3.1) ──────────────
     // Init tracks deliver ftyp+moov initialization segments for CMAF-packaged media.
     // @see draft-ietf-moq-catalogformat-01 §3.2.16 (initTrack field)
@@ -15576,34 +15582,7 @@ export class MoqtPlayer {
       this.log.info('Subscribe init track "%s" requestId=%s', initName, reqIdBigInt);
     }
 
-    // ── Auto-subscribe to eventtimeline (SAP) tracks (§8.2) ────────
-    // §8: Eventtimeline tracks provide event metadata for associated media tracks.
-    // CMSF §3.6: SAP tracks (eventType "org.ietf.moq.cmsf.sap") provide
-    // keyframe locations and earliest presentation times. The player MUST
-    // subscribe to SAP tracks linked to subscribed media tracks so the relay
-    // knows to begin delivery and so the player can receive SAP metadata.
-    // @see draft-ietf-moq-msf-00 §8.2 (Event Timeline Catalog requirements)
-    // @see draft-ietf-moq-cmsf-00 §3.6.1 (SAP Type Timeline)
-    const eventTimelineTracks = catalog.tracks.filter(
-      (t: CatalogTrack) =>
-        t.packaging === 'eventtimeline' &&
-        dependsOnSelected(t),
-    );
-
-    for (const evtTrack of eventTimelineTracks) {
-      if (!live()) break;
-
-      const nsBytes = trackNamespaceFields(evtTrack, this.config.namespace).map(field => this.enc.encode(field));
-      const nameBytes = this.enc.encode(evtTrack.name);
-      // Eventtimeline objects are typically small JSON payloads; LargestObject
-      // ensures we get recent events without waiting for the next group start.
-      const eventTimelineOptions = withDefaultFilter(subscribeOptions, { subscriptionFilter: { type: 'LargestObject' as const } });
-      const reqIdBigInt = await this.subscribeAuxTrackOwned(nsBytes, nameBytes, eventTimelineOptions, {
-        trackName: evtTrack.name, mediaType: 'eventtimeline', packaging: 'eventtimeline',
-      });
-      this.log.info('Subscribe eventtimeline "%s" (eventType=%s) requestId=%s',
-        evtTrack.name, evtTrack.eventType ?? '(none)', reqIdBigInt);
-    }
+    await this.subscribeEventTimelines(catalog, dependsOnSelected, live);
 
     // LOCMAF event-only tracks (draft-einarsson-moq-locmaf-01 §14): a locmaf track
     // of a non-media role whose chunks carry emsg genBoxes and no samples. Selected
@@ -15626,6 +15605,38 @@ export class MoqtPlayer {
       });
       this.log.info('Subscribe LOCMAF event-only track "%s" (role=%s) requestId=%s',
         evtTrack.name, evtTrack.role ?? '(none)', reqIdBigInt);
+    }
+  }
+
+  private dependsOnSelected(catalog: CatalogState, selectedIdentities: ReadonlySet<string>) {
+    return (track: CatalogTrack): boolean => this.catalogTrackAllowed(track, catalog) && (catalog.msfDraft === 'draft-02'
+      ? resolveTrackDependencies(track, catalog.tracks, catalog).some(t => selectedIdentities.has(this.initKey(t)))
+      : track.depends?.some(name => selectedIdentities.has(this.initKey(track, name as string))) === true);
+  }
+
+  /** MSF §8 generic events and CMSF §3.6.1 SAP share the same subscription policy. */
+  private async subscribeEventTimelines(catalog: CatalogState, dependsOnSelected: (track: CatalogTrack) => boolean,
+    live: () => boolean, renewing = false): Promise<void> {
+    const subscribeOptions = buildSubscribeOptions(this.config, this.connection?.draftVersion);
+    const eventTimelineTracks = catalog.tracks.filter(t => t.packaging === 'eventtimeline' && dependsOnSelected(t));
+
+    for (const evtTrack of eventTimelineTracks) {
+      if (!live()) break;
+
+      const nsBytes = trackNamespaceFields(evtTrack, this.config.namespace).map(field => this.enc.encode(field));
+      const nameBytes = this.enc.encode(evtTrack.name);
+      // Eventtimeline objects are typically small JSON payloads; LargestObject
+      // ensures we get recent events without waiting for the next group start.
+      const eventTimelineOptions = withDefaultFilter(subscribeOptions, { subscriptionFilter: { type: 'LargestObject' as const } });
+      const reqIdBigInt = await this.subscribeAuxTrackOwned(nsBytes, nameBytes, eventTimelineOptions, {
+        trackName: evtTrack.name, mediaType: 'eventtimeline', packaging: 'eventtimeline',
+      }).catch(error => {
+        if (!renewing) throw error;
+        this.log.warn('Event timeline unavailable: %s', String(error));
+      });
+      if (reqIdBigInt === undefined) continue;
+      this.log.info('Subscribe eventtimeline "%s" (eventType=%s) requestId=%s',
+        evtTrack.name, evtTrack.eventType ?? '(none)', reqIdBigInt);
     }
   }
 
