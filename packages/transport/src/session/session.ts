@@ -443,8 +443,13 @@ function authorizationParameters(options: AuthorizationOptions, base?: Parameter
 
 /** Options for creating a subscription (draft-16 section 9.2.2). */
 export interface SubscribeOptions extends AuthorizationOptions {
-  /** §9.2.2.2: Duration in milliseconds. MUST be > 0. */
+  /** §9.2.2.2: Duration in milliseconds. MUST be > 0. Draft 18 and later: OBJECT_DELIVERY_TIMEOUT. */
   deliveryTimeout?: Varint;
+  /**
+   * draft-18 §10.2.3: SUBGROUP_DELIVERY_TIMEOUT (0x06), in milliseconds. Draft 18
+   * and later only; a SUBSCRIBE on an earlier draft with it set is refused.
+   */
+  subgroupDeliveryTimeout?: Varint;
   /** §9.2.2.3: Priority relative to other subscriptions. Range 0-255. Lower = higher priority. */
   subscriberPriority?: Varint;
   /** §9.2.2.4: Ascending (0x1) or Descending (0x2). */
@@ -486,7 +491,7 @@ export interface RequestUpdateOptions extends AuthorizationOptions {
    * must outlive; omitted leaves the current value unchanged.
    */
   objectDeliveryTimeout?: Varint;
-  /** §8 / §10.2.3: SUBGROUP_DELIVERY_TIMEOUT (0x06), in ms — MAY appear in REQUEST_UPDATE (draft-18 only). */
+  /** §8 / §10.2.3: SUBGROUP_DELIVERY_TIMEOUT (0x06), in ms — MAY appear in REQUEST_UPDATE (draft 18 and later). */
   subgroupDeliveryTimeout?: Varint;
   /**
    * draft-18 §10.9.2 / §10.2.14: a new Track Namespace Prefix. Valid ONLY when
@@ -3490,6 +3495,9 @@ export class Session {
       ? undefined : encodeSubscriptionFilter(options.subscriptionFilter, this._draftVersion);
     const fillBytes = options.fill === undefined
       ? undefined : encodeFillParameters(options.fill.filter, options.fill.groupOrder, options.fill.subscriberPriority);
+    if (options.subgroupDeliveryTimeout !== undefined && !isRequestStreamDraft(this._draftVersion)) {
+      throw new RangeError(`SUBGROUP_DELIVERY_TIMEOUT needs draft 18 or later; this session speaks draft ${this._draftVersion}`);
+    }
     const parameters = authorizationParameters(options);
 
     const requestId = this.requestIdAllocator.allocate();
@@ -3505,6 +3513,11 @@ export class Session {
       // alias guard by it (§10.11) — the publisher may keep delivering for this
       // long after teardown, so the guard must outlive it.
       sub.requestedDeliveryTimeoutMs = Number(options.deliveryTimeout);
+    }
+    if (options.subgroupDeliveryTimeout !== undefined) {
+      parameters.set(MessageParam.SUBGROUP_DELIVERY_TIMEOUT, [options.subgroupDeliveryTimeout]);
+      // Retained for the same terminal-alias guard (§10.11).
+      sub.requestedSubgroupDeliveryTimeoutMs = Number(options.subgroupDeliveryTimeout);
     }
     if (options.subscriberPriority !== undefined) {
       parameters.set(MessageParam.SUBSCRIBER_PRIORITY, [options.subscriberPriority]);
@@ -3833,7 +3846,7 @@ export class Session {
     const fillBytes = options.fill === undefined ? undefined
       : encodeFillParameters(options.fill.filter, options.fill.groupOrder, options.fill.subscriberPriority);
     if (options.subgroupDeliveryTimeout !== undefined && !isRequestStreamDraft(this._draftVersion)) {
-      throw new SessionError('subgroupDeliveryTimeout (SUBGROUP_DELIVERY_TIMEOUT, 0x06) is draft-18 only', 'INVALID_STATE');
+      throw new SessionError('subgroupDeliveryTimeout (SUBGROUP_DELIVERY_TIMEOUT, 0x06) needs draft 18 or later', 'INVALID_STATE');
     }
     const requestId = this.requestIdAllocator.allocate();
 

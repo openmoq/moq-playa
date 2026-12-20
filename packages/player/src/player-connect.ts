@@ -12,7 +12,7 @@
 
 import type { SubscriptionFilter } from '@openmoq/transport';
 import { AuthorizationError, type ConnectOptions } from '@openmoq/webtransport';
-import { varint } from '@openmoq/transport';
+import { isRequestStreamDraft, varint } from '@openmoq/transport';
 import type { MoqtPlayerConfig } from './config.js';
 
 /**
@@ -121,21 +121,50 @@ export function buildSetupOptions(config: MoqtPlayerConfig, urlOverride?: string
   return options;
 }
 
+/** The configured delivery-timeout parameters of a media SUBSCRIBE. */
+export interface DeliveryTimeoutOptions {
+  deliveryTimeout?: ReturnType<typeof varint>;
+  subgroupDeliveryTimeout?: ReturnType<typeof varint>;
+}
+
 /**
- * Build SubscribeOptions from player config.
+ * The configured delivery timeouts for a SUBSCRIBE on a session of
+ * `draftVersion`: the object timeout on every draft, and the subgroup timeout
+ * only on draft 18 and later, which define it. Every playback media SUBSCRIBE
+ * carries them, including one that sets its own start (a switch) or rejoins
+ * after a recovery. The seek live catch-up omits them: it fails on a reset
+ * prefix stream, so a delivery-timeout reset there would fail the seek.
+ *
+ * @see draft-ietf-moq-transport-16 §9.2.2.2 (DELIVERY_TIMEOUT)
+ * @see draft-ietf-moq-transport-18 §10.2.3, §10.2.4 (SUBGROUP_/OBJECT_DELIVERY_TIMEOUT)
+ */
+export function buildDeliveryTimeoutOptions(config: MoqtPlayerConfig, draftVersion: number | undefined): DeliveryTimeoutOptions {
+  const options: DeliveryTimeoutOptions = {};
+  // §9.2.2.2 / §10.2.4: duration in milliseconds
+  if (config.deliveryTimeoutMs !== undefined) options.deliveryTimeout = varint(BigInt(config.deliveryTimeoutMs));
+  if (config.subgroupDeliveryTimeoutMs !== undefined && isRequestStreamDraft(draftVersion)) {
+    options.subgroupDeliveryTimeout = varint(BigInt(config.subgroupDeliveryTimeoutMs));
+  }
+  return options;
+}
+
+/**
+ * Build SubscribeOptions from player config, for a session of `draftVersion`.
  *
  * Returns undefined if no subscription parameters are configured,
- * so the SUBSCRIBE message uses spec defaults.
+ * so the SUBSCRIBE message uses spec defaults. A caller with a default
+ * filter must merge it with {@link withDefaultFilter}, so configuring any
+ * other parameter does not drop that default.
  *
  * @see draft-ietf-moq-transport-16 §9.2.2
  */
-export function buildSubscribeOptions(config: MoqtPlayerConfig): {
-  deliveryTimeout?: ReturnType<typeof varint>;
+export function buildSubscribeOptions(config: MoqtPlayerConfig, draftVersion?: number): (DeliveryTimeoutOptions & {
   subscriberPriority?: ReturnType<typeof varint>;
   groupOrder?: ReturnType<typeof varint>;
   subscriptionFilter?: SubscriptionFilter;
-} | undefined {
-  const hasDeliveryTimeout = config.deliveryTimeoutMs !== undefined;
+}) | undefined {
+  const timeouts = buildDeliveryTimeoutOptions(config, draftVersion);
+  const hasDeliveryTimeout = Object.keys(timeouts).length > 0;
   const hasSubscriberPriority = config.subscriberPriority !== undefined;
   const hasGroupOrder = config.groupOrder !== undefined;
   const hasFilter = config.subscriptionFilter !== undefined;
@@ -144,17 +173,11 @@ export function buildSubscribeOptions(config: MoqtPlayerConfig): {
     return undefined;
   }
 
-  const options: {
-    deliveryTimeout?: ReturnType<typeof varint>;
+  const options: DeliveryTimeoutOptions & {
     subscriberPriority?: ReturnType<typeof varint>;
     groupOrder?: ReturnType<typeof varint>;
     subscriptionFilter?: SubscriptionFilter;
-  } = {};
-
-  if (hasDeliveryTimeout) {
-    // §9.2.2.2: duration in milliseconds
-    options.deliveryTimeout = varint(BigInt(config.deliveryTimeoutMs!));
-  }
+  } = { ...timeouts };
   if (hasSubscriberPriority) {
     // §9.2.2.3: range 0-255
     options.subscriberPriority = varint(BigInt(config.subscriberPriority!));
@@ -194,4 +217,15 @@ export function buildSubscribeOptions(config: MoqtPlayerConfig): {
   }
 
   return options;
+}
+
+/**
+ * Merge configured subscribe options over a default filter: the configured
+ * filter wins when set, and any other configured parameter (a delivery
+ * timeout, a priority) no longer drops the default.
+ */
+export function withDefaultFilter<O extends object, D extends { subscriptionFilter: SubscriptionFilter }>(
+  options: O | undefined, defaults: D,
+): D & O {
+  return { ...defaults, ...(options ?? {}) } as D & O;
 }

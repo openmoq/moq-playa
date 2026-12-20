@@ -226,6 +226,8 @@ export class SeekLiveBridge {
   }
   private async subscribe(): Promise<void> {
     const encoder = new TextEncoder();
+    // No delivery timeouts: the queue fails the catch-up on a reset prefix
+    // stream, so a relay dropping late data here would fail the seek.
     const sub = await this.connection.subscribeTrack(this.options.track.namespace.map(field => encoder.encode(field)),
       encoder.encode(this.options.track.name), {
         filter: { type: 'LargestObject' }, groupOrder: varint(1n),

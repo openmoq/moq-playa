@@ -1,6 +1,7 @@
 // Real draft-23 SDK loopback; decoder and renderer are modeled.
 import { expect, it, vi } from 'vitest';
 import { MoqtConnection } from '@openmoq/webtransport';
+import { varint } from '@openmoq/transport';
 import { encodeLocHeaders, locWireProfileForDraft } from '@openmoq/loc';
 import { parseMsfCatalog } from '@openmoq/msf';
 import { createLoopback, flush } from '../../webtransport/src/testkit/loopback.js';
@@ -81,5 +82,24 @@ it.each(['example.event', 'org.ietf.moq.cmsf.sap'])('delivers uppercase MSF-02 r
         await server.closeSubgroup(stream); await flush(128);
         if (eventType === 'example.event') expect(events.mock.calls[0]?.[0]).toMatchObject({ eventType, records: [{ index: { t: 123 }, data: null }] });
         else expect(sap.mock.calls[0]?.[0].entries).toEqual([{ location: [3, 0], sapType: 1, earliestPresentationTimeMs: 25 }]);
+    } finally { await player.destroy(); await server.close(); await serving; }
+});
+
+it('a configured delivery timeout keeps the LargestObject default on an event timeline track', async () => {
+    const { a, b } = createLoopback();
+    const client = new MoqtConnection(23), server = new MoqtConnection(23, { role: 'server' });
+    const subscribe = vi.spyOn(client, 'subscribe');
+    const catalog = parseMsfCatalog(JSON.stringify({ version: 'draft-02', tracks: [
+        { name: 'v', packaging: 'loc', isLive: true, role: 'video', codec: 'avc1', bitrate: 1, framerate: 30 },
+        { name: 'events', packaging: 'eventtimeline', isLive: true, eventType: 'example.event', depends: ['v'] },
+    ] }), ['live']);
+    let serving: Promise<void> | undefined;
+    const player = new MoqtPlayer({ url: 'https://relay.example/moq', namespace: ['live'], draftVersion: 23,
+        catalog, disableAudio: true, autoQuality: false, deliveryTimeoutMs: 3000,
+        createConnection: () => client, createTransport: async () => { serving = server.connect(b); return a; } });
+    try {
+        await player.load(); await flush(128);
+        const call = subscribe.mock.calls.find(c => new TextDecoder().decode(c[1]) === 'events');
+        expect(call?.[2]).toMatchObject({ subscriptionFilter: { type: 'LargestObject' }, deliveryTimeout: varint(3000n) });
     } finally { await player.destroy(); await server.close(); await serving; }
 });
