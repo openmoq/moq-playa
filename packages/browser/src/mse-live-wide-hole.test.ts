@@ -156,3 +156,64 @@ it('escalates at the hold bound while video keeps arriving with nothing playable
     expect(f.errors.map(e => e.name)).toEqual(['MediaGapUnrecoverableError']);
   } finally { f.release(); f.adapter.destroy(); }
 });
+
+// A short hole whose next range is a single frame: landing there cannot play.
+const shortHole: Ranges = [[0, 2], [3, 3.033]];
+
+it('control: without the live wait, a short hole jumps onto a one-frame range', async () => {
+  const f = await stoppedAtWideHole(false);
+  try {
+    f.setVideo(shortHole);
+    await f.run(6_000);
+    expect(f.jumps).toHaveLength(1);
+    expect(f.video.currentTime).toBeCloseTo(3.01, 5);
+  } finally { f.release(); f.adapter.destroy(); }
+});
+
+it('a live short hole waits instead of landing on a one-frame range, then lands where both tracks play', async () => {
+  const f = await stoppedAtWideHole(true);
+  try {
+    f.setVideo(shortHole);
+    await f.run(12_000);
+    expect(f.jumps).toEqual([]); expect(f.errors).toEqual([]);
+    expect(f.video.seekCount).toBe(0);
+    f.setVideo([...shortHole, [5, 8]]);
+    await f.run(2_000);
+    expect(f.errors).toEqual([]);
+    expect(f.jumps).toHaveLength(1);
+    expect(f.video.currentTime).toBeCloseTo(5.01, 5);
+  } finally { f.release(); f.adapter.destroy(); }
+});
+
+it('a live short hole whose next range already plays for 2 s jumps after the normal wait', async () => {
+  const f = await stoppedAtWideHole(true);
+  try {
+    f.setVideo([[0, 2], [3, 6]]);
+    await f.run(6_000);
+    expect(f.jumps).toHaveLength(1);
+    expect(f.video.currentTime).toBeCloseTo(3.01, 5);
+  } finally { f.release(); f.adapter.destroy(); }
+});
+
+it('a live short hole falls back to the plain jump once video stops arriving', async () => {
+  const f = await stoppedAtWideHole(true);
+  try {
+    f.setVideo(shortHole);
+    await f.run(10_000);
+    expect(f.jumps).toEqual([]);
+    await f.run(8_000, false);
+    expect(f.jumps).toHaveLength(1);
+    expect(f.video.currentTime).toBeCloseTo(3.01, 5);
+  } finally { f.release(); f.adapter.destroy(); }
+});
+
+it('a live short hole onto a range of 2 s or more keeps the plain jump, whatever audio covers there', async () => {
+  const f = await stoppedAtWideHole(true);
+  try {
+    source.audioBuffer.buffered = makeTimeRanges([[0, 4]]);
+    f.setVideo([[0, 2], [3, 6]]);
+    await f.run(6_000);
+    expect(f.jumps).toHaveLength(1);
+    expect(f.video.currentTime).toBeCloseTo(3.01, 5);
+  } finally { f.release(); f.adapter.destroy(); }
+});

@@ -2307,7 +2307,7 @@ export class MseMediaSource implements MediaSourceLike {
     if (held === null || held.generation !== this.bufferGen
         || Math.abs(held.curEnd - curEnd) > MseMediaSource.GAP_IDENTITY_TOLERANCE_SEC) {
       this.wideHoleHold = { curEnd, generation: this.bufferGen, sinceMs: nowMs };
-      this.logWarn(`[MSE] wide hole held at t=${ct.toFixed(2)}s: video is still arriving`);
+      this.logWarn(`[MSE] hole held at t=${ct.toFixed(2)}s: video is still arriving`);
       return true;
     }
     return nowMs - held.sinceMs < MseMediaSource.WIDE_HOLE_HOLD_MAX_MS;
@@ -3857,6 +3857,7 @@ export class MseMediaSource implements MediaSourceLike {
           || this.seekResource && !this.seekResource.released) return;
     }
     // Neither crossed nor entered holes can borrow a switch reservation.
+    let held = false;
     if (wide && !recovery && (crossed || entered || !this.switchRecoveryCovers(curEnd!, nextStart!))) {
       if (!c.wideWarned) {
         c.wideWarned = true;
@@ -3869,7 +3870,6 @@ export class MseMediaSource implements MediaSourceLike {
       // playhead stopped at (neither crossed nor entered) jumps once a range
       // both tracks can play from appears; otherwise it waits. A piece arriving
       // inside the hole re-arms the candidate but keeps the hold.
-      let held = false;
       if ((nowMs - c.armedAtMs >= MseMediaSource.GAP_WIDE_HOLE_FATAL_MS || this.wideHoleHeldAt(curEnd!))
           && this.holdWideHole(nowMs, curEnd!, ct)) {
         const landing = crossed || entered ? null : this.playableLandingAfter(nextStart!);
@@ -3920,6 +3920,18 @@ export class MseMediaSource implements MediaSourceLike {
       ? Math.min(this.gapJumpMs, MseMediaSource.WEDGE_ADVANCING_FROZEN_MS) : this.gapJumpMs;
     if (nowMs - c.armedAtMs < waitMs - MseMediaSource.CHECK_JITTER_MS) return;
     if (nowMs - this.lastGapJumpAtMs < MseMediaSource.GAP_JUMP_MIN_INTERVAL_MS) return;
+    // A live jump onto a range too short to play only stalls again, and the
+    // landing watch fails it. While video is still arriving, a hole the
+    // playhead stopped at waits for a range both tracks can play from instead,
+    // under the same hold as a wide hole. Crossed and entered jumps re-read
+    // their exact gap before committing, so they cannot be retargeted.
+    if (!held && !recovery && !crossed && !entered && nextEnd !== null
+        && nextEnd - nextStart! < MseMediaSource.WIDE_HOLE_LANDING_MIN_SEC
+        && this.holdWideHole(nowMs, curEnd!, ct)) {
+      const landing = this.playableLandingAfter(nextStart!);
+      if (landing === null) return;
+      nextStart = landing[0]; nextEnd = landing[1]; holeSec = nextStart - curEnd!;
+    }
 
     // Re-validate the landing at jump time (the tail may have grown; the
     // range must be nonempty).
