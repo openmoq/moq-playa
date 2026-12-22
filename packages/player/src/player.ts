@@ -14625,11 +14625,35 @@ export class MoqtPlayer {
           this.retireWarmVideoSwitch();
           const selected = this._selection.video;
           const track = selected && this.catalogTrackFor(selected.name, selected.namespaceFields, 'video');
-          if (track?.isLive === true && this.config.subscriptionFilter === undefined
-              && !this.pendingVideoSwitch && !this.switchInProgress && !this.mediaSelection && !this.currentMigration
-              && !this.seekIsPreparing() && !this.activeMseSeek && !this.ownedSeekOutput) {
-            try { if (this.mediaSource?.tryRecoverBufferedGap?.(error) === true) return; }
+          const recoverable = () => track?.isLive === true && this.config.subscriptionFilter === undefined
+            && !this.mediaSelection && !this.currentMigration
+            && !this.seekIsPreparing() && !this.activeMseSeek && !this.ownedSeekOutput;
+          // A video switch still preparing or staging has committed nothing to
+          // the output, automatic or manual alike. It yields to the hole's
+          // recovery: retired quietly first, and reported as failed only once
+          // the recovery has jumped, so a listener cannot start another switch
+          // in between. A switch past staging keeps the hole fatal.
+          const sw = this.pendingVideoSwitch;
+          let yielded: typeof sw = null;
+          if (sw !== null && (sw.phase === 'preparing' || sw.phase === 'staging')
+              && this.pendingRetypes.get('video')?.owner !== sw && recoverable()
+              && this.discardPendingVideoSwitch(sw, new Error('Video switch yielded to buffered-hole recovery'), true)) {
+            yielded = sw;
+          }
+          if (recoverable() && !this.pendingVideoSwitch && !this.switchInProgress) {
+            let recovered = false;
+            try { recovered = this.mediaSource?.tryRecoverBufferedGap?.(error) === true; }
             catch { /* A failed recovery attempt must not suppress fatal escalation. */ }
+            if (recovered) {
+              if (yielded !== null && !this._destroyed && !this.isTerminalState()) {
+                this.emitQualityEvent('quality_switch_failed', {
+                  type: 'quality_switch_failed', fromTrackName: yielded.oldTrackName, toTrackName: yielded.newTrackName,
+                  fromNamespace: yielded.fromNamespace, toNamespace: yielded.toNamespace,
+                  reason: yielded.reason, error: yielded.failure ?? new Error('Video switch yielded to buffered-hole recovery'),
+                });
+              }
+              return;
+            }
           }
         }
         this._stats.recordDecodeError();
