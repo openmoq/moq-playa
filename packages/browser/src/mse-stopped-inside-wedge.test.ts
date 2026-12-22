@@ -63,15 +63,19 @@ it('a playhead stopped at readyState 2 inside media both tracks hold, frames fla
   } finally { f.adapter.destroy(); }
 });
 
-it('the ladder escalates while it stays stopped inside, and ends in the rebuild error', async () => {
+// The same shape is an element waiting for a key during a rotation, so the
+// later rungs (pulse, forward seek, rebuild error) never follow the nudge here.
+it('stops at the nudge while it stays stopped inside: no pulse, no forward seek, no error', async () => {
   const f = await stopped();
   try {
     for (let i = 0; i < 20; i++) {
       await vi.advanceTimersByTimeAsync(1000);
       f.video.readyState = 2;
     }
-    expect(f.rungs).toEqual([1, 2, 3, 4]);
-    expect(f.errors.map(e => e.name)).toEqual(['PlayheadWedgeError']);
+    expect(f.rungs).toEqual([1]); expect(f.video.seekCount).toBe(1);
+    expect(f.video.pauseCalls).toBe(0);
+    expect(f.video.currentTime).toBeCloseTo(STOP + 0.1, 6);
+    expect(f.errors).toEqual([]);
   } finally { f.adapter.destroy(); }
 });
 

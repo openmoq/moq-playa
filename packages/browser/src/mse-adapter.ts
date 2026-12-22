@@ -4055,6 +4055,11 @@ export class MseMediaSource implements MediaSourceLike {
     }
     if (nowMs - this.wedgeFrozenSinceMs < this.wedgeDeadlineMs()) return;
     if (this.wedgeRung >= 4) return; // exhausted — error already surfaced
+    // A stop inside media both tracks hold gets the nudge only. An element
+    // waiting for a key (a rotation whose license is in flight) shows the same
+    // shape, and the later rungs would skip content or end playback over a
+    // slow license.
+    if (stoppedInside && this.wedgeRung >= 1) return;
     if (wideHole && nowMs - this.lastGapJumpAtMs < (this.wedgeRung === 0
         ? MseMediaSource.GAP_JUMP_MIN_INTERVAL_MS : MseMediaSource.GAP_WIDE_HOLE_FATAL_MS)) return;
     this.fireWedgeRung(nowMs, ct, quality!, hole, wideHole, aheadSec, ownSeek, generation);
