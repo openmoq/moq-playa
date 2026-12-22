@@ -4509,9 +4509,25 @@ export class MoqtPlayer {
     const superseded = this.starvedDuringSwitch !== null || this.pendingGoaway !== null;
     this.discardPendingVideoSwitch(sw, new Error('Video switch yielded its subscription'), true);
     this.warmVideoSwitch = held;
-    if (!superseded) this.checkBandwidthAdaptation();
+    if (!superseded) this.checkBandwidthAdaptation(true);
+    // An evaluation that holds still leaves the downshift wanted while video
+    // coverage is below the low threshold: a stall a few milliseconds short of
+    // the buffered end reads as thin, not empty, and must not cost the target.
+    if (!superseded && this.warmVideoSwitch === held && this.videoCoverageThin()
+        && this.adoptWarmVideoSwitch(held.reason, held.abrAction)) return true;
     this.retireWarmVideoSwitch();
     return true;
+  }
+
+  /** Video buffered ahead of the playhead is known and below the ABR's low threshold. */
+  private videoCoverageThin(): boolean {
+    const abr = this.bufferAbrController;
+    let ahead: number | null | undefined;
+    try { ahead = this.mediaSource?.getBufferAheadUs?.(); } catch { return false; }
+    // The same session and control state the bandwidth evaluation requires to act.
+    return abr !== null && this.qualityController?.isAutoQuality === true && this.playbackIntent === true
+      && this.state === PlayerState.PLAYING && this.connection?.session?.state === SessionState.ESTABLISHED
+      && typeof ahead === 'number' && Number.isFinite(ahead) && ahead >= 0 && ahead < abr.lowThresholdUs;
   }
 
   private adoptWarmVideoSwitch(reason: string, abrAction?: 'downshift' | 'upshift'): boolean {
@@ -11618,14 +11634,15 @@ export class MoqtPlayer {
     }
   }
 
-  private checkBandwidthAdaptation(): void {
+  /** keepWarm: a held target the evaluation did not adopt stays held for the caller to settle. */
+  private checkBandwidthAdaptation(keepWarm = false): void {
     if (this.evaluatingBandwidth) return;
     this.evaluatingBandwidth = true;
     const warm = this.warmVideoSwitch;
     try { this.evaluateBandwidthAdaptation(); }
     finally {
       this.evaluatingBandwidth = false;
-      if (warm && this.warmVideoSwitch === warm) this.retireWarmVideoSwitch();
+      if (!keepWarm && warm && this.warmVideoSwitch === warm) this.retireWarmVideoSwitch();
     }
   }
 
