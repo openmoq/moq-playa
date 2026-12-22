@@ -467,13 +467,18 @@ export class UniPairTopology {
             acceptedSetup = true;
             setupSeen.resolve();
           } else if (message.type === 'GOAWAY') {
-            // §10.4: no new requests after GOAWAY. Requests whose stream is
-            // still being opened were never sent, so stop them first.
-            this.goawayUri = message.newSessionUri;
-            for (const pending of [...this.pendingOpens.values()]) this.stopOpen(pending, this.goawayError());
             // §3.3 and §10 Table 5: after SETUP, GOAWAY is the only defined
-            // message assigned to the control stream. Hand it to the owner.
-            await this.onControlMessage?.(message);
+            // message assigned to the control stream. Hand it to the owner,
+            // which applies it to the session before its first await.
+            const delivered = this.onControlMessage?.(message);
+            // §10.4: no new requests after GOAWAY. Requests whose stream is
+            // still being opened were never sent, so stop them, but only once
+            // the session has accepted the GOAWAY: a rejected one closes the
+            // session instead, and its URI must not reach the application.
+            if (this.session.state === SessionState.DRAINING) {
+              for (const pending of [...this.pendingOpens.values()]) this.stopOpen(pending, this.goawayError());
+            }
+            await delivered;
           } else {
             // §3.3 and §10 Table 5: request messages and their responses belong on
             // request streams and MUST NOT reach the session's request handler here.
@@ -522,8 +527,6 @@ export class UniPairTopology {
   /** Opens waiting for stream credit, in arrival order; the tail is the last one's turn. */
   private creditTail: Promise<void> = Promise.resolve();
   private creditWaiters = 0;
-  /** The new-session URI of the peer's GOAWAY, once one has arrived; no request is opened after it. */
-  private goawayUri: string | null = null;
 
   /**
    * Open a new bidirectional request stream for an outbound request and write it
@@ -619,7 +622,7 @@ export class UniPairTopology {
   private beginOpen(requestId: bigint): PendingOpen {
     const pending: PendingOpen = { requestId, stop: null, wake: null };
     this.pendingOpens.set(requestId, pending);
-    if (this.goawayUri !== null) this.stopOpen(pending, this.goawayError());
+    if (this.session.state === SessionState.DRAINING) this.stopOpen(pending, this.goawayError());
     return pending;
   }
 
@@ -726,23 +729,26 @@ export class UniPairTopology {
         reject(err);
       };
       if (pending.stop) return fail(pending.stop);
+      // Wakeable before the transport is called: a transport may close the
+      // session, and so stop this open, from inside createBidirectionalStream().
+      pending.wake = () => fail(pending.stop);
       let attempt: Promise<WebTransportBidirectionalStream>;
       try {
         attempt = transport.createBidirectionalStream();
       } catch (err) {
         attempt = Promise.reject(err);
       }
-      pending.wake = () => fail(pending.stop);
       attempt.then(
         (stream) => {
           pending.wake = null;
-          if (pending.stop) discardStream(stream); // the open was already failed with the stop reason
-          else resolve(stream);
+          if (!pending.stop) return resolve(stream);
+          discardStream(stream);
+          fail(pending.stop); // a no-op if the stop already failed it
         },
         (err: unknown) => {
           pending.wake = null;
-          if (pending.stop) return; // already failed with the stop reason
-          if (isStreamCreditError(err)) resolve(onNoCredit());
+          if (pending.stop) fail(pending.stop);
+          else if (isStreamCreditError(err)) resolve(onNoCredit());
           else fail(err);
         },
       );
@@ -790,7 +796,7 @@ export class UniPairTopology {
   }
 
   private goawayError(): SessionDrainingError {
-    return new SessionDrainingError('Request not sent: the peer sent GOAWAY (§10.4)', this.goawayUri ?? '');
+    return new SessionDrainingError('Request not sent: the peer sent GOAWAY (§10.4)', this.session.newSessionUri ?? '');
   }
 
   /**
@@ -843,6 +849,12 @@ export class UniPairTopology {
     this.contexts.delete(requestId);
     try { await ctx.cancel(StreamResetCode18.CANCELLED); } catch { /* already down */ }
     void this.onRequestClosed?.(requestId, 'reset'); // a write-failure teardown is terminal
+  }
+
+  /** Whether the stream of request `requestId` is still being opened, so the
+   *  request has not been sent yet. */
+  isRequestOpening(requestId: bigint): boolean {
+    return this.pendingOpens.has(requestId);
   }
 
   /** Whether an open request stream exists for `requestId` (e.g. to send a

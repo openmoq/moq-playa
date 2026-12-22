@@ -1297,13 +1297,22 @@ describe('UniPairTopology — waiting for bidi stream credit', () => {
     expect(sim.bidi).toHaveLength(1);
   });
 
-  it('a GOAWAY stops every open that waits for credit, and no request opens after it', async () => {
+  /** A topology on an established session whose GOAWAY goes to the session, as the adapter does. */
+  async function withControlStream(): Promise<{ session: Session; topo: ReturnType<typeof createUniPairTopology>; ctrl: SimStream }> {
     const session = new Session(EndpointRole.CLIENT, 18);
     const topo = createUniPairTopology(session);
+    topo.onControlMessage = (m) => { session.handleControlMessage(m as ControlMessage); };
     const control = new TransportSim();
     const ctrl = control.openIncomingUni();
     ctrl.push(setupBytes());
     await topo.establish(control);
+    return { session, topo, ctrl };
+  }
+  const goaway = (fields: Record<string, unknown>): Uint8Array =>
+    codec18.encode({ type: 'GOAWAY', newSessionUri: 'https://r.example', timeout: 0n, ...fields } as ControlMessage);
+
+  it('a GOAWAY stops every open that waits for credit, and no request opens after it', async () => {
+    const { session, topo, ctrl } = await withControlStream();
     let attempts = 0;
     const transport = {
       createBidirectionalStream: async () => { attempts++; throw noCredit(); },
@@ -1311,15 +1320,51 @@ describe('UniPairTopology — waiting for bidi stream credit', () => {
 
     const a = topo.openRequest(transport, reqMessage(session.subscribe(ns('a'), nm('1'))), () => {});
     const b = topo.openRequest(transport, reqMessage(session.subscribe(ns('b'), nm('1'))), () => {});
+    const lateMessage = reqMessage(session.subscribe(ns('c'), nm('1'))); // made before the GOAWAY, opened after
     await vi.waitFor(() => expect(attempts).toBeGreaterThanOrEqual(2));
-    ctrl.push(codec18.encode({ type: 'GOAWAY', newSessionUri: 'https://r.example', timeout: 0n } as ControlMessage));
+    ctrl.push(goaway({ requestId: 0n }));
     await expect(a).rejects.toBeInstanceOf(SessionDrainingError);
     await expect(b).rejects.toMatchObject({ name: 'SessionDrainingError', newUri: 'https://r.example' });
     const settled = attempts;
-    const late = topo.openRequest(transport, reqMessage(session.subscribe(ns('c'), nm('1'))), () => {});
-    await expect(late).rejects.toBeInstanceOf(SessionDrainingError);
+    const late = topo.openRequest(transport, lateMessage, () => {}).catch((err: unknown) => err);
+    expect(await late).toBeInstanceOf(SessionDrainingError);
     await new Promise((r) => setTimeout(r, 50));
     expect(attempts).toBe(settled); // nothing tried after the GOAWAY
+  });
+
+  it('a GOAWAY the session rejects does not stop waiting opens with its URI', async () => {
+    const { session, topo, ctrl } = await withControlStream();
+    const transport = {
+      createBidirectionalStream: async () => { throw noCredit(); },
+    } as unknown as WebTransportLike;
+    const opening = topo.openRequest(transport, reqMessage(session.subscribe(ns('a'), nm('1'))), () => {})
+      .catch((err: unknown) => err);
+    await flush();
+    ctrl.push(goaway({ requestId: 1n })); // wrong parity for a client: rejected (§10.4)
+    await flush();
+    expect(session.state).not.toBe(SessionState.DRAINING);
+    topo.shutdown();
+    const err = await opening;
+    expect(err).not.toBeInstanceOf(SessionDrainingError);
+    expect(String((err as Error).message)).not.toContain('r.example');
+  });
+
+  it('a transport that closes the session inside createBidirectionalStream() fails the request', async () => {
+    for (const outcome of ['reject', 'resolve'] as const) {
+      const session = established();
+      const topo = createUniPairTopology(session);
+      const stream = new SimStream();
+      const transport = {
+        createBidirectionalStream: () => {
+          topo.shutdown();
+          return outcome === 'reject' ? Promise.reject(noCredit()) : Promise.resolve(stream);
+        },
+      } as unknown as WebTransportLike;
+      const opening = topo.openRequest(transport, reqMessage(session.subscribe(ns('a'), nm('1'))), () => {});
+      await expect(opening, outcome).rejects.toThrow(/session termination/);
+      await flush();
+      expect(stream.written).toEqual([]);
+    }
   });
 
   it(`a request that waits ${CREDIT_WAIT_MAX_MS} ms for credit fails and is not sent`, async () => {
