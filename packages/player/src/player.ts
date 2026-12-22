@@ -6286,7 +6286,8 @@ export class MoqtPlayer {
   /**
    * Pause playback — stop ticking pipelines.
    *
-   * Sends REQUEST_UPDATE forward:0 to stop object delivery at source.
+   * Sends REQUEST_UPDATE forward:0 to stop object delivery at source, except
+   * on the media timeline (see sendForwardUpdate).
    * @see draft-ietf-moq-transport-16 §9.11 (REQUEST_UPDATE with forward:0)
    * @see draft-ietf-moq-transport-16 §9.2.2.8 (FORWARD parameter)
    */

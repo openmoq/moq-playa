@@ -121,16 +121,24 @@ describe('timeline and close ownership', () => {
     } finally { await f.server.closeSubgroup(stream); await f.destroy(); }
   });
 
-  it.each([16, 18, 22] as const)('pause keeps the media timeline forwarded, so duration follows new entries (draft %i)', async draft => {
+  it.each([14, 16, 18, 22, 23] as const)('pause keeps the media timeline forwarded, so duration follows new entries (draft %i)', async draft => {
     const f = await fixture(draft), duration = vi.fn(); f.player.on('duration_changed', duration);
     try {
+      const forward = (name: string) => f.server.session.getIncomingSubscription(f.requests.find(r => r.name === name)!.id)?.forwardState;
+      expect(forward('timeline')).toBe(1);
+      expect(forward('video')).toBe(1);
       f.player.pause(); await flush(64);
+      expect(forward('timeline')).toBe(1);
+      expect(forward('video')).toBe(0);
       const timeline = read(f.player, 'timelineRequestId');
       expect(f.update).toHaveBeenCalledWith(expect.anything(), { forward: 0 });
       expect(f.update.mock.calls.map(([id]) => BigInt(id as bigint))).not.toContain(timeline);
       await f.sendTimeline();
       expect(f.player.duration).toBe(5000);
       expect(duration).toHaveBeenCalledWith(expect.objectContaining({ durationMs: 5000 }));
+      f.player.play(); await flush(64);
+      expect(forward('video')).toBe(1);
+      expect(forward('timeline')).toBe(1);
     } finally { await f.destroy(); }
   });
 
