@@ -80,6 +80,9 @@ describe('MoqtConnection(18) — request streams wait for stream credit', () => 
     await client.fetchCancel(cancelledId);
     await expect(cancelled).rejects.toMatchObject({ name: 'RequestCancelledError' });
     expect(client.session.getFetch(cancelledId)).toBeUndefined();
+    // No data stream can come for an unsent FETCH, so no late-stream marker is left behind.
+    const markers = (client as unknown as { recentlyCancelledFetches: Set<bigint> }).recentlyCancelledFetches;
+    expect(markers.has(cancelledId)).toBe(false);
 
     gate.credit = 1;
     await expect(next).resolves.toBe(2n);

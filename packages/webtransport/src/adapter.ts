@@ -5424,6 +5424,9 @@ export class MoqtConnection {
 
   private async cancelFetchTransport(requestId: bigint, dataStop: { opened: boolean; stopped: Promise<void> }): Promise<void> {
     if (isRequestStreamDraft(this.session.draftVersion)) {
+      // A FETCH still waiting for its request stream is never sent, so no
+      // data stream can come for it: drop the late-stream marker again.
+      if (this.uniPair!.isRequestOpening(requestId)) this.recentlyCancelledFetches.delete(requestId);
       // §3.3.2: cancel the bidi request stream (STOP_SENDING + RESET_STREAM).
       // This is a LOCAL cancel, so the request-stream response handler ignores
       // the resulting RequestCancelledError (no onError, no unhandled rejection).
