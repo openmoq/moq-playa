@@ -19101,8 +19101,10 @@ export class MoqtPlayer {
         if (this._destroyed || this.mediaSource !== ms || !isCurrent()) return;
         const tracks = (['video', 'audio'] as const).filter(role => this._selection[role] !== null)
           .map(role => this.subscribedTrack(role));
-        ms.setLiveStartupCushion?.(!this.hasCallerRange() && tracks.length > 0 && tracks.every((track): track is CatalogTrack => track?.isLive === true)
-          ? this.liveBufferTargetUs(tracks) : null);
+        const live = !this.hasCallerRange() && tracks.length > 0 && tracks.every((track): track is CatalogTrack => track?.isLive === true)
+          ? tracks : null;
+        ms.setLiveStartupCushion?.(live ? this.liveBufferTargetUs(live) : null);
+        ms.setLiveHoleWait?.(live !== null && this.config.subscriptionFilter === undefined);
         const observation = this.observeCmafAppend(ms, inputs);
         if (this._destroyed || this.mediaSource !== ms || !isCurrent()) { observation?.discard('decoder reset'); return; }
         if (resetOffsets && !timestampOffsetSet[mediaType]) {
