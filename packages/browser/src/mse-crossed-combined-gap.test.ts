@@ -16,10 +16,10 @@ afterEach(()=>{expect(dgram.createSocket).not.toHaveBeenCalled();vi.restoreAllMo
 const settle=async()=>{for(let i=0;i<50;i++)await Promise.resolve();};
 const init=(kind:'video'|'audio')=>buildInit({trackId:kind==='video'?1:2,timescale:1000,handler:kind==='video'?'vide':'soun'});
 const segment=(kind:'video'|'audio',pts=20)=>buildChunk({trackId:kind==='video'?1:2,bmdt:BigInt(pts*1000),samples:[{duration:1000,size:4,flags:SYNC_FLAGS}],mdat:Uint8Array.of(1,2,3,4)});
-async function fixture(ct=CT, reorderWindowMs=250, mseAttachment: 'object-url' | 'src-object' = 'object-url'){
+async function fixture(ct=CT, reorderWindowMs=250, mseAttachment: 'object-url' | 'src-object' = 'object-url', gapJumpMs?: number){
  const video=Object.assign(new MockVideoElement(), { duration: Infinity, ended: false, currentSrc: '' });video.buffered=makeTimeRanges([[0,7]]);
  video.removeAttribute=(name:string)=>{if(name==='src')video.src='';};
- const adapter=new MseMediaSource(video as unknown as HTMLVideoElement,{maxAheadSec:Infinity, reorderWindowMs, mseAttachment});
+ const adapter=new MseMediaSource(video as unknown as HTMLVideoElement,{maxAheadSec:Infinity, reorderWindowMs, mseAttachment, ...(gapJumpMs===undefined?{}:{gapJumpMs})});
  const jumps:any[]=[],errors:string[]=[];adapter.onGapJump=x=>jumps.push(x);adapter.onError=e=>errors.push(e.message);
  expect(adapter.initialize({video:{codec:'avc1.640028',initData:init('video')},audio:{codec:'mp4a.40.2',initData:init('audio')}})).toBe(true);
  native.open();await settle();native.videoBuffer.buffered=makeTimeRanges([[0,7]]);native.audioBuffer.buffered=makeTimeRanges([[0,7]]);
@@ -433,8 +433,8 @@ const island = {
   audio: [[30.592, 31.339], [31.595, 32.341], [32.597, 60]] as Ranges, landing: 33.01,
 };
 
-async function enteredFixture(shape = deep) {
-  const f = await fixture(shape.ct);
+async function enteredFixture(shape = deep, gapJumpMs?: number) {
+  const f = await fixture(shape.ct, 250, 'object-url', gapJumpMs);
   native.videoBuffer.buffered = makeTimeRanges(shape.video);
   native.audioBuffer.buffered = makeTimeRanges(shape.audio);
   const common: Ranges = [];
@@ -471,6 +471,34 @@ it.each<typeof deep>([
     await vi.advanceTimersByTimeAsync(9000);
     f.verify();
     await vi.advanceTimersByTimeAsync(3000);
+    f.verify(1, 1);
+    expect(f.recovered).toEqual([true]);
+  } finally { await f.close(); }
+});
+
+// An escalation the recovery jump cannot yet act on is refused, and the player
+// then ends playback with playable media ahead. It waits until the jump may run.
+it('escalates an entered gap only once its recovery jump is allowed', async () => {
+  const f = await enteredFixture(deep, 12000);
+  try {
+    await vi.advanceTimersByTimeAsync(11000);
+    f.verify();
+    await vi.advanceTimersByTimeAsync(2000);
+    f.verify(1, 1);
+    expect(f.recovered).toEqual([true]);
+  } finally { await f.close(); }
+});
+
+it('escalates an entered gap only once the minimum interval since the last jump has passed', async () => {
+  const f = await enteredFixture();
+  try {
+    await vi.advanceTimersByTimeAsync(8000);
+    f.verify();
+    // A jump elsewhere, such as the wedge ladder's, just before the deadline.
+    (f.adapter as unknown as { lastGapJumpAtMs: number }).lastGapJumpAtMs = performance.now();
+    await vi.advanceTimersByTimeAsync(4000);
+    f.verify();
+    await vi.advanceTimersByTimeAsync(2000);
     f.verify(1, 1);
     expect(f.recovered).toEqual([true]);
   } finally { await f.close(); }

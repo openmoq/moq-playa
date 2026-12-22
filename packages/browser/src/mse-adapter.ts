@@ -3996,6 +3996,12 @@ export class MseMediaSource implements MediaSourceLike {
     }
     if (c.spent && !recovery) return;
 
+    // After a frameless carry past an earlier narrow hole, a stop at this
+    // hole's edge is the same freeze the wedge ladder times from its stopping
+    // sample, so one check interval (less timer jitter) is enough. The
+    // configured wait still bounds it.
+    const waitMs = this.carriedNarrowStall()
+      ? Math.min(this.gapJumpMs, MseMediaSource.WEDGE_ADVANCING_FROZEN_MS) : this.gapJumpMs;
     // Wide means the adapter cannot skip the hole on its own authority.
     // Guard only against subtraction noise, never widen the bound by the identity tolerance.
     const exceedsBound = holeSec > MseMediaSource.GAP_JUMP_MAX_HOLE_SEC + 1e-9;
@@ -4030,7 +4036,15 @@ export class MseMediaSource implements MediaSourceLike {
             + `exceeds the ${MseMediaSource.GAP_JUMP_MAX_HOLE_SEC}s jump bound — not skipping`
           : `[MSE] entered ${holeSec.toFixed(2)}s buffered hole at t=${ct.toFixed(2)}s — not skipping`);
       }
-      if (nowMs - c.armedAtMs >= MseMediaSource.GAP_WIDE_HOLE_FATAL_MS) {
+      // No escalation fires before the jump that recovery would make is
+      // allowed: the jump wait and the minimum interval between jumps gate it
+      // too. An escalation earlier than that is refused, and the hole then
+      // ends playback with playable media ahead.
+      const escalateAtMs = Math.max(
+        c.armedAtMs + MseMediaSource.GAP_WIDE_HOLE_FATAL_MS,
+        c.armedAtMs + waitMs - MseMediaSource.CHECK_JITTER_MS,
+        this.lastGapJumpAtMs + MseMediaSource.GAP_JUMP_MIN_INTERVAL_MS);
+      if (nowMs >= escalateAtMs) {
         // Recognition and warning can re-enter before we publish the error.
         if (entered) {
           try {
@@ -4062,15 +4076,10 @@ export class MseMediaSource implements MediaSourceLike {
       return;
     }
 
-    // Jumpable: wait + rate limit. After a frameless carry past an earlier
-    // narrow hole, a stop at this hole's edge is the same freeze the wedge
-    // ladder times from its stopping sample, so one check interval (less timer
-    // jitter) is enough. The configured wait still bounds it.
+    // Jumpable: wait (waitMs, above) + rate limit.
     // The candidate arms on a check, so a wait that is a whole number of check
     // intervals allows for timer jitter. Otherwise a check a fraction of a
     // millisecond early would put the jump off by a full interval.
-    const waitMs = this.carriedNarrowStall()
-      ? Math.min(this.gapJumpMs, MseMediaSource.WEDGE_ADVANCING_FROZEN_MS) : this.gapJumpMs;
     if (nowMs - c.armedAtMs < waitMs - MseMediaSource.CHECK_JITTER_MS) return;
     if (nowMs - this.lastGapJumpAtMs < MseMediaSource.GAP_JUMP_MIN_INTERVAL_MS) return;
 
