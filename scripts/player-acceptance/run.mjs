@@ -676,6 +676,46 @@ try {
             assert.ok(!beforeMute.audioPaused && !afterMute.audioPaused
               && afterMute.audioTime - beforeMute.audioTime > 0.75, 'MSE audio must keep advancing while muted');
           }
+          const locRole = scenario.mixed === 'video' ? 'audio' : 'video';
+          // MSE buffered ahead minus LOC received ahead: a proxy for the A/V offset, not a lip-sync measurement.
+          const halvesGapMs = async () => {
+            const gaps = [];
+            for (let i = 0; i < 8; i++) {
+              const { mseAheadMs, locAheadMs } = await page.evaluate(role => window.playerAcceptance.mixedAhead(role), locRole);
+              if (mseAheadMs !== null && locAheadMs !== null) gaps.push(mseAheadMs - locAheadMs);
+              await page.waitForTimeout(250);
+            }
+            return gaps.sort((a, b) => a - b)[Math.floor(gaps.length / 2)] ?? null;
+          };
+          const { chunkDurationMs } = JSON.parse(await readFile(join(artifacts, scenario.fixture, 'manifest.json'), 'utf8'));
+          const startupGapMs = await halvesGapMs();
+          const pause = await page.evaluate(() => window.playerAcceptance.pausePlayback());
+          assert.equal(pause.state, 'paused', 'Public pause must enter paused state');
+          await page.waitForTimeout(10000);
+          const resume = await page.evaluate(async () => {
+            const video = document.querySelector('#video'), events = [];
+            const record = event => events.push({ type: event.type, timeMs: performance.now() });
+            for (const type of ['waiting', 'playing']) video.addEventListener(type, record);
+            const point = window.playerAcceptance.resumePlayback();
+            await new Promise(resolve => setTimeout(resolve, 5000));
+            if (events.at(-1)?.type === 'waiting') await new Promise(resolve => {
+              video.addEventListener('playing', resolve, { once: true }); setTimeout(resolve, 15000);
+            });
+            for (const type of ['waiting', 'playing']) video.removeEventListener(type, record);
+            return { point, events, untilMs: performance.now() };
+          });
+          let waitingMs = 0, waitingFrom = null;
+          for (const event of resume.events) {
+            if (event.type === 'waiting') waitingFrom ??= event.timeMs;
+            else if (waitingFrom !== null) { waitingMs += event.timeMs - waitingFrom; waitingFrom = null; }
+          }
+          if (waitingFrom !== null) waitingMs += resume.untilMs - waitingFrom;
+          const resumedGapMs = await halvesGapMs();
+          caseResult.pauseResume = { pausedMs: 10000, chunkDurationMs, startupGapMs, resumedGapMs, waitingMs, pause, resume };
+          assert.ok(waitingMs <= 1000, `Mixed resume stalled ${Math.round(waitingMs)} ms`);
+          assert.ok(startupGapMs !== null && resumedGapMs !== null, 'Missing mixed halves offset');
+          assert.ok(Math.abs(resumedGapMs) <= Math.abs(startupGapMs) + chunkDurationMs,
+            `Mixed halves ${Math.round(resumedGapMs)} ms apart after resume, ${Math.round(startupGapMs)} ms at startup`);
         }
         await page.screenshot({ path: join(artifacts, `${scenario.name}.png`) });
         caseResult.teardown = await bounded(page.evaluate(() => window.playerAcceptance.destroy()), 5000, 'player teardown');

@@ -219,6 +219,45 @@ export async function landHistory(f: Awaited<ReturnType<typeof fixture>>) {
 }
 
 export type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+/** Lands a seek at 5125 ms on video and audio, each fetched from Group 3 of its own index. */
+export async function landAudioVideoHistory(f: Fixture) {
+  await f.player.seek(5000); await flush(512);
+  expect(f.fetches.map(request => request.name)).toEqual(['video', 'audio']);
+  for (const [index, objects] of [payloads, soundPayloads].entries()) {
+    const stream = await f.open(index, 2n, 0);
+    for (const [objectId, payload] of objects.slice(0, 2).entries()) {
+      await f.server.sendFetchObject(stream, { groupId: 3n, subgroupId: 0n, objectId: BigInt(objectId), publisherPriority: 128, payload });
+    }
+    await f.close(stream); await flush(256);
+  }
+  for (let index = 0; index < f.submissions.length; index++) { if (!f.submissions[index]!.completed) f.complete(index); await flush(512); }
+  f.land(); await flush(1024);
+  expect(f.player.playbackPositionMs).toBe(5125); expect(f.seeked).toHaveBeenCalledOnce(); expect(f.errors).toEqual([]);
+}
+
+/** The WebCodecs factories the Playa facade supplies; each returns a fake. */
+function frameFactories(): Partial<MoqtPlayerConfig> {
+  return {
+    createVideoDecoder: vi.fn(() => ({ configure: vi.fn(), decode: vi.fn(), flush: vi.fn(async () => {}), reset: vi.fn(), destroy: vi.fn(), queueDepth: 0, onFrame: null, onError: null })),
+    createAudioDecoder: vi.fn(() => ({ configure: vi.fn(), decode: vi.fn(), flush: vi.fn(async () => {}), reset: vi.fn(), destroy: vi.fn(), queueDepth: 0, onData: null, onError: null })),
+    createRenderer: vi.fn(() => ({ enqueue: vi.fn(), flush: vi.fn(), destroy: vi.fn(), onFirstFrame: null, onFrameRendered: null, onStall: null })),
+    createAudioOutput: vi.fn(() => ({ schedule: vi.fn(), flush: vi.fn(), currentPlayoutTimeUs: 0, destroy: vi.fn() })),
+  };
+}
+
+/** MSE-only sessions by selected roles. All but the first get the frame factories, which they must not use. */
+export const mseShapes = {
+  'video without frame factories': () => ({}),
+  'video': () => ({ playerConfig: frameFactories() }),
+  'video with audio listed and disabled': () => ({ playerConfig: frameFactories(), catalog: (document: CatalogDocument) => {
+    document.tracks.push({ name: 'audio', packaging: 'locmaf', locmafVersion: '0.3', role: 'audio', isLive: document.tracks[0]!.isLive,
+      codec: 'mp4a.40.2', samplerate: 48000, channelConfig: '2', initData: Buffer.from(soundInit).toString('base64') });
+  } }),
+  'video and audio': () => ({ audio: true, audioTimeline: true, playerConfig: frameFactories() }),
+} satisfies Record<string, () => NonNullable<Parameters<typeof fixture>[3]>>;
+export const mseShapeNames = Object.keys(mseShapes) as Array<keyof typeof mseShapes>;
+
 export async function freshLiveSubscription(f: Fixture) {
   const media=f.subscriptions.filter(sub=>sub.name==='video');
   expect(media, 'after finite history FIN, native append and landing, public seek must probe live with a fresh SUBSCRIBE').toHaveLength(2);
