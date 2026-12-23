@@ -3132,6 +3132,7 @@ export class MoqtPlayer {
       gapCount: snapshot.gapCount + this.pipelineGapCount,
       loc: { ...snapshot.loc, gapDetectedCount: snapshot.loc.gapDetectedCount + this.pipelineGapCount },
       ...this.readBufferDepths(),
+      currentStallDurationMs: this.readCurrentStallDurationMs(),
       currentLatencyMs: captureTimestampAgeMs ?? 0,
       captureTimestampAgeMs,
       videoPlaybackQuality,
@@ -3145,6 +3146,16 @@ export class MoqtPlayer {
     const selected = this._selection.video, measured = this.videoBufferCadence;
     return measured && selected && measured.track === identityKey(selected.namespaceFields, selected.name)
       ? measured.durationUs : null;
+  }
+
+  /** Elapsed time of the counted stall still in progress, at read time; 0 when none. */
+  private readCurrentStallDurationMs(): number {
+    let elapsedMs: number | null = null;
+    try {
+      elapsedMs = this.mseStallCounted ? this.mediaSource?.getDetectedStallElapsedMs?.() ?? null : null;
+      elapsedMs ??= this.videoCommandDispatcher()?.getDetectedStallElapsedMs() ?? null;
+    } catch { /* Optional adapter measurements cannot break the stats getter. */ }
+    return elapsedMs !== null && Number.isFinite(elapsedMs) && elapsedMs > 0 ? elapsedMs : 0;
   }
 
   /** Buffer depths at read time. Reads only: no smoothing, measurement or cadence state advances. */
@@ -11465,6 +11476,9 @@ export class MoqtPlayer {
   /** Throttle for sync_skew diagnostic events (~1/s). */
   private lastSkewEmitMs = 0;
 
+  /** The media source's detected stall was counted and has not reported recovery. */
+  private mseStallCounted = false;
+
   /** Timestamp of last ABR downshift — gates upshift for stability. */
   private lastAbrDownshiftUs = 0;
   /** Timestamp (µs) of the last automatic switch that failed to start. */
@@ -14823,16 +14837,17 @@ export class MoqtPlayer {
     // detects stalls directly from the <video> element.
     if (this.mediaSource) {
       this.mediaSource.onStallRecovered = (durationMs) => {
+        this.mseStallCounted = false;
         if (this.videoDeliveryEnding()) return;
         this._stats.recordStallRecovered(durationMs);
         this.emitter.emit('stall_recovered', { type: 'stall_recovered', durationMs });
       };
       this.mediaSource.onStall = (durationMs, cause) => {
-        if (cause !== 'media-gap' && this.videoDeliveryEnding()) return;
+        if (cause !== 'media-gap' && this.videoDeliveryEnding()) { this.mseStallCounted = false; return; }
         // A media-gap report is an already-elapsed interval, not a detection
         // latency, and nothing will later complete it.
         if (cause === 'media-gap') this._stats.recordResolvedStall(durationMs);
-        else this._stats.recordStall(durationMs);
+        else { this._stats.recordStall(durationMs); this.mseStallCounted = true; }
         this.emitter.emit('stall', { type: 'stall', durationMs, ...(cause ? { cause } : {}) });
 
         // A media-gap stall is missing SOURCE media the adapter already
