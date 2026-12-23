@@ -2,9 +2,9 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { CmafAssembler } from '../../browser/src/cmaf-assembler.js';
 import { buildInit } from '../../locmaf/test-support/cmaf.js';
-import { liveLocFixture } from '../test-support/live-loc.js';
+import { cmafOnly, cmafShapeNames, liveLocFixture, locShapes } from '../test-support/live-loc.js';
 import { locSeekFixture } from '../test-support/loc-seek.js';
-import { fixture as mseFixture, landHistory, locations } from '../test-support/seek-live-mse.js';
+import { fixture as mseFixture, landAudioVideoHistory, landHistory, locations, mseShapeNames, mseShapes } from '../test-support/seek-live-mse.js';
 import { flush } from '../../webtransport/src/testkit/loopback.js';
 import { encodeLocHeaders, locWireProfileForDraft } from '@openmoq/loc';
 import type { SyncController } from '@openmoq/playback';
@@ -124,8 +124,9 @@ it('counts and reports an automatic latency jump once', async () => {
   } finally { await t.destroy(); }
 });
 
-async function mse(options: { live?: boolean; paused?: boolean; seeks?: boolean } = {}) {
-  const f = await mseFixture(18, options.live ?? true, locations, { receiptClock: true, startPaused: options.paused ?? false });
+async function mse(options: { live?: boolean; paused?: boolean; seeks?: boolean; shape?: keyof typeof mseShapes } = {}) {
+  const f = await mseFixture(18, options.live ?? true, locations, { receiptClock: true, startPaused: options.paused ?? false,
+    ...mseShapes[options.shape ?? 'video without frame factories']() });
   const seekToLiveEdge = vi.fn(() => options.seeks ?? true);
   f.source.seekToLiveEdge = seekToLiveEdge;
   f.source.onFirstFrame?.();
@@ -134,8 +135,8 @@ async function mse(options: { live?: boolean; paused?: boolean; seeks?: boolean 
   return { f, seekToLiveEdge, jumps };
 }
 
-it('asks an MSE source to seek without reporting recovery', async () => {
-  const { f, seekToLiveEdge, jumps } = await mse();
+it.each(mseShapeNames)('asks an MSE source to seek without reporting recovery: %s', async shape => {
+  const { f, seekToLiveEdge, jumps } = await mse({ shape });
   try {
     const actions = f.player.stats.recoveryActionCount;
     expect(f.player.jumpToLive()).toBe(true);
@@ -153,28 +154,84 @@ it('forwards an MSE source that declines, without an event', async () => {
   } finally { await f.destroy(); }
 });
 
-it.each(['paused', 'not live', 'seek', 'history'] as const)('leaves an MSE source alone when %s', async state => {
-  const { f, seekToLiveEdge, jumps } = await mse({ paused: state === 'paused', live: state !== 'not live' });
+it.each((['paused', 'not live', 'seek', 'history'] as const).flatMap(state => mseShapeNames.map(shape => ({ state, shape }))))(
+  'leaves an MSE source alone when $state: $shape', async ({ state, shape }) => {
+  const { f, seekToLiveEdge, jumps } = await mse({ paused: state === 'paused', live: state !== 'not live', shape });
   try {
     if (state === 'seek') void f.player.seek(5000).catch(() => {});
-    if (state === 'history') await landHistory(f);
+    if (state === 'history') await (shape === 'video and audio' ? landAudioVideoHistory(f) : landHistory(f));
     expect(f.player.jumpToLive()).toBe(false);
     expect(seekToLiveEdge).not.toHaveBeenCalled(); expect(jumps).toEqual([]);
   } finally { await f.destroy(); }
 });
 
-it('declines CMAF video beside LOC audio', async () => {
+it.each(['video', 'audio'] as const)('declines CMAF %s beside LOC, on request and automatically', async mseRole => {
   const seekToLiveEdge = vi.fn(() => true);
   const source: MediaSourceLike = { initialize: () => true, appendChunk() {}, endOfStream() {}, reset() {}, destroy() {},
     mediaElement: {}, onFirstFrame: null, onError: null, onStall: null, getTimestampOffset: () => 0, setTimestampOffset() {}, seekToLiveEdge };
   const f = await liveLocFixture({ logLevel: 'none', createMediaSource: () => source, createCmafAssembler: callbacks => new CmafAssembler(callbacks),
-    catalog: { tracks: [
+    catalog: { tracks: mseRole === 'video' ? [
       { name: 'v', role: 'video', packaging: 'cmaf', isLive: true, codec: 'avc1.64001f',
         initData: Buffer.from(buildInit({ trackId: 1, timescale: 48000, handler: 'vide' })).toString('base64') },
       { name: 'a', role: 'audio', packaging: 'loc', isLive: true, codec: 'opus', samplerate: 48000, channelConfig: '2' },
+    ] : [
+      { name: 'v', role: 'video', packaging: 'loc', isLive: true, codec: 'avc1.4D4028' },
+      { name: 'a', role: 'audio', packaging: 'cmaf', isLive: true, codec: 'mp4a.40.2', samplerate: 48000, channelConfig: '2',
+        initData: Buffer.from(buildInit({ trackId: 1, timescale: 48000, handler: 'soun' })).toString('base64') },
     ] } });
+  const jumps: PlayerRecoveryAction[] = [];
+  f.player.on('recovery_action', event => { jumps.push(event.action); });
   try {
     f.player.play(); source.onFirstFrame?.(); f.tick(200);
+    const loc = mseRole === 'video' ? 'a' : 'v';
+    await f.send(loc, 0n); f.tick(1); await f.send(loc, 1n, 0n, 6_000_000n); f.tick(100);
+    expect(jumps).toEqual([]);
     expect(f.player.jumpToLive()).toBe(false); expect(seekToLiveEdge).not.toHaveBeenCalled();
+  } finally { await f.close(); }
+});
+
+it.each(cmafShapeNames)('asks the MSE source of CMAF %s to seek, beside unused frame factories', async shape => {
+  const { source, seekToLiveEdge, config } = cmafOnly(shape);
+  const f = await liveLocFixture(config);
+  const jumps: PlayerRecoveryAction[] = [];
+  f.player.on('recovery_action', event => { jumps.push(event.action); });
+  try {
+    f.player.play(); source.onFirstFrame?.(); f.tick(200);
+    expect(f.player.jumpToLive()).toBe(true); expect(seekToLiveEdge).toHaveBeenCalledOnce();
+    expect(jumps).toEqual([]); expect(f.errors).toEqual([]);
+  } finally { await f.close(); }
+});
+
+it.each(Object.entries(locShapes))('jumps a LOC %s backlog on request', async (_shape, { config, tracks }) => {
+  const f = await liveLocFixture({ logLevel: 'none', liveJumpThresholdMs: 0, ...config });
+  const jumps: PlayerRecoveryAction[] = [];
+  f.player.on('recovery_action', event => { jumps.push(event.action); });
+  try {
+    f.player.play();
+    for (const name of tracks) await f.send(name, 0n);
+    f.tick(1);
+    for (const name of tracks) await f.send(name, 1n, 0n, 3_000_000n);
+    f.tick(1);
+    const sync = (f.player as unknown as { syncController: SyncController }).syncController;
+    const baseline = () => sync.computeAudioRenderTime(0n)!.renderTimeUs, before = baseline();
+    expect(f.player.jumpToLive()).toBe(true);
+    expect(baseline()).toBeLessThan(before - 2_000_000);
+    expect(jumps).toEqual([]); expect(f.errors).toEqual([]);
+  } finally { await f.close(); }
+});
+
+it.each(Object.entries(locShapes))('jumps a sustained LOC %s backlog automatically', async (_shape, { config, tracks }) => {
+  const f = await liveLocFixture({ logLevel: 'none', ...config });
+  const jumps: PlayerRecoveryAction[] = [];
+  f.player.on('recovery_action', event => { jumps.push(event.action); });
+  try {
+    f.player.play();
+    for (const name of tracks) await f.send(name, 0n);
+    f.tick(1);
+    for (const name of tracks) await f.send(name, 1n, 0n, 6_000_000n);
+    f.tick(1);
+    expect(jumps).toEqual([]);
+    f.tick(60);
+    expect(jumps).toEqual([{ type: 'jump_to_live', trigger: 'latency', byMs: expect.any(Number) }]); expect(f.errors).toEqual([]);
   } finally { await f.close(); }
 });
