@@ -1364,6 +1364,11 @@ export class MoqtPlayer {
   private readonly pendingObjectsByAlias = new Map<bigint, { streamId: bigint; obj: MoqtObject; sourceDraft: DraftVersion | undefined; sourceConnection: MoqtConnection; locmafResetOrdinal?: number; locmafResetBeforeOrdinal?: number; owners?: bigint[] }[]>();
   /** Reset order shared by the bounded parked records; no separate reset queue. */
   private pendingResetOrdinal = 0;
+  /** A stall with at least this much video buffered past the playhead is a
+   * hole, not starved video, and skips the emergency downshift. Starved video
+   * stops at the end of its buffer with nothing after it; a switch hole's
+   * stall can see as little as about 0.6 s of the new rung beyond it. */
+  private static readonly STALL_DOWNSHIFT_VIDEO_SUPPLIED_US = 500_000;
   private static readonly MAX_PENDING_PER_ALIAS = 256;
   private static readonly MAX_PENDING_ALIASES = 1024;
 
@@ -14846,6 +14851,18 @@ export class MoqtPlayer {
         // the decoder before data arrives.
         if (this.mediaSource?.isStartupPending?.()) return;
         if (this.pendingVideoSwitch || this.switchInProgress || this.mediaSelection || this.seekIsPreparing()) return;
+
+        // A stall with video already buffered past the playhead is a hole
+        // (audio-only, or left by a switch), not starved video: a lower rung
+        // cannot fill it and its own landing would add a second freeze. The
+        // watchdog and gap-jump own hole recovery.
+        let videoAfterUs: number | null = null;
+        try { videoAfterUs = this.mediaSource?.getVideoBufferedAfterPlayheadUs?.() ?? null; } catch { /* unknown: keep the downshift */ }
+        if (videoAfterUs !== null && videoAfterUs >= MoqtPlayer.STALL_DOWNSHIFT_VIDEO_SUPPLIED_US) {
+          this.log.info('MSE stall %dms with %dms video buffered past the playhead; no emergency downshift',
+            durationMs, Math.round(videoAfterUs / 1000));
+          return;
+        }
 
         // Emergency downshift: non-mutating peek, deferred commit.
         if (this.qualityController && this.bufferAbrController) {
