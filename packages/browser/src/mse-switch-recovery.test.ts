@@ -263,18 +263,51 @@ describe('a reservation is not permission', () => {
       f.ranges(shape, shape);
       f.video.advancePlayback(5.01); f.video.readyState = 2; (f.video as any).duration = Infinity;
       const adapter = f.adapter as any;
+      // A move over 2 s is the player's to permit, as for any wide hole.
+      const recovered: boolean[] = [];
+      f.adapter.onError = error => { f.errors.push(error.message); recovered.push(f.adapter.tryRecoverBufferedGap(error)); };
       adapter.gapLanding = { to: 5.01, jumpedAtMs: 0, waitingAtMs: null, spent: false };
       adapter.checkGapJump(9_999);
       expect(f.video.currentTime, 'before the deadline').toBe(5.01);
       adapter.checkGapJump(10_000);
-      expect(f.errors, 'no fatal').toEqual([]);
+      expect(f.errors, 'offered once').toHaveLength(1); expect(recovered).toEqual([true]);
       expect(f.video.currentTime, 'moved to the playable range').toBeCloseTo(20.01, 5);
       expect(f.jumps.at(-1)).toEqual({ from: 5.01, to: 20.01 });
-      expect(adapter.gapLanding).toMatchObject({ to: 20.01, jumpedAtMs: 10_000, relanded: true });
+      expect(adapter.gapLanding).toMatchObject({ to: 20.01, relanded: true });
       // The moved landing also fails to progress: it is not moved again.
       f.ranges([[0, 3], [20, 20.03], [21, 29]], [[0, 3], [20, 20.03], [21, 29]]);
       adapter.checkGapJump(20_000);
       expect(f.errors.at(-1)).toContain('gap-jump landing failed');
+    } finally { f.adapter.destroy(); }
+  });
+
+  it('a landing move over 2 s without permission ends in the landing error, as on a stream no player recovers', async () => {
+    const f = await ready();
+    try {
+      const shape: [number, number][] = [[0, 3], [5, 5.03], [6, 6.03], [20, 29]];
+      f.ranges(shape, shape);
+      f.video.advancePlayback(5.01); f.video.readyState = 2; (f.video as any).duration = Infinity;
+      const adapter = f.adapter as any;
+      adapter.gapLanding = { to: 5.01, jumpedAtMs: 0, waitingAtMs: null, spent: false };
+      adapter.checkGapJump(10_000);
+      expect(f.video.currentTime).toBe(5.01); expect(f.jumps).toEqual([]);
+      expect(f.errors).toHaveLength(1); expect(f.errors[0]).toContain('gap-jump landing failed');
+      // The offer was for that escalation only.
+      expect(f.adapter.tryRecoverBufferedGap(new Error('later'))).toBe(false);
+    } finally { f.adapter.destroy(); }
+  });
+
+  it('CONTROL: a landing move within 2 s needs no permission', async () => {
+    const f = await ready();
+    try {
+      const shape: [number, number][] = [[0, 3], [5, 5.03], [6, 6.03], [6.5, 29]];
+      f.ranges(shape, shape);
+      f.video.advancePlayback(5.01); f.video.readyState = 2; (f.video as any).duration = Infinity;
+      const adapter = f.adapter as any;
+      adapter.gapLanding = { to: 5.01, jumpedAtMs: 0, waitingAtMs: null, spent: false };
+      adapter.checkGapJump(10_000);
+      expect(f.errors).toEqual([]);
+      expect(f.video.currentTime).toBeCloseTo(6.51, 5);
     } finally { f.adapter.destroy(); }
   });
 
