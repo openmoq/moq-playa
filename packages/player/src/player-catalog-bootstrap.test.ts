@@ -746,6 +746,32 @@ describe('catalog bootstrap wiring — subscribe + join', () => {
         expect(BigInt(join.groupOrder)).toBe(0x1n);
     });
 
+    // The catalog is small and gates selection and switching: by default it
+    // is one step more urgent than both media priorities, on the SUBSCRIBE
+    // (whose in-request fill inherits it) and on the Joining FETCH.
+    it.each([
+        { name: 'default', config: {}, catalog: 125n },
+        { name: 'base64', config: { subscriberPriority: 64 }, catalog: 61n },
+        { name: 'base1 clamp', config: { subscriberPriority: 1 }, catalog: 0n },
+        { name: 'audio override above video', config: { subscriberPriority: 64, audioSubscriberPriority: 255 }, catalog: 63n },
+        { name: 'audio override 0', config: { audioSubscriberPriority: 0 }, catalog: 0n },
+        { name: 'explicit', config: { catalogSubscriberPriority: 200 }, catalog: 200n },
+    ] as const)('catalog priority $name: SUBSCRIBE and Joining FETCH carry $catalog', async ({ config, catalog }) => {
+        const adapter = createMockAdapter(16);
+        await loadPlayer(adapter, config);
+        await flush();
+        expect(BigInt(adapter.subscribe.mock.calls[0]![2].subscriberPriority)).toBe(catalog);
+        expect(adapter.joiningFetch).toHaveBeenCalledTimes(1);
+        expect(BigInt(adapter.joiningFetch.mock.calls[0]![0].subscriberPriority)).toBe(catalog);
+    });
+
+    it('catalog priority: the "subscribe" compatibility mode keeps its wire options', async () => {
+        const adapter = createMockAdapter(16);
+        await loadPlayer(adapter, { catalogBootstrap: 'subscribe', catalogSubscriberPriority: 10 });
+        await flush();
+        expect(adapter.subscribe.mock.calls[0]![2].subscriberPriority).toBeUndefined();
+    });
+
     it('#4c: the catalog subscribe carries the terminal-drain opt-in AND onDrained', async () => {
         const adapter = createMockAdapter(16);
         await loadPlayer(adapter);
