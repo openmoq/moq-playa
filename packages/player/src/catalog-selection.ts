@@ -1,6 +1,6 @@
 /**
  * Catalog selection model — what a catalog offers, and which of it an intent
- * chooses. Pure: no subscriptions, no mutation, no ABR, no player.
+ * chooses. Building the model is independent of browser codec support.
  *
  * Vocabulary is the catalog's. Render groups, alternate groups, track
  * identity, `lang` and `label` are declared by the formats; "program", "view"
@@ -42,6 +42,7 @@ import {
   assertUtf8EncodableIdentity, groupByAlt, groupByRender, identityKey, isTrackPackagingSupported,
   namespaceDisplay, namespaceFieldsOf, sameNamespaceFields, contextFields,
 } from '@openmoq/msf';
+import { canPlayCmaf } from './mse-codec.js';
 
 /**
  * A track's identity.
@@ -189,7 +190,7 @@ export interface SelectionIntent {
 export interface ResolvedMedia {
   /** The set to play from. ABR, if any, stays inside it. */
   readonly set: AlternateSet;
-  /** The member this intent selects — the default is catalog order. */
+  /** The selected member. Defaults prefer a playable codec in catalog order. */
   readonly track: SelectableTrack;
 }
 
@@ -408,10 +409,12 @@ function findSetContaining(
   return null;
 }
 
-function defaultFrom(sets: readonly AlternateSet[]): ResolvedMedia | null {
-  const set = sets[0];
+function defaultFrom(set: AlternateSet | undefined): ResolvedMedia | null {
   if (!set || set.tracks.length === 0) return null;
-  return { set, track: set.tracks[0]! };
+  // Another set may be a different camera. Preserve the chosen view even
+  // if none of its members pass the probe and let the adapter report why.
+  const track = set.tracks.find(t => canPlayCmaf(t.track, t.mediaType)) ?? set.tracks[0]!;
+  return { set, track };
 }
 
 /**
@@ -425,9 +428,9 @@ function defaultFrom(sets: readonly AlternateSet[]): ResolvedMedia | null {
  * Defaults, all of them this player's policy rather than anything the formats
  * state: the scope is the one holding the first playable video track in
  * catalog order (the first audio track when video is disabled or absent),
- * the set is the first of that scope in catalog order, and the member is the
- * first of that set. Catalog order is used because it is the only ordering the
- * publisher actually expressed.
+ * then the first set within that scope. Within a set prefer the first
+ * member whose CMAF codec the browser does not reject. An explicit track
+ * identity always wins.
  */
 export function resolveSelection(
   selection: CatalogSelection,
@@ -580,7 +583,7 @@ function pickMember(
     if (!set || set.tracks.length === 0) {
       return { ok: false, reason: `declares no alternate group ${wantAltGroup}` };
     }
-    return { ok: true, media: { set, track: set.tracks[0]! } };
+    return { ok: true, media: defaultFrom(set) };
   }
-  return { ok: true, media: defaultFrom(sets) };
+  return { ok: true, media: defaultFrom(sets[0]) };
 }

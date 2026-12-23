@@ -2161,6 +2161,37 @@ describe('MseMediaSource — MediaSource implementation selection', () => {
     }
     const makeVideo = () => new MockVideoElement() as unknown as HTMLVideoElement;
 
+    it('checks both codecs on a managed-only iPhone before creating any buffers', () => {
+        const managed = new MockMediaSource();
+        const calls: string[] = [];
+        class Managed {
+            constructor() { return managed; }
+            static isTypeSupported(mime: string) {
+                expect(this).toBe(Managed);
+                calls.push(mime);
+                return !mime.includes('opus');
+            }
+        }
+        vi.stubGlobal('MediaSource', undefined);
+        vi.stubGlobal('ManagedMediaSource', Managed);
+        const adapter = new MseMediaSource(makeVideo());
+        const errors: Error[] = [];
+        adapter.onError = error => errors.push(error);
+        const video = { codec: 'av01.0.08M.10', initData: makeInit(1, 100) };
+        try {
+            expect(adapter.initialize({ video, audio: { codec: 'opus', initData: makeInit(2, 100) } })).toBe(false);
+            expect(calls).toEqual(['video/mp4; codecs="av01.0.08M.10"', 'audio/mp4; codecs="opus"']);
+            expect(errors.map(error => error.name)).toEqual(['CodecUnsupportedError']);
+            managed.open();
+            expect(managed.addSourceBufferCalls).toHaveLength(0);
+            expect(adapter.initialize({ video, audio: { codec: 'mp4a.40.2', initData: makeInit(2, 100) } })).toBe(true);
+            expect(calls).toContain('audio/mp4; codecs="mp4a.40.2"');
+            expect(managed.addSourceBufferCalls).toHaveLength(2);
+        } finally {
+            adapter.destroy();
+        }
+    });
+
     it('auto prefers ManagedMediaSource when both exist (srcObject attachment)', () => {
         const { managed } = stubBoth();
         const video = makeVideo();
