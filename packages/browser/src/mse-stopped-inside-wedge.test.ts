@@ -79,6 +79,50 @@ it('stops at the nudge while it stays stopped inside: no pulse, no forward seek,
   } finally { f.adapter.destroy(); }
 });
 
+// One nudge until playback has resumed. The nudge itself moves the clock and
+// can decode a frame; neither is playback, so the stop that follows must not be
+// nudged again or escalated, whatever shape it then shows.
+it.each([
+  ['the nudge decodes one frame and the clock stops again at readyState 2', (f: Awaited<ReturnType<typeof stopped>>, i: number) => {
+    if (i === 0) f.video.frames += 1;
+    f.video.readyState = 2;
+  }],
+  ['the element then claims readyState 3 with frames flat', (f: Awaited<ReturnType<typeof stopped>>) => {
+    f.video.readyState = 3;
+  }],
+  ['the clock creeps under half a second with one frame', (f: Awaited<ReturnType<typeof stopped>>, i: number) => {
+    if (i === 0) { f.video.frames += 1; f.video.advancePlayback(STOP + 0.3); f.video.readyState = 3; }
+    else f.video.readyState = 2;
+  }],
+] as const)('after the nudge, no second action when %s', async (_label, after) => {
+  const f = await stopped();
+  try {
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(f.rungs).toEqual([1]);
+    for (let i = 0; i < 20; i++) { after(f, i); await vi.advanceTimersByTimeAsync(1000); }
+    expect(f.rungs).toEqual([1]); expect(f.video.seekCount).toBe(1);
+    expect(f.video.pauseCalls).toBe(0); expect(f.errors).toEqual([]);
+  } finally { f.adapter.destroy(); }
+});
+
+it('CONTROL: once frames advance with the clock past the nudge, a later stop inside is nudged again', async () => {
+  const f = await stopped();
+  try {
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(f.rungs).toEqual([1]);
+    // Playback resumes for two seconds.
+    for (let i = 1; i <= 2; i++) {
+      f.video.readyState = 4; f.video.frames += 30; f.video.advancePlayback(STOP + 0.1 + i);
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    // And stops inside again.
+    f.video.readyState = 2; f.video.fire('waiting');
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(f.rungs).toEqual([1, 1]); expect(f.video.seekCount).toBe(2);
+    expect(f.errors).toEqual([]);
+  } finally { f.adapter.destroy(); }
+});
+
 it.each([
   ['frames still advance', async (f: Awaited<ReturnType<typeof stopped>>) => { f.video.frames += 1; }],
   ['the page is hidden', async () => { vi.stubGlobal('document', { hidden: true, visibilityState: 'hidden', addEventListener() {}, removeEventListener() {} }); }],
