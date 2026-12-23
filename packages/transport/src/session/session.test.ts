@@ -3901,6 +3901,50 @@ describe('Session', () => {
       trackAlias: varint(alias), parameters: new Map(), trackExtensions: new Map(),
     } as Publish);
 
+    for (const draft of [14, 16] as const) {
+      describe(`draft-${draft} PUBLISH_DONE for an inbound PUBLISH`, () => {
+        const establish = draft === 14 ? createEstablishedV14ClientSession : createEstablishedV16ClientSession;
+        const requestId = varint(1n);
+        const done: PublishDone = {
+          type: 'PUBLISH_DONE', requestId, statusCode: varint(2n), streamCount: varint(0n),
+          errorReason: 'finished', parameters: new Map(),
+        };
+
+        it('retires the accepted publication and releases its alias', () => {
+          const s = establish();
+          s.handleControlMessage(publishOn(requestId, 42n));
+          s.acceptSubscribe(requestId, varint(42n));
+          expect(s.handleControlMessage(done)).toEqual([]);
+          expect(s.getIncomingSubscription(requestId)).toBeUndefined();
+          s.handleControlMessage(publishOn(3n, 42n));
+          expect(s.getIncomingSubscription(3n)?.isPending).toBe(true);
+          expect(s.state).toBe(SessionState.ESTABLISHED);
+        });
+
+        it('answers a pending publication exactly once', () => {
+          const s = establish();
+          s.handleControlMessage(publishOn(requestId, 42n));
+          expect(s.handleControlMessage(done)).toMatchObject([{
+            type: 'send_control', message: { type: draft === 14 ? 'PUBLISH_ERROR' : 'REQUEST_ERROR', requestId },
+          }]);
+          expect(s.getIncomingSubscription(requestId)).toBeUndefined();
+          expect(s.state).toBe(SessionState.ESTABLISHED);
+        });
+
+        it.each(['unknown', 'finished'])('closes when the request ID is %s', state => {
+          const s = establish();
+          if (state !== 'unknown') s.handleControlMessage(publishOn(requestId, 42n));
+          if (state === 'finished') {
+            s.acceptSubscribe(requestId, varint(42n));
+            expect(s.handleControlMessage(done)).toEqual([]);
+          }
+          expect(s.handleControlMessage(done)).toMatchObject([{
+            type: 'close_connection', error: SessionErrorCode.INVALID_REQUEST_ID,
+          }]);
+        });
+      });
+    }
+
     it('rejecting an inbound PUBLISH frees its Track Alias — a later PUBLISH on it does not close the session', () => {
       const s = createEstablishedV14ClientSession();
       s.handleControlMessage(publishOn(1n, 42n));

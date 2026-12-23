@@ -2421,7 +2421,8 @@ export class Session {
   }
 
   private handlePublishDone(msg: PublishDone): SessionOutboundAction[] {
-    if (this._draftVersion === 16 && this.incomingSubscriptions.get(msg.requestId)?.isPublishInitiated) {
+    // Draft 14 §§5.1, 9.12 and draft 16 §5.1 let publishers end PUBLISH-initiated subscriptions.
+    if (!isRequestStreamDraft(this._draftVersion) && this.incomingSubscriptions.get(msg.requestId)?.isPublishInitiated) {
       return this.handleInboundPublishDone(msg.requestId);
     }
     // §9.19: "The publisher does not send PUBLISH_DONE for this request"
@@ -5835,9 +5836,9 @@ export class Session {
     this.incomingJoiningLocations.delete(requestId as bigint);
     // §5.1: PUBLISH ended before acceptance — discard any staged collision.
     this.pendingCollisions.delete(requestId as bigint);
-    // d16 §5.1: a pending PUBLISH still requires exactly one response.
-    return pending && this._draftVersion === 16
-      ? [this.sendControl({ type: 'REQUEST_ERROR', requestId, errorCode: varint(0n), retryInterval: varint(0n), errorReason: 'Publication ended before acceptance' })] : [];
+    // Drafts 14 and 16 §5.1 require exactly one response even if the publication ended.
+    return pending && !isRequestStreamDraft(this._draftVersion)
+      ? [this.buildPublishReject(requestId, 0n, 'Publication ended before acceptance')] : [];
   }
 
   /**

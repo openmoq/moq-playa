@@ -5,6 +5,27 @@ import { connectedPair, ns, nm } from './testkit/pair.js';
 import { flush } from './testkit/loopback.js';
 import { object, streamHeader } from './testkit/object-reception.js';
 
+for (const draft of [14, 16, 18, 22] as const) {
+  it(`draft${draft} PUBLISH_DONE for an accepted publication closes only that publication`, async () => {
+    const f = await connectedPair(draft);
+    let pub: IncomingPublish | undefined;
+    f.server.onPublish = incoming => { pub = incoming; };
+    try {
+      const id = await f.client.publish(ns('finite'), nm('video'), 41n);
+      await flush(128);
+      const closed = pub!.closed;
+      await f.server.acceptSubscribe(id, 41n);
+      await flush(128);
+      await f.client.publishDone(id, varint(2n), 'finished');
+      await flush(128);
+      expect(f.b.closeInfo).toBeUndefined();
+      expect(f.errors).toEqual([]);
+      expect(f.server.session.getIncomingSubscription(id)).toBeUndefined();
+      await expect(closed).resolves.toEqual({ largestLocation: null });
+    } finally { await f.client.close(); await f.server.close(); }
+  });
+}
+
 function parameters(draft: 16 | 18 | 22): Parameters {
   if (draft !== 16) return new Map([[MessageParam.LARGEST_OBJECT, [{ group: 8n, object: 2n }]]]);
   const bytes = new Uint8Array(locationEncodingLength({ group: 8n, object: 2n }));
