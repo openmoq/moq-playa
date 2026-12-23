@@ -75,13 +75,19 @@ const cmafShapes = {
 } as const;
 export const cmafShapeNames = Object.keys(cmafShapes) as Array<keyof typeof cmafShapes>;
 
-/** A CMAF-only session by selected roles, played through an observable media source beside the fixture's frame factories. */
-export function cmafOnly(shape: keyof typeof cmafShapes) {
-  const { roles, disableVideo } = cmafShapes[shape];
+/** A media source whose live jump and live resume calls are recorded. */
+function observableSource() {
   const seekToLiveEdge = vi.fn(() => true), setLiveResumePending = vi.fn();
   const source: MediaSourceLike = { initialize: () => true, appendChunk() {}, endOfStream() {}, reset() {}, destroy() {},
     mediaElement: {}, onFirstFrame: null, onError: null, onStall: null, getTimestampOffset: () => 0, setTimestampOffset() {},
     seekToLiveEdge, setLiveResumePending };
+  return { source, seekToLiveEdge, setLiveResumePending };
+}
+
+/** A CMAF-only session by selected roles, played through an observable media source beside the fixture's frame factories. */
+export function cmafOnly(shape: keyof typeof cmafShapes) {
+  const { roles, disableVideo } = cmafShapes[shape];
+  const { source, seekToLiveEdge, setLiveResumePending } = observableSource();
   const config: Partial<MoqtPlayerConfig> = { logLevel: 'none', disableVideo, createMediaSource: () => source,
     createCmafAssembler: callbacks => new CmafAssembler(callbacks),
     catalog: { tracks: roles.map(role => role === 'video'
@@ -97,3 +103,21 @@ export const locShapes = {
   'video': { config: { disableAudio: true }, tracks: ['v'] },
   'video and audio': { config: {}, tracks: ['v', 'a'] },
 } as const;
+
+/** Output that plays one role's CMAF through an observable media source and the other role's LOC through the frame factories. */
+export function mixedOutput(mseRole: 'video' | 'audio', liveRoles: ReadonlyArray<'video' | 'audio'> = ['video', 'audio']) {
+  const isLive = (role: 'video' | 'audio') => liveRoles.includes(role);
+  const { source, seekToLiveEdge, setLiveResumePending } = observableSource();
+  const config: Partial<MoqtPlayerConfig> = { logLevel: 'none', createMediaSource: () => source,
+    createCmafAssembler: callbacks => new CmafAssembler(callbacks),
+    catalog: { tracks: mseRole === 'video' ? [
+      { name: 'v', role: 'video', packaging: 'cmaf', isLive: isLive('video'), codec: 'avc1.64001f',
+        initData: Buffer.from(buildInit({ trackId: 1, timescale: 48000, handler: 'vide' })).toString('base64') },
+      { name: 'a', role: 'audio', packaging: 'loc', isLive: isLive('audio'), codec: 'opus', samplerate: 48000, channelConfig: '2' },
+    ] : [
+      { name: 'v', role: 'video', packaging: 'loc', isLive: isLive('video'), codec: 'avc1.4D4028' },
+      { name: 'a', role: 'audio', packaging: 'cmaf', isLive: isLive('audio'), codec: 'mp4a.40.2', samplerate: 48000, channelConfig: '2',
+        initData: Buffer.from(buildInit({ trackId: 1, timescale: 48000, handler: 'soun' })).toString('base64') },
+    ] } };
+  return { source, seekToLiveEdge, setLiveResumePending, config, loc: mseRole === 'video' ? 'a' as const : 'v' as const };
+}

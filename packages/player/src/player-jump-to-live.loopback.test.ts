@@ -1,15 +1,12 @@
 /** Requested live jumps over the real transport, dispatcher and sync controller. */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { CmafAssembler } from '../../browser/src/cmaf-assembler.js';
-import { buildInit } from '../../locmaf/test-support/cmaf.js';
-import { cmafOnly, cmafShapeNames, liveLocFixture, locShapes } from '../test-support/live-loc.js';
+import { cmafOnly, cmafShapeNames, liveLocFixture, locShapes, mixedOutput } from '../test-support/live-loc.js';
 import { locSeekFixture } from '../test-support/loc-seek.js';
 import { fixture as mseFixture, landAudioVideoHistory, landHistory, locations, mseShapeNames, mseShapes } from '../test-support/seek-live-mse.js';
 import { flush } from '../../webtransport/src/testkit/loopback.js';
 import { encodeLocHeaders, locWireProfileForDraft } from '@openmoq/loc';
 import type { SyncController } from '@openmoq/playback';
 import type { PlayerRecoveryAction } from './events.js';
-import type { MediaSourceLike } from './interfaces.js';
 
 beforeEach(() => vi.stubGlobal('document', { hidden: false, addEventListener() {}, removeEventListener() {} }));
 afterEach(() => vi.unstubAllGlobals());
@@ -166,24 +163,12 @@ it.each((['paused', 'not live', 'seek', 'history'] as const).flatMap(state => ms
 });
 
 it.each(['video', 'audio'] as const)('declines CMAF %s beside LOC, on request and automatically', async mseRole => {
-  const seekToLiveEdge = vi.fn(() => true);
-  const source: MediaSourceLike = { initialize: () => true, appendChunk() {}, endOfStream() {}, reset() {}, destroy() {},
-    mediaElement: {}, onFirstFrame: null, onError: null, onStall: null, getTimestampOffset: () => 0, setTimestampOffset() {}, seekToLiveEdge };
-  const f = await liveLocFixture({ logLevel: 'none', createMediaSource: () => source, createCmafAssembler: callbacks => new CmafAssembler(callbacks),
-    catalog: { tracks: mseRole === 'video' ? [
-      { name: 'v', role: 'video', packaging: 'cmaf', isLive: true, codec: 'avc1.64001f',
-        initData: Buffer.from(buildInit({ trackId: 1, timescale: 48000, handler: 'vide' })).toString('base64') },
-      { name: 'a', role: 'audio', packaging: 'loc', isLive: true, codec: 'opus', samplerate: 48000, channelConfig: '2' },
-    ] : [
-      { name: 'v', role: 'video', packaging: 'loc', isLive: true, codec: 'avc1.4D4028' },
-      { name: 'a', role: 'audio', packaging: 'cmaf', isLive: true, codec: 'mp4a.40.2', samplerate: 48000, channelConfig: '2',
-        initData: Buffer.from(buildInit({ trackId: 1, timescale: 48000, handler: 'soun' })).toString('base64') },
-    ] } });
+  const { source, seekToLiveEdge, config, loc } = mixedOutput(mseRole);
+  const f = await liveLocFixture(config);
   const jumps: PlayerRecoveryAction[] = [];
   f.player.on('recovery_action', event => { jumps.push(event.action); });
   try {
     f.player.play(); source.onFirstFrame?.(); f.tick(200);
-    const loc = mseRole === 'video' ? 'a' : 'v';
     await f.send(loc, 0n); f.tick(1); await f.send(loc, 1n, 0n, 6_000_000n); f.tick(100);
     expect(jumps).toEqual([]);
     expect(f.player.jumpToLive()).toBe(false); expect(seekToLiveEdge).not.toHaveBeenCalled();

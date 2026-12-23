@@ -1,7 +1,7 @@
 /** Resume policy over the real transport with an observable media source. */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { fixture, landAudioVideoHistory, landHistory, locations, mseShapeNames, mseShapes } from '../test-support/seek-live-mse.js';
-import { cmafOnly, cmafShapeNames, liveLocFixture, locShapes } from '../test-support/live-loc.js';
+import { cmafOnly, cmafShapeNames, liveLocFixture, locShapes, mixedOutput } from '../test-support/live-loc.js';
 import { locSeekFixture } from '../test-support/loc-seek.js';
 import { flush } from '../../webtransport/src/testkit/loopback.js';
 import { encodeLocHeaders, locWireProfileForDraft } from '@openmoq/loc';
@@ -60,6 +60,35 @@ it.each(Object.entries(locShapes))('re-anchors live LOC %s on the first object a
     for (const name of tracks) await f.send(name, 1n);
     f.tick(1);
     expect(sync().hasReference).toBe(true); expect(f.errors).toEqual([]);
+  } finally { await f.close(); }
+});
+
+it.each(['video', 'audio'] as const)('resumes mixed CMAF %s and LOC at live after a pause', async mseRole => {
+  const { source, setLiveResumePending, config, loc } = mixedOutput(mseRole);
+  const f = await liveLocFixture(config);
+  const sync = () => (f.player as unknown as { syncController: SyncController }).syncController;
+  try {
+    f.player.play(); source.onFirstFrame?.();
+    await f.send(loc, 0n); f.tick(1);
+    expect(sync().hasReference).toBe(true);
+    f.player.pause(); f.player.play();
+    expect(setLiveResumePending).toHaveBeenCalledExactlyOnceWith(true);
+    expect(sync().hasReference).toBe(false);
+    await flush(128); await f.send(loc, 1n); f.tick(1);
+    expect(sync().hasReference).toBe(true); expect(f.errors).toEqual([]);
+  } finally { await f.close(); }
+});
+
+it.each((['not live', 'only CMAF live', 'caller range'] as const).flatMap(kind => (['video', 'audio'] as const).map(mseRole => ({ kind, mseRole }))))(
+  'leaves the media source of mixed CMAF $mseRole and LOC alone when $kind', async ({ kind, mseRole }) => {
+  const { source, setLiveResumePending, config } = mixedOutput(mseRole, kind === 'not live' ? [] : kind === 'only CMAF live' ? [mseRole] : undefined);
+  const f = await liveLocFixture({ ...config,
+    ...(kind === 'caller range' ? { subscriptionFilter: { type: 'AbsoluteStart' as const, startGroup: 0, startObject: 0 } } : {}) });
+  try {
+    f.player.play(); source.onFirstFrame?.();
+    f.player.pause(); f.player.play();
+    expect(f.player.state).toBe('playing');
+    expect(setLiveResumePending).not.toHaveBeenCalled(); expect(f.errors).toEqual([]);
   } finally { await f.close(); }
 });
 
