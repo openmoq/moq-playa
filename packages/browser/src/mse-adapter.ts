@@ -919,7 +919,7 @@ export class MseMediaSource implements MediaSourceLike {
    *  range's tail grows under live append and must not restart the wait). */
   private gapCandidate: {
     curEnd: number; nextStart: number; armedAtMs: number; kind: 'combined' | 'video';
-    wideWarned: boolean; spent: boolean;
+    entered: boolean; wideWarned: boolean; spent: boolean;
     floors: ReadonlyMap<string, bigint>;
   } | null = null;
   /** Own last-observed playhead — never reads or writes wedgeLastTime. */
@@ -1002,6 +1002,8 @@ export class MseMediaSource implements MediaSourceLike {
   private submitSeq = 0;
   private switchRecovery: SwitchRecoveryState | null = null;
   private recoverableGapError: Error | null = null;
+  /** The landing failure whose recovery is a wide move past fragments, while it is offered. */
+  private wideRelandError: Error | null = null;
   /** Generation of the current SourceBuffer set; bumped on reset/destroy. */
   private bufferGen = 0;
   /** Ownership lasts through updateend, including the updating=false interval. */
@@ -3585,6 +3587,10 @@ export class MseMediaSource implements MediaSourceLike {
   tryRecoverBufferedGap(error: Error): boolean {
     if (error !== this.recoverableGapError || this.recoverableGapError === null) return false;
     this.recoverableGapError = null; // One synchronous attempt for this exact escalation.
+    if (error === this.wideRelandError) {
+      this.wideRelandError = null;
+      return this.relandPastFragment(performance.now(), true) === true;
+    }
     return this.checkGapJump(performance.now(), true) === true;
   }
 
@@ -3630,7 +3636,7 @@ export class MseMediaSource implements MediaSourceLike {
    * the replacement rendition's media can arrive while that landing waits, but
    * the hole up to it is wider than any jump the landing watch leaves time for.
    */
-  private relandPastFragment(nowMs: number): boolean {
+  private relandPastFragment(nowMs: number, permitted = false): boolean | 'wide' {
     const landing = this.gapLanding;
     if (landing === null || landing.relanded || this.destroyed || !this.playbackIntent) return false;
     if (this.seekResource && !this.seekResource.released) return false;
@@ -3654,6 +3660,8 @@ export class MseMediaSource implements MediaSourceLike {
       if (!onFragment || target === null) return false;
       const to = target + 0.01, duration = v.duration;
       if (!(duration === Infinity || Number.isFinite(duration) && to < duration)) return false;
+      // A move wider than the jump bound is the player's to permit, as for any wide hole.
+      if (!permitted && target - ct > MseMediaSource.GAP_JUMP_MAX_HOLE_SEC + 1e-9) return 'wide';
       const info: GapJumpInfo = { from: ct, to, holeSec: target - ct, waitedMs: nowMs - landing.jumpedAtMs, bufferedRanges: fmtRanges(ranges) };
       // Commit, seek, then publish, as a jump does.
       const moved = { to, jumpedAtMs: nowMs, waitingAtMs: null, spent: false, relanded: true,
@@ -3751,18 +3759,24 @@ export class MseMediaSource implements MediaSourceLike {
     if (this.gapLanding !== null && !this.gapLanding.spent) {
       if (this.video.currentTime > this.gapLanding.to + MseMediaSource.GAP_MOVE_TOLERANCE_SEC) {
         this.gapLanding = null;                                        // landed successfully
-      } else if (nowMs - this.gapLanding.jumpedAtMs >= MseMediaSource.GAP_WIDE_HOLE_FATAL_MS
-          && !this.relandPastFragment(nowMs)) {
-        this.gapLanding.spent = true;                                  // committed BEFORE publish
-        const err = new Error(
-          `[MSE] gap-jump landing failed: no playback progress past `
-          + `t=${this.gapLanding.to.toFixed(2)}s since the jump — MediaSource rebuild required`,
-        );
-        err.name = 'MediaGapUnrecoverableError';
-        try {
-          this.onError?.(err);
-        } catch {
-          // Listener bugs must not corrupt adapter state.
+      } else if (nowMs - this.gapLanding.jumpedAtMs >= MseMediaSource.GAP_WIDE_HOLE_FATAL_MS) {
+        const reland = this.relandPastFragment(nowMs);
+        if (reland !== true && this.gapLanding !== null && !this.gapLanding.spent) {
+          this.gapLanding.spent = true;                                // committed BEFORE publish
+          const err = new Error(
+            `[MSE] gap-jump landing failed: no playback progress past `
+            + `t=${this.gapLanding.to.toFixed(2)}s since the jump — MediaSource rebuild required`,
+          );
+          err.name = 'MediaGapUnrecoverableError';
+          // A wide move past the fragments is offered to the player.
+          if (reland === 'wide') { this.recoverableGapError = err; this.wideRelandError = err; }
+          try {
+            this.onError?.(err);
+          } catch {
+            // Listener bugs must not corrupt adapter state.
+          } finally {
+            if (this.wideRelandError === err) { this.recoverableGapError = null; this.wideRelandError = null; }
+          }
         }
       }
     }
@@ -3954,18 +3968,25 @@ export class MseMediaSource implements MediaSourceLike {
     // A landing range too short to play only strands the playhead again, and a
     // landing that cannot progress ends in a fatal. Aim past it, at the first
     // later range both tracks play from; the hole's width includes the skip.
-    const pastShort = (start: number, end: number): [number, number] => {
+    // Without a live edge no player can permit a wide jump, so a skip there
+    // must not widen a hole the adapter could jump past the bound: it keeps
+    // the nearer landing, and the landing watch moves on from it.
+    const bound = MseMediaSource.GAP_JUMP_MAX_HOLE_SEC + 1e-9;
+    const pastShort = (from: number, start: number, end: number): [number, number] => {
       if (end - start >= MseMediaSource.GAP_EDGE_WINDOW_SEC) return [start, end];
       try {
         const ranges = v.buffered;
         for (let i = 0; i < ranges.length; i++) {
           const s = ranges.start(i), e = ranges.end(i);
-          if (s >= end && e - s >= MseMediaSource.GAP_EDGE_WINDOW_SEC && this.buffersPlayFrom(s)) return [s, e];
+          if (s >= end && e - s >= MseMediaSource.GAP_EDGE_WINDOW_SEC && this.buffersPlayFrom(s)) {
+            if (v.duration !== Infinity && start - from <= bound && s - from > bound) break;
+            return [s, e];
+          }
         }
       } catch { /* Unreadable ranges keep the nearer landing. */ }
       return [start, end];
     };
-    if (kind === 'combined' && nextStart !== null && nextEnd !== null) [nextStart, nextEnd] = pastShort(nextStart, nextEnd);
+    if (kind === 'combined' && curEnd !== null && nextStart !== null && nextEnd !== null) [nextStart, nextEnd] = pastShort(curEnd, nextStart, nextEnd);
     const holeSec = curEnd !== null && nextStart !== null ? nextStart - curEnd : 0;
     const atHole = curEnd !== null && nextStart !== null
       && (kind === 'video' || curEnd - ct < MseMediaSource.GAP_EDGE_WINDOW_SEC)
@@ -3985,15 +4006,28 @@ export class MseMediaSource implements MediaSourceLike {
     }
 
     // Candidate identity: {curEnd, nextStart} only — a growing next-range
-    // tail must not restart the wait; any real drift must.
+    // tail must not restart the wait; any real drift must. A playhead stopped
+    // inside a hole owns its deadline: media arriving beyond the old landing,
+    // which moves only the chosen landing ahead (a newer live edge), must not
+    // restart the wait. A changed old landing range is drift.
     const c = this.gapCandidate;
-    if (c === null || c.kind !== kind || Math.abs(c.curEnd - curEnd!) > tol || Math.abs(c.nextStart - nextStart!) > tol) {
+    const landingAdvanced = (prior: number) => {
+      if (nextStart! <= prior + tol) return false;
+      try {
+        const ranges = v.buffered;
+        for (let i = 0; i < ranges.length; i++) if (Math.abs(ranges.start(i) - prior) <= tol) return true;
+      } catch { /* Unreadable ranges are drift. */ }
+      return false;
+    };
+    if (c === null || c.kind !== kind || Math.abs(c.curEnd - curEnd!) > tol
+        || (Math.abs(c.nextStart - nextStart!) > tol && !(entered && c.entered && landingAdvanced(c.nextStart)))) {
       this.gapCandidate = {
-        curEnd: curEnd!, nextStart: nextStart!, armedAtMs: nowMs, kind,
+        curEnd: curEnd!, nextStart: nextStart!, armedAtMs: nowMs, kind, entered,
         wideWarned: false, spent: false, floors: new Map(this.committedGroupFloor),
       };
       return;
     }
+    c.nextStart = nextStart!; c.entered = entered;
     if (c.spent && !recovery) return;
 
     // After a frameless carry past an earlier narrow hole, a stop at this
@@ -4004,7 +4038,7 @@ export class MseMediaSource implements MediaSourceLike {
       ? Math.min(this.gapJumpMs, MseMediaSource.WEDGE_ADVANCING_FROZEN_MS) : this.gapJumpMs;
     // Wide means the adapter cannot skip the hole on its own authority.
     // Guard only against subtraction noise, never widen the bound by the identity tolerance.
-    const exceedsBound = holeSec > MseMediaSource.GAP_JUMP_MAX_HOLE_SEC + 1e-9;
+    const exceedsBound = holeSec > bound;
     const wide = entered || exceedsBound;
     const covered = (landing: number) => [this.videoBuffer, ...(this.audioBuffer ? [this.audioBuffer] : [])].every(buffer =>
       this.nativeRanges(buffer)?.some(([start, end]) => start <= landing && landing < end));
@@ -4103,7 +4137,7 @@ export class MseMediaSource implements MediaSourceLike {
       // Native getters may re-enter. Re-read coverage after reporting ranges,
       // then validate ownership and intent before committing.
       const read = stranded ? readStrandedGap() : entered ? readEnteredGap() : readCrossedGap();
-      const pushed = read && pastShort(read.start, read.tail);
+      const pushed = read && pastShort(read.end, read.start, read.tail);
       const fresh = read && pushed && { end: read.end, start: pushed[0], tail: pushed[1] };
       let nativeCurrent = false;
       try {
@@ -4139,7 +4173,9 @@ export class MseMediaSource implements MediaSourceLike {
 
     // Range and native work reads may re-enter. Check ownership after both.
     if (!crossed && !entered) {
-      const pendingWork = this.hasPendingNativeWork();
+      // The same test as entry: an append only waiting in the reorder wait
+      // after a detected stall does not hold the jump.
+      const pendingWork = this.gapRecoveryHeldByNativeWork();
       if (this.destroyed || generation !== this.bufferGen || !this.playTriggered
           || !this.playbackIntent || this.gapCandidate !== c || v.paused || v.error !== null
           || v.currentTime !== ct || (v.seeking && !this.isPendingGapSeek())) {
