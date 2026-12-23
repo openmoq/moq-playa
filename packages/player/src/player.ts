@@ -2397,6 +2397,18 @@ export class MoqtPlayer {
   }
 
   /**
+   * The catalog is small and gates selection, switching and recovery, so by
+   * default it is one step more urgent than both media priorities, clamped at 0.
+   * @see draft-ietf-moq-transport-16 §9.2.2.3 (SUBSCRIBER_PRIORITY)
+   */
+  private catalogSubscriberPriority(): number {
+    if (this.config.catalogSubscriberPriority !== undefined) return this.config.catalogSubscriberPriority;
+    const base = this.config.subscriberPriority ?? DEFAULT_SUBSCRIBER_PRIORITY;
+    const audio = this.config.audioSubscriberPriority ?? Math.max(0, base - 2);
+    return Math.max(0, Math.min(base, audio) - 1);
+  }
+
+  /**
    * Subscriber priority for a media subscription. Audio goes ahead of video by
    * default, clamped at priority 0. This is a scheduling preference. Video keeps
    * whatever the configured parameters say (or none: the relay's default).
@@ -9909,6 +9921,8 @@ export class MoqtPlayer {
     const gen = this.bootstrapGeneration;
     return {
       subscriptionFilter: { type: 'LargestObject' as const },
+      // A fill without its own priority takes the subscription's (draft 22 §3.4).
+      subscriberPriority: varint(BigInt(this.catalogSubscriberPriority())),
       ...(this.usesCatalogFill(conn) ? { fill: CATALOG_FILL } : {}),
       onRequestId: (id: bigint) => {
         if (gen !== this.bootstrapGeneration) return;
@@ -9979,6 +9993,7 @@ export class MoqtPlayer {
               joiningFetchType: 'relative',
               joiningRequestId: slots.catalogRequestId,
               joiningStart: 0n,
+              subscriberPriority: varint(BigInt(this.catalogSubscriberPriority())),
               groupOrder: varint(0x1n), // ascending — explicit on every bootstrap fetch
               onRequestId: (id: bigint) => {
                 if (!live() || pendingAttempt !== attempt) throw new Error('catalog fetch attempt retired');
@@ -10478,6 +10493,7 @@ export class MoqtPlayer {
               joiningFetchType: 'relative',
               joiningRequestId: subReqId,
               joiningStart: 0n,
+              subscriberPriority: varint(BigInt(this.catalogSubscriberPriority())),
               groupOrder: varint(0x1n),
               onRequestId: (id: bigint) => {
                 if (!live() || pendingAttempt !== attempt) throw new Error('catalog fetch attempt retired');

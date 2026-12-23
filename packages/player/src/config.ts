@@ -309,6 +309,18 @@ export interface PlaybackTuningConfig {
   readonly audioSubscriberPriority?: number;
 
   /**
+   * Subscriber priority for the catalog subscription and its Joining FETCH
+   * (0 = highest, 255 = lowest). Default: one step more urgent than both
+   * `subscriberPriority` and `audioSubscriberPriority`, clamped at 0 (125 when
+   * both are unset). The catalog is small, and selection, switching and
+   * recovery wait on it, so it should not queue behind media on a congested
+   * link. Not applied in `catalogBootstrap: 'subscribe'` mode, which keeps its
+   * wire options unchanged, or to standalone catalog FETCHes.
+   * @see draft-ietf-moq-transport-16 §9.2.2.3 (SUBSCRIBER_PRIORITY)
+   */
+  readonly catalogSubscriberPriority?: number;
+
+  /**
    * Group ordering: 'ascending' (0x1) or 'descending' (0x2).
    * Default: omitted (publisher's preference from the Track is used).
    * @see draft-ietf-moq-transport-16 §9.2.2.4 (GROUP_ORDER)
@@ -1011,6 +1023,10 @@ export function validateConfig(config: MoqtPlayerConfig): void {
   if (config.audioSubscriberPriority !== undefined && (!Number.isInteger(config.audioSubscriberPriority)
       || config.audioSubscriberPriority < 0 || config.audioSubscriberPriority > 255)) {
     throw new RangeError(`audioSubscriberPriority must be 0–255, got ${config.audioSubscriberPriority}`);
+  }
+  if (config.catalogSubscriberPriority !== undefined && (!Number.isInteger(config.catalogSubscriberPriority)
+      || config.catalogSubscriberPriority < 0 || config.catalogSubscriberPriority > 255)) {
+    throw new RangeError(`catalogSubscriberPriority must be 0–255, got ${config.catalogSubscriberPriority}`);
   }
   // subscriberPriority: 0–255 (§9.2.2.3)
   if (config.subscriberPriority !== undefined) {
