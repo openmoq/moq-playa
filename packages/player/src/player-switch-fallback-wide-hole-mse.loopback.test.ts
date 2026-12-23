@@ -896,6 +896,40 @@ describe.each([18, 22] as const)('accepted automatic live target across timeout,
       expect(f.requests.filter(request => request.name === 'nextVideo')).toHaveLength(1);
     } finally { await f.destroy(); }
   });
+
+  // A live publisher may send a new catalog object with every group. One that
+  // arrives between the switch request and the deadline and repeats the
+  // target's declaration must not cost the target; one that changes it does.
+  it.each([
+    ['repeats the target declaration', false, true],
+    ['changes the target declaration (CONTROL)', true, false],
+  ] as const)('across the first deadline with thin video, a catalog refresh that %s', async (_label, change, kept) => {
+    const f = await fixture(draft, { controlledClock: true, warmDownshift: true });
+    try {
+      await playOldPartial(f);
+      f.pub.setMode('refuse');
+      await f.pub.publishGroup('nextVideo', 3n);
+      await f.pub.publishGroup('nextVideo', 4n);
+      f.player.setAutoQuality(true);
+      const ahead = vi.spyOn(f.adapter, 'getBufferAheadUs').mockReturnValue(0);
+      await f.player.selectVideoTrack('nextVideo', 'bandwidth', 'downshift');
+      await settle();
+      const target = await f.pub.accept('nextVideo');
+      if (draft === 22) await f.pub.answerFill('nextVideo');
+      const state = f.player as unknown as { _catalogState: CatalogState; adoptUpdatedCatalog(state: CatalogState): void };
+      const refreshed = structuredClone(state._catalogState);
+      if (change) (refreshed.tracks.find(track => track.name === 'nextVideo') as { keyframeSpacing?: number }).keyframeSpacing = 4_000;
+      state.adoptUpdatedCatalog(refreshed);
+      await settle();
+      expect(state._catalogState).toBe(refreshed);
+      ahead.mockReturnValue(8_000);
+      await f.advance(3_001);
+      expect(f.unsubscribed.filter(entry => entry.id === target.id), 'target retirements at the first deadline').toHaveLength(kept ? 0 : 1);
+      expect(f.events.filter(event => event.startsWith('quality_switch_failed'))).toEqual([]);
+      expect(f.errors).toEqual([]);
+      expect(f.requests.filter(request => request.name === 'nextVideo')).toHaveLength(1);
+    } finally { await f.destroy(); }
+  });
 });
 
 
@@ -1119,7 +1153,12 @@ describe.each([16, 18, 22] as const)('live downshift adoption, draft %s', draft 
     vi.spyOn(f.player, 'selectVideoTrack').mockImplementation((...args) => {
       if (!replaced) {
         replaced = true;
-        state.adoptUpdatedCatalog(structuredClone(state._catalogState));
+        // A declaration change for the held target: a refresh that only
+        // repeats the catalog keeps it (below).
+        const next = structuredClone(state._catalogState);
+        const declared = next.tracks.find(track => track.name === 'nextVideo')!;
+        (declared as { keyframeSpacing?: number }).keyframeSpacing = 4_000;
+        state.adoptUpdatedCatalog(next);
       }
       return select(...args);
     });

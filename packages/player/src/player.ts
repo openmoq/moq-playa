@@ -2866,6 +2866,7 @@ export class MoqtPlayer {
     const bridges = (changed || running) && connection ? this.seekBridgesFor(connection) : [];
     this.refusedVideoTargets.clear();
     this._catalogState = state;
+    if (!changed && !running && previous) this.carrySwitchCatalog(previous, state, replaced);
     const currentCatalog = () => !this._destroyed && this.connection === connection && this._catalogState === state;
     for (const attempt of mse) {
       this.retireMseSeek(attempt);
@@ -2915,6 +2916,27 @@ export class MoqtPlayer {
       });
     }
     this.refreshMediaSelection();
+  }
+
+  /**
+   * A live publisher may send a new catalog object with every group. When the
+   * update leaves the switch target's declaration as it was, a pending or held
+   * switch stays valid under the new object; one that replaced it is refused at
+   * adoption.
+   */
+  private carrySwitchCatalog(previous: CatalogState, state: CatalogState, replaced: ReadonlySet<string>): void {
+    if (previous.msfDraft !== state.msfDraft) return;
+    for (const sw of [this.pendingVideoSwitch, this.warmVideoSwitch]) {
+      if (!sw || sw.catalog !== previous) continue;
+      const key = this.initKey(sw.targetTrack);
+      const before = previous.tracks.find(track => this.initKey(track) === key);
+      const after = state.tracks.find(track => this.initKey(track) === key);
+      if (!before || !after || replaced.has(key) || !this.catalogTrackAllowed(after, state)
+          || (['codec', 'packaging', 'initData', 'initRef', 'initTrack', 'role', 'altGroup', 'renderGroup', 'keyframeSpacing', 'samplerate', 'channelConfig'] as const)
+            .some(field => before[field] !== after[field])
+          || this.resolveInlineInitData(before, previous) !== this.resolveInlineInitData(after, state)) continue;
+      sw.catalog = state;
+    }
   }
 
   /** Remove the old presentation before adding a new one, retaining the session and user intent. */
