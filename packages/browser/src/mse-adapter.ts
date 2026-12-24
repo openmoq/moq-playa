@@ -1555,7 +1555,9 @@ export class MseMediaSource implements MediaSourceLike {
       entry: { codec: string; initData: Uint8Array },
     ): Error | null => {
       const mimeType = `${mediaType}/mp4; codecs="${entry.codec}"`;
-      const MS = (globalThis as { MediaSource?: { isTypeSupported?: (m: string) => boolean } }).MediaSource;
+      // On an iPhone the attached ManagedMediaSource may be the only codec probe.
+      const MS = typeof globalThis.MediaSource?.isTypeSupported === 'function'
+        ? globalThis.MediaSource : this.mediaSourceConstructor;
       if (typeof MS?.isTypeSupported === 'function' && !MS.isTypeSupported(mimeType)) {
         const err = new Error(`Codec not supported by this UA: ${mimeType}`);
         err.name = 'CodecUnsupportedError';

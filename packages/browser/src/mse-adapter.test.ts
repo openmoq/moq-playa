@@ -22,6 +22,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { format } from 'node:util';
 import { MseMediaSource } from './mse-adapter.js';
 import { MoqtPlayer } from '../../player/src/player.js';
+import { composeSelection } from '../../player/src/selection-composition.js';
+import { QualityController } from '../../player/src/quality-controller.js';
 import { varint } from '@openmoq/transport';
 import { MoqtConnection } from '@openmoq/webtransport';
 import { createLoopback, flush as flushWire } from '../../webtransport/src/testkit/loopback.js';
@@ -2160,6 +2162,72 @@ describe('MseMediaSource — MediaSource implementation selection', () => {
         return { managed, standard };
     }
     const makeVideo = () => new MockVideoElement() as unknown as HTMLVideoElement;
+
+    it('reports the rejected codec for the selected language before allocating either buffer', () => {
+        const managed = new MockMediaSource();
+        vi.stubGlobal('MediaSource', undefined);
+        vi.stubGlobal('ManagedMediaSource', class {
+            constructor() { return managed; }
+            static isTypeSupported(mime: string) { return !mime.includes('opus'); }
+        });
+        const selected = composeSelection({
+            version: 1,
+            tracks: [
+                { name: 'video', role: 'video', codec: 'avc1.4d401e', packaging: 'cmaf', isLive: true },
+                { name: 'nl', role: 'audio', codec: 'opus', lang: 'nl', altGroup: 2, packaging: 'cmaf', isLive: true },
+                { name: 'en', role: 'audio', codec: 'mp4a.40.2', lang: 'en', altGroup: 2, packaging: 'cmaf', isLive: true },
+            ],
+        }, { catalogNamespace: 'live/test', controller: new QualityController(), audioConstraints: { lang: 'nl' } });
+        if (!selected.ok || selected.video.state !== 'selected' || selected.audio.state !== 'selected') {
+            throw new Error('Expected the declared Dutch track and video');
+        }
+        const adapter = new MseMediaSource(makeVideo());
+        const errors: Error[] = [];
+        adapter.onError = error => errors.push(error);
+        try {
+            expect(adapter.initialize({
+                video: { codec: selected.video.track.track.codec!, initData: makeInit(1, 100) },
+                audio: { codec: selected.audio.track.track.codec!, initData: makeInit(2, 100) },
+            })).toBe(false);
+            expect(errors.map(error => error.name)).toEqual(['CodecUnsupportedError']);
+            expect(errors[0]!.message).toContain('opus');
+            managed.open();
+            expect(managed.addSourceBufferCalls).toHaveLength(0);
+        } finally {
+            adapter.destroy();
+        }
+    });
+
+    it('checks both codecs on a managed-only iPhone before creating any buffers', () => {
+        const managed = new MockMediaSource();
+        const calls: string[] = [];
+        class Managed {
+            constructor() { return managed; }
+            static isTypeSupported(mime: string) {
+                expect(this).toBe(Managed);
+                calls.push(mime);
+                return !mime.includes('opus');
+            }
+        }
+        vi.stubGlobal('MediaSource', undefined);
+        vi.stubGlobal('ManagedMediaSource', Managed);
+        const adapter = new MseMediaSource(makeVideo());
+        const errors: Error[] = [];
+        adapter.onError = error => errors.push(error);
+        const video = { codec: 'av01.0.08M.10', initData: makeInit(1, 100) };
+        try {
+            expect(adapter.initialize({ video, audio: { codec: 'opus', initData: makeInit(2, 100) } })).toBe(false);
+            expect(calls).toEqual(['video/mp4; codecs="av01.0.08M.10"', 'audio/mp4; codecs="opus"']);
+            expect(errors.map(error => error.name)).toEqual(['CodecUnsupportedError']);
+            managed.open();
+            expect(managed.addSourceBufferCalls).toHaveLength(0);
+            expect(adapter.initialize({ video, audio: { codec: 'mp4a.40.2', initData: makeInit(2, 100) } })).toBe(true);
+            expect(calls).toContain('audio/mp4; codecs="mp4a.40.2"');
+            expect(managed.addSourceBufferCalls).toHaveLength(2);
+        } finally {
+            adapter.destroy();
+        }
+    });
 
     it('auto prefers ManagedMediaSource when both exist (srcObject attachment)', () => {
         const { managed } = stubBoth();
