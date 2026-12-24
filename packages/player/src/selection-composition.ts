@@ -18,7 +18,7 @@ import type { CatalogNamespaceContext, CatalogState, CatalogTrack, TrackConstrai
 import { selectTrack } from '@openmoq/msf';
 import { setQualityCatalog, type QualityController } from './quality-controller.js';
 import { preferredLanguage } from './language-preference.js';
-import { preferPlayable } from './mse-codec.js';
+import { eligibleAudio } from './mse-codec.js';
 import {
   buildCatalogSelection,
   resolveSelection,
@@ -214,8 +214,7 @@ export function composeResolvedSelection(
   // A language preference becomes a pin below. Apply it only to playable candidates.
   const audioTracks = audioCandidates.map(member => member.track);
   const preferredAudio = wantAudio && audioPin === undefined && options.audioLanguages !== undefined
-    ? preferredLanguage(preferPlayable(audioTracks, 'audio').filter(track => options.audioConstraints === undefined
-      || selectTrack([track], options.audioConstraints) !== undefined), options.audioLanguages)
+    ? preferredLanguage(eligibleAudio(audioTracks, options.audioConstraints), options.audioLanguages)
     : undefined;
 
   // ── Adopt ────────────────────────────────────────────────────────────

@@ -135,4 +135,80 @@ describe('CMAF codec selection', () => {
     expect(selected.audio?.name).toBe('unknown');
     expect(probe).not.toHaveBeenCalled();
   });
+
+  it('distinguishes an unsupported Dutch track from a missing language', () => {
+    managedOnly();
+    for (const extra of [{}, { audioLanguages: ['en', 'nl'] }]) {
+      const result = composeSelection(program, {
+        ...options, ...extra, controller: new QualityController(), audioConstraints: { lang: 'nl' },
+      });
+      if (!result.ok) throw new Error(result.reason);
+      // Keep the exact match so the adapter can report CodecUnsupportedError.
+      expect(result.audio.state === 'selected' && result.audio.track.id.name).toBe('opus');
+    }
+    const absent = composeSelection(program, {
+      ...options, controller: new QualityController(), audioConstraints: { lang: 'de' },
+    });
+    expect(absent.ok && absent.audio.state).toBe('unsatisfied');
+  });
+
+  it('applies exact audio constraints before checking for playable alternatives', () => {
+    managedOnly();
+    const nl = { ...aac, name: 'aac-nl', lang: 'nl', bitrate: 64_000 };
+    const result = composeSelection(catalog([avc, { ...opus, bitrate: 128_000 }, aac, nl]), {
+      ...options, controller: new QualityController(), audioConstraints: { lang: 'nl' },
+      audioLanguages: ['en'],
+    });
+    expect(result.ok && result.audio.state === 'selected' && result.audio.track.id.name).toBe('aac-nl');
+  });
+
+  it('falls back within the selected video group for a rejected startup codec', () => {
+    managedOnly();
+    const controller = new QualityController();
+    const result = composeSelection(program, {
+      ...options, controller, videoConstraints: { codec: av1.codec! },
+    });
+    expect(result.ok && result.video.state === 'selected' && result.video.track.id.name).toBe('avc');
+    expect(controller.alternatives.map(t => t.name)).toEqual(['avc']);
+  });
+
+  it('keeps the original view, other limits and genuinely absent codecs binding', () => {
+    managedOnly();
+    const select = (tracks: CatalogTrack[], codec: string) => composeSelection(catalog(tracks), {
+      ...options, controller: new QualityController(), videoConstraints: { codec, maxWidth: 640 },
+    });
+    const bounded = select([{ ...av1, width: 640 }, { ...avc, width: 1920 }], av1.codec!);
+    expect(bounded.ok && bounded.video.state).toBe('unsatisfied');
+    const missing = select([avc], av1.codec!);
+    expect(missing.ok && missing.video.state).toBe('unsatisfied');
+    const otherView = select([av1, { ...avc, altGroup: 3 }], av1.codec!);
+    expect(otherView.ok && otherView.video.state === 'selected' && otherView.video.track.id.name).toBe('av1');
+  });
+
+  it('uses the same rules in the legacy selection path', () => {
+    managedOnly();
+    const result = new QualityController().selectInitialTracks(program, {
+      audioConstraints: { lang: 'nl' }, videoConstraints: { codec: av1.codec! },
+    });
+    expect(result.audio?.name).toBe('opus');
+    expect(result.video?.name).toBe('avc');
+  });
+
+  it('allows a different language by default when only its audio codec works', () => {
+    managedOnly();
+    const result = composeSelection(program, { ...options, controller: new QualityController() });
+    expect(result.ok && result.audio.state === 'selected' && result.audio.track.id.name).toBe('aac');
+  });
+
+  it('uses the normal automatic starting level when only the startup codec was requested', () => {
+    managedOnly();
+    const tracks = [av1, ...[300_000, 600_000, 1_200_000].map(bitrate => ({
+      ...avc, name: String(bitrate), bitrate,
+    }))];
+    const start = (codec?: string) => new QualityController().selectInitialTracks(
+      catalog(tracks), codec ? { videoConstraints: { codec } } : {},
+    ).video?.name;
+    expect(start(av1.codec!)).toBe('600000');
+    expect(start(av1.codec!)).toBe(start());
+  });
 });

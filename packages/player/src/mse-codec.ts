@@ -1,4 +1,4 @@
-import type { CatalogTrack } from '@openmoq/msf';
+import { selectTrack, type CatalogTrack, type TrackConstraints } from '@openmoq/msf';
 
 type MediaKind = 'video' | 'audio';
 type CodecProbe = { isTypeSupported?: (mime: string) => boolean };
@@ -25,4 +25,13 @@ export function preferPlayable(
 ): CatalogTrack[] {
   const playable = tracks.filter(t => t === pin || canPlayCmaf(t, kind));
   return playable.length ? playable : [...tracks];
+}
+
+/** A playable track outside the requested audio set cannot replace an exact match.
+ * Keep rejected matches for the adapter when none of them can be played. */
+export function eligibleAudio(tracks: readonly CatalogTrack[], constraints?: TrackConstraints): CatalogTrack[] {
+  const matches = constraints
+    ? tracks.filter(track => selectTrack([track], constraints) !== undefined)
+    : tracks;
+  return preferPlayable(matches, 'audio');
 }

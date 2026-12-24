@@ -17,7 +17,7 @@
 import type { CatalogTrack, CatalogState, TrackConstraints } from '@openmoq/msf';
 import { selectVideoAltGroup, selectTrack, isTrackPackagingSupported } from '@openmoq/msf';
 import type { ClockSource } from '@openmoq/playback';
-import { preferPlayable } from './mse-codec.js';
+import { eligibleAudio, preferPlayable } from './mse-codec.js';
 
 // Internal catalog context; deliberately absent from the package exports.
 const restrictedSpacing = new WeakSet<QualityController>();
@@ -120,7 +120,7 @@ export class QualityController {
 
     // Split tracks by role
     const videoTracks = usable.filter(t => t.role === 'video');
-    const audioTracks = preferPlayable(usable.filter(t => t.role === 'audio'), 'audio');
+    const audioTracks = eligibleAudio(usable.filter(t => t.role === 'audio'), constraints?.audioConstraints);
 
     // Build video alternatives from altGroup, then prepare them exactly as the
     // composed path does — one definition of cap and quality order.
@@ -214,7 +214,15 @@ export class QualityController {
       // (conference WiFi, cellular) — the player stalls before the
       // recovery controller can downshift. Middle is safe: one
       // downshift reaches low quality, one upshift reaches high.
-      video = videoConstraints ? selectTrack(alts, videoConstraints) : alts[Math.floor(alts.length / 2)];
+      const middle = alts[Math.floor(alts.length / 2)];
+      video = videoConstraints ? selectTrack(alts, videoConstraints) : middle;
+      // Relax only the startup codec, and only if the browser excluded all
+      // matching members. An absent request stays unsatisfied. The view and
+      // resolution cap already bound the ladder and every other limit stays.
+      if (!video && videoConstraints?.codec !== undefined && selectTrack(ladder, videoConstraints)) {
+        const { codec: _codec, ...other } = videoConstraints;
+        video = Object.keys(other).length === 0 ? middle : selectTrack(alts, other);
+      }
     }
 
     if (video === undefined) {
@@ -283,7 +291,7 @@ export class QualityController {
       // than quietly becoming a default.
       audio = candidates.audioCandidates.includes(options.audioPin) ? options.audioPin : undefined;
     } else {
-      const tracks = preferPlayable(candidates.audioCandidates, 'audio');
+      const tracks = eligibleAudio(candidates.audioCandidates, options.audioConstraints);
       audio = options.audioConstraints ? selectTrack(tracks, options.audioConstraints) : tracks[0];
     }
     this._audioTrack = audio;
