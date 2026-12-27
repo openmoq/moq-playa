@@ -1,6 +1,7 @@
 import { Player } from '@openmoq/playa';
 import { createWebTransport, MseMediaSource, WebCodecsVideoDecoder } from '@openmoq/browser';
 import { MoqtConnection, type WebTransportLike } from '@openmoq/webtransport';
+import type { SyncController } from '@openmoq/playback';
 import type { PlaybackSample } from '../../../scripts/player-acceptance/assessment.mjs';
 import type { AudioObservationWindow } from '../../../scripts/player-acceptance/net-shape.mjs';
 import { observeAudio, observeCanvas } from './sinks.js';
@@ -299,6 +300,7 @@ const acceptance = {
     const actionAtMs = performance.now(); player.play();
     return { ...playbackPoint(), actionAtMs };
   },
+  mixedAhead,
   get selection() { return { levels: player.levels, currentLevel: player.currentLevel, autoQuality: player.autoQuality,
     currentAudioTrack: player.currentAudioTrack, currentAudioTrackId: player.audioTracks[player.currentAudioTrack]?.id ?? null,
     audioTracks: player.audioTracks }; },
@@ -414,6 +416,30 @@ function playbackPoint() {
     nativeDrawTimeMs: canvasObserver?.lastDrawTimeMs ?? null,
     currentProgram: player.currentProgram, currentView: player.currentView,
     currentAudioTrackId: player.audioTracks[player.currentAudioTrack]?.id ?? null };
+}
+
+/** The MoqtPlayer fields its private receivedAheadUs reads. No public API exposes how far ahead the LOC half has received. */
+interface LiveReceivedInternals {
+  livePlaybackOwner: { newest: Map<'video' | 'audio', bigint> } | null;
+  syncController: SyncController | null;
+  audioPresentationOffsetUs: bigint;
+  videoPresentationOffsetUs: bigint;
+}
+
+/** Each mixed half's distance from its newest media: MSE buffered ahead of the playhead, LOC newest received render offset. */
+function mixedAhead(locRole: 'video' | 'audio') {
+  let mseAheadMs: number | null = null;
+  for (let i = 0; i < video.buffered.length; i++) {
+    if (video.currentTime >= video.buffered.start(i) && video.currentTime <= video.buffered.end(i)) {
+      mseAheadMs = (video.buffered.end(i) - video.currentTime) * 1000;
+    }
+  }
+  const engine = (player as unknown as { engine: LiveReceivedInternals }).engine;
+  const newest = engine.livePlaybackOwner?.newest.get(locRole);
+  const offsetUs = locRole === 'audio' ? engine.audioPresentationOffsetUs : engine.videoPresentationOffsetUs;
+  const timing = newest !== undefined && engine.syncController?.hasReference
+    ? engine.syncController.computeAudioRenderTime(newest + offsetUs) : null;
+  return { mseAheadMs, locAheadMs: timing ? timing.offsetUs / 1000 : null };
 }
 
 interface MediaMapAnchors {

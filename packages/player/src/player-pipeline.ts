@@ -249,22 +249,23 @@ export function createPipelines(
   })();
 
   // ── CommandDispatcher + browser adapters ────────────────────────
-  // Only create WebCodecs adapters for LOC media types — CMAF goes through MSE.
-  const videoDecoder = !hasCmafVideo
+  // Only create WebCodecs adapters for LOC tracks — CMAF goes through MSE.
+  const locVideo = trackInfo.video !== undefined && !hasCmafVideo;
+  const locAudio = trackInfo.audio !== undefined && !hasCmafAudio;
+  const hasLoc = locVideo || locAudio;
+  const videoDecoder = locVideo
     ? preparedFrameOutput ? preparedFrameOutput.videoDecoder : config.createVideoDecoder?.() : undefined;
-  const audioDecoder = !hasCmafAudio
+  const audioDecoder = locAudio
     ? preparedFrameOutput ? preparedFrameOutput.audioDecoder : config.createAudioDecoder?.() : undefined;
-  const renderer = !hasCmafVideo
+  const renderer = locVideo
     ? preparedFrameOutput ? preparedFrameOutput.renderer : config.createRenderer?.() : undefined;
-  const audioOutput = !hasCmafAudio
+  const audioOutput = locAudio
     ? preparedFrameOutput ? preparedFrameOutput.audioOutput : config.createAudioOutput?.() : undefined;
 
   let commandDispatcher: CommandDispatcher | null = null;
 
   // Smooth the raw adaptive gap timeout into the stable cushion used for render
   // scheduling. Gap detection continues to use the raw value.
-  const hasLoc = (trackInfo.video !== undefined && !hasCmafVideo)
-    || (trackInfo.audio !== undefined && !hasCmafAudio);
   const cushionFloorUs = preparedFrameOutput ? 0 : handshakeRttMs !== undefined && handshakeRttMs < 5
     ? 50_000 : 200_000;
   // An owned historical graph already retains its independently decoded
@@ -327,7 +328,7 @@ export function createPipelines(
 
   // ── LOC video pipeline ─────────────────────────────────────────
   let videoPipeline: PlaybackPipeline | null = null;
-  if (trackInfo.video && !hasCmafVideo) {
+  if (locVideo) {
     videoPipeline = new PlaybackPipeline({
       mediaType: 'video',
       config: playbackConfig,
@@ -344,7 +345,7 @@ export function createPipelines(
 
   // ── LOC audio pipeline ─────────────────────────────────────────
   let audioPipeline: PlaybackPipeline | null = null;
-  if (trackInfo.audio && !hasCmafAudio) {
+  if (locAudio) {
     audioPipeline = new PlaybackPipeline({
       mediaType: 'audio',
       config: playbackConfig,

@@ -241,3 +241,15 @@ it('pairs facade stall and unstall on the live bridge after seek(duration)', asy
     expect(f.player.stats).toMatchObject({ stallCount: 1, totalStallDurationMs: 900 });
   } finally { clock.mockRestore(); await f.destroy(); }
 });
+
+it('jumps and resumes video-only CMAF at live with the facade\'s WebCodecs factories', async () => {
+  vi.stubGlobal('VideoDecoder', class {}); vi.stubGlobal('AudioDecoder', class {});
+  const f = await mseFixture(18, true, locations, { receiptClock: true, startPaused: false, createPlayer: facade });
+  const seekToLiveEdge = vi.fn(() => true), setLiveResumePending = vi.fn();
+  Object.assign(f.source, { seekToLiveEdge, setLiveResumePending }); f.source.onFirstFrame?.();
+  try {
+    expect(f.player.jumpToLive()).toBe(true); expect(seekToLiveEdge).toHaveBeenCalledOnce();
+    f.player.pause(); f.player.play();
+    expect(setLiveResumePending).toHaveBeenCalledExactlyOnceWith(true); expect(f.errors).toEqual([]);
+  } finally { await f.destroy(); }
+});

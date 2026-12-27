@@ -251,6 +251,44 @@ describe('createPipelines', () => {
     expect(result.getRenderCushionUs).toBeUndefined();
   });
 
+  it.each([
+    { video: 'cmaf', audio: undefined, locVideo: false, locAudio: false },
+    { video: undefined, audio: 'cmaf', locVideo: false, locAudio: false },
+    { video: 'loc', audio: undefined, locVideo: true, locAudio: false },
+    { video: undefined, audio: 'loc', locVideo: false, locAudio: true },
+    { video: 'unpackaged', audio: undefined, locVideo: true, locAudio: false },
+    { video: undefined, audio: 'unpackaged', locVideo: false, locAudio: true },
+    { video: 'cmaf', audio: 'loc', locVideo: false, locAudio: true },
+    { video: 'loc', audio: 'cmaf', locVideo: true, locAudio: false },
+  ] as const)('creates WebCodecs adapters only for LOC tracks that exist: video=$video audio=$audio', ({ video, audio, locVideo, locAudio }) => {
+    const createVideoDecoder = vi.fn(() => ({
+      configure: vi.fn(), decode: vi.fn(), flush: vi.fn(async () => {}), reset: vi.fn(), destroy: vi.fn(), queueDepth: 0, onFrame: null, onError: null,
+    }));
+    const createAudioDecoder = vi.fn(() => ({
+      configure: vi.fn(), decode: vi.fn(), flush: vi.fn(async () => {}), reset: vi.fn(), destroy: vi.fn(), queueDepth: 0, onData: null, onError: null,
+    }));
+    const createRenderer = vi.fn(() => ({ enqueue: vi.fn(), flush: vi.fn(), destroy: vi.fn(), onFirstFrame: null, onFrameRendered: null, onStall: null }));
+    const createAudioOutput = vi.fn(() => ({ schedule: vi.fn(), flush: vi.fn(), currentPlayoutTimeUs: 0, destroy: vi.fn() }));
+    const track = (packaging: 'cmaf' | 'loc' | 'unpackaged' | undefined) => packaging === undefined ? undefined
+      : packaging === 'unpackaged' ? {} : { packaging, ...(packaging === 'cmaf' ? { initData: btoa('ftyp') } : {}) };
+    const result = createPipelines(minimalConfig({
+      createMediaSource: () => ({
+        initialize: vi.fn(), appendChunk: vi.fn(), destroy: vi.fn(), onFirstFrame: null, onStall: null, onError: null,
+      }) as any,
+      createVideoDecoder, createAudioDecoder, createRenderer, createAudioOutput,
+    }), mockClock, { video: track(video), audio: track(audio) }, mockCallbacks());
+    try {
+      expect(result.commandDispatcher === null).toBe(!locVideo && !locAudio);
+      expect(createVideoDecoder).toHaveBeenCalledTimes(locVideo ? 1 : 0);
+      expect(createRenderer).toHaveBeenCalledTimes(locVideo ? 1 : 0);
+      expect(createAudioDecoder).toHaveBeenCalledTimes(locAudio ? 1 : 0);
+      expect(createAudioOutput).toHaveBeenCalledTimes(locAudio ? 1 : 0);
+      expect(Object.keys(result.frameOutput!).sort()).toEqual([
+        ...(locAudio ? ['audioDecoder', 'audioOutput'] : []), ...(locVideo ? ['renderer', 'videoDecoder'] : []),
+      ]);
+    } finally { result.commandDispatcher?.destroy(); }
+  });
+
   it('returns null CommandDispatcher when no decoder factories', () => {
     const trackInfo: TrackInfo = {
       video: { codec: 'avc1.64001e', packaging: 'loc' },

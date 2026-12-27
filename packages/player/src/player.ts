@@ -6255,7 +6255,7 @@ export class MoqtPlayer {
         const selected = this._selection[role];
         return selected ? [this.catalogTrackFor(selected.name, selected.namespaceFields, role)] : [];
       });
-      if (!this.commandDispatcher && !this.ownedSeekOutput && !this.activeMseSeek && !this.preparingMseSeek
+      if (!this.ownedSeekOutput && !this.activeMseSeek && !this.preparingMseSeek
           && !this.hasCallerRange() && tracks.length > 0 && tracks.every(track => track?.isLive === true)) this.mediaSource?.setLiveResumePending?.(true);
     }
 

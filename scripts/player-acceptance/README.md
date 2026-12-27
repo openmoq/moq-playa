@@ -162,7 +162,11 @@ LOC retains the default decoder, audio scheduler, clock and buffer settings.
 
 Mixed-format cases exercise the actual element and Web Audio output graphs,
 including gesture-scoped unmute. They establish output and volume control, not
-precise synchronization between the independently scheduled media paths.
+precise synchronization between the independently scheduled media paths. They
+then pause for 10 seconds and play: the element must not wait for more than one
+second, and the halves must end no further apart than at startup plus one chunk.
+That distance is the MSE buffer ahead of the playhead minus the LOC half's
+newest received media as a render offset, a proxy rather than an A/V offset.
 
 LOC-01 timestamps are Unix-epoch microseconds. LOC-04 tests both that domain
 and media ticks with explicit non-microsecond timescales and an application
