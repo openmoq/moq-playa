@@ -306,6 +306,30 @@ async function fixture(draft: Draft, options: {
   };
 }
 
+it('keeps playback off through warm start and handover until play', async () => {
+  const setPlaybackIntent = vi.fn();
+  const h = await fixture(18, { config: {
+    disableAudio: true, warmStartCurrentGroup: true,
+    createMediaSource: () => ({ initialize: () => true, appendChunk() {}, reset() {}, setPlaybackIntent,
+      endOfStream() {}, destroy() {}, mediaElement: null, onFirstFrame: null, onError: null, onStall: null }),
+  } });
+  try {
+    expect(h.old.fetches).toHaveLength(1);
+    expect(h.old.fetches[0]!.message.fetch).toMatchObject({ joiningRequestId: h.old.requests.find(r => r.name === 'video')!.id });
+    await h.old.goaway();
+    await h.next.accept('catalog', 100n);
+    await h.next.send('catalog', catalog());
+    await h.next.accept('video', 200n);
+    await h.next.send('video', chunk('video', 3n), 3n);
+    expect(h.migrated).toHaveBeenCalledTimes(1);
+    expect(h.received).toContainEqual({ name: 'video', group: 3n });
+    expect(setPlaybackIntent.mock.calls).toEqual([[false]]);
+    h.player.play();
+    expect(setPlaybackIntent.mock.calls).toEqual([[false], [true]]);
+    expect(h.errors).toEqual([]);
+  } finally { await h.destroy(); }
+});
+
 describe.each([16, 18, 22, 23] as const)('draft-%i graceful session handover', draft => {
   it.each([undefined, '.catalog'])('keeps catalog name %s through default-bootstrap handover', async name => {
     const h = await fixture(draft, { defaultBootstrap: true,

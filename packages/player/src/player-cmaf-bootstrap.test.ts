@@ -930,6 +930,7 @@ describe('CMAF bootstrap deadlines', () => {
     const { player, errors } = await bootPlayer(
       cmafCatalog([{ ...VIDEO_BASE, initData: btoa('\x01\x02\x03\x04') }]),
       { cmafBootstrapTimeoutMs: 60 });
+    player.play();
     // Inline init → initialized immediately; mock MS never fires onFirstFrame.
     await sleep(150);
     const err = errors.find((e) => e.code === PlayerErrorCode.CMAF_INIT_TIMEOUT);
@@ -942,6 +943,7 @@ describe('CMAF bootstrap deadlines', () => {
     const { player, mockMs, errors } = await bootPlayer(
       cmafCatalog([{ ...VIDEO_BASE, initData: btoa('\x01\x02\x03\x04') }]),
       { cmafBootstrapTimeoutMs: 60 });
+    player.play();
     expect(mockMs.initialize).toHaveBeenCalledTimes(1);
     mockMs.onFirstFrame?.(); // MSE reports a rendered frame
     await sleep(150);
@@ -964,17 +966,33 @@ describe('CMAF bootstrap deadlines', () => {
 });
 
 describe('CMAF first-frame deadline renewal (false-positive fix)', () => {
+  it('bounds first-frame renewal across repeated pauses', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { player, errors, sendVideoSegment } = await bootPlayerCapturingAssembler(
+        cmafCatalog([{ ...VIDEO_BASE, initData: btoa('init') }]),
+        { cmafBootstrapTimeoutMs: 1000, cmafFirstFrameMaxWaitMs: 1200 });
+      player.play();
+      for (let i = 0; i < 6; i++) {
+        await vi.advanceTimersByTimeAsync(450);
+        if (errors.length) break;
+        sendVideoSegment();
+        player.pause();
+        player.play();
+      }
+      expect(errors.map(e => e.code)).toEqual([PlayerErrorCode.CMAF_INIT_TIMEOUT]);
+      await player.destroy();
+    } finally { vi.useRealTimers(); }
+  });
+
   it('video segments arriving keep renewing the deadline — no false-positive fatal past cmafBootstrapTimeoutMs', async () => {
     const { player, errors, mockMs, sendVideoSegment } = await bootPlayerCapturingAssembler(
       cmafCatalog([{ ...VIDEO_BASE, initData: btoa('\x01\x02\x03\x04') }]),
       { cmafBootstrapTimeoutMs: 100, cmafFirstFrameMaxWaitMs: 2_000 });
-    expect(mockMs.initialize).toHaveBeenCalledTimes(1); // cmaf_init armed cmaf_first_frame
+    player.play();
+    expect(mockMs.initialize).toHaveBeenCalledTimes(1);
 
-    // Renew immediately (the bootPlayer harness's own async fan-out wait
-    // already consumes part of the very first deadline window), then keep
-    // renewing well inside the 100ms deadline on every pass. Total span
-    // (≈320ms) exceeds cmafBootstrapTimeoutMs several times over but stays
-    // under the 2000ms ceiling.
+    // Renew inside each 100ms window for longer than one deadline.
     sendVideoSegment();
     for (let i = 0; i < 8; i++) {
       await sleep(40);
@@ -992,6 +1010,7 @@ describe('CMAF first-frame deadline renewal (false-positive fix)', () => {
     const { player, errors, mockMs, sendVideoSegment } = await bootPlayerCapturingAssembler(
       cmafCatalog([{ ...VIDEO_BASE, initData: btoa('\x01\x02\x03\x04') }]),
       { cmafBootstrapTimeoutMs: 60, cmafFirstFrameMaxWaitMs: 1_000 });
+    player.play();
     expect(mockMs.initialize).toHaveBeenCalledTimes(1);
 
     sendVideoSegment(); // one renewal, then delivery stops entirely
@@ -1008,6 +1027,7 @@ describe('CMAF first-frame deadline renewal (false-positive fix)', () => {
     const { player, errors, mockMs, sendVideoSegment } = await bootPlayerCapturingAssembler(
       cmafCatalog([{ ...VIDEO_BASE, initData: btoa('\x01\x02\x03\x04') }]),
       { cmafBootstrapTimeoutMs: 60, cmafFirstFrameMaxWaitMs: 120 });
+    player.play();
     expect(mockMs.initialize).toHaveBeenCalledTimes(1);
 
     // Keep renewing past the 120ms ceiling — segments never stop arriving,
@@ -1051,6 +1071,7 @@ describe('CMAF first-frame deadline while the document is hidden (browser defers
     const { player, errors } = await bootPlayer(
       cmafCatalog([{ ...VIDEO_BASE, initData: btoa('\x01\x02\x03\x04') }]),
       { cmafBootstrapTimeoutMs: 60 });
+    player.play();
     await sleep(200); // several deadlines' worth, all while hidden
     expect(errors.filter((e) => e.code === PlayerErrorCode.CMAF_INIT_TIMEOUT)).toEqual([]);
     expect(player.state).not.toBe(PlayerState.ERROR);
@@ -1071,6 +1092,7 @@ describe('CMAF first-frame deadline while the document is hidden (browser defers
     const { player, errors, mockMs } = await bootPlayer(
       cmafCatalog([{ ...VIDEO_BASE, initData: btoa('\x01\x02\x03\x04') }]),
       { cmafBootstrapTimeoutMs: 60 });
+    player.play();
     await sleep(150);
     doc.show();
     mockMs.onFirstFrame?.(); // sourceopen → init → first paint, as a foregrounded tab does
@@ -1085,6 +1107,7 @@ describe('CMAF first-frame deadline while the document is hidden (browser defers
     const { player, errors } = await bootPlayer(
       cmafCatalog([{ ...VIDEO_BASE, initData: btoa('\x01\x02\x03\x04') }]),
       { cmafBootstrapTimeoutMs: 500 });
+    player.play();
 
     await sleep(200);
     doc.show();
@@ -1100,6 +1123,7 @@ describe('CMAF first-frame deadline while the document is hidden (browser defers
     const { player, errors } = await bootPlayer(
       cmafCatalog([{ ...VIDEO_BASE, initData: btoa('\x01\x02\x03\x04') }]),
       { cmafBootstrapTimeoutMs: 120 });
+    player.play();
 
     await sleep(40);
     doc.hide();
@@ -1117,6 +1141,7 @@ describe('CMAF first-frame deadline while the document is hidden (browser defers
     const { player, errors, sendVideoSegment } = await bootPlayerCapturingAssembler(
       cmafCatalog([{ ...VIDEO_BASE, initData: btoa('\x01\x02\x03\x04') }]),
       { cmafBootstrapTimeoutMs: 60, cmafFirstFrameMaxWaitMs: 120 });
+    player.play();
 
     await sleep(180);
     doc.show();
@@ -1147,6 +1172,7 @@ describe('CMAF first-frame deadline while the document is hidden (browser defers
     const { player } = await bootPlayer(
       cmafCatalog([{ ...VIDEO_BASE, initData: btoa('\x01\x02\x03\x04') }]),
       { cmafBootstrapTimeoutMs: 60 });
+    player.play();
     await sleep(150);
     expect(doc.listenerCount()).toBe(1);
     await player.destroy();
@@ -1158,6 +1184,7 @@ describe('CMAF first-frame deadline while the document is hidden (browser defers
     const { player, errors } = await bootPlayer(
       cmafCatalog([{ ...VIDEO_BASE, initData: btoa('\x01\x02\x03\x04') }]),
       { cmafBootstrapTimeoutMs: 60 });
+    player.play();
     await sleep(150);
     expect(errors.some((e) => e.code === PlayerErrorCode.CMAF_INIT_TIMEOUT)).toBe(true);
     expect(player.state).toBe(PlayerState.ERROR);

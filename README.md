@@ -177,6 +177,8 @@ Native QUIC via @openmoq/quic ────────────┘
 
 ## `@openmoq/playa` API
 
+Unless you enable `autoplay`, `load()` prepares the stream and your app must also call `play()` to start playback.
+
 ```ts
 const player = new Player(container, options);
 

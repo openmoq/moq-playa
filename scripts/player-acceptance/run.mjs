@@ -273,6 +273,7 @@ try {
     ...['ordinary', 'held'].map(mode => ({ name: `cmaf-group-tail-${mode}`, fixture: 'moving', tailMode: mode,
       silent: false, expectedFailure: mode === 'held' && tailExpectedLoss ? 'tail-loss-control' : null }))
       .filter(scenario => scenario.name === selectedCase),
+    { name: 'cmaf-wait-for-play', fixture: 'moving', waitForPlay: true, silent: false, expectedFailure: null },
     { name: 'moving-video-and-audio', fixture: 'moving', silent: false, expectedFailure: null },
     // ABR over the shaped link, starting wherever ABR chooses on the three-rung ladder.
     // The LOC arm carries wall-clock capture timestamps, so delivery lag is observable.
@@ -476,6 +477,7 @@ try {
       }
       const query = new URLSearchParams({ url: browserUrl, ns: namespace, hash: pin });
       if (scenario.abrTrace) { query.set('abr', '1'); query.set('lang', scenario.lang); }
+      if (scenario.waitForPlay) query.set('waitForPlay', '1');
       if (scenario.tailMode) query.set('groupTail', scenario.tailMode);
       if (scenario.warm !== undefined) query.set('warm', scenario.warm ? '1' : '0');
       if (scenario.manualSwitch) {
@@ -512,6 +514,24 @@ try {
       } else {
         await page.goto(`${webUrl}_tests/player-acceptance/?${query}`, { waitUntil: 'domcontentloaded' });
         await page.locator('#start').click();
+        if (scenario.waitForPlay) {
+          // Wait through back-buffer eviction with the audio analyser running.
+          const waiting = await page.waitForFunction(started => {
+            const state = window.playerAcceptance;
+            if (state.startupError) throw new Error(state.startupError);
+            const video = document.querySelector('video');
+            if (!video.paused || video.muted || state.audioRms !== 0) {
+              throw new Error(`Before play: paused=${video.paused} muted=${video.muted} RMS=${state.audioRms}`);
+            }
+            const ranges = video.buffered;
+            if (performance.now() - started < 15000 || !ranges.length || ranges.end(ranges.length - 1) < 18) return false;
+            return { start: ranges.start(0), end: ranges.end(ranges.length - 1), audioRms: state.audioRms };
+          }, await page.evaluate(() => performance.now()), { timeout: 30000 });
+          caseResult.waiting = await waiting.jsonValue();
+          await waiting.dispose();
+          assert.ok(caseResult.waiting.start > 0, 'Expected old live media to be evicted');
+          await page.getByRole('button', { name: 'Play', exact: true }).click();
+        }
         if (scenario.warm) {
           let accepted;
           const deadline = performance.now() + 5000;
@@ -542,6 +562,11 @@ try {
           return state?.presentedFrames >= 8 && state.currentTime > 0.1 && state.audioRms > 0.015;
         }, null, { timeout: 20000 });
         caseResult.outputReadyAfterMs = performance.now() - startupStart;
+        if (scenario.waitForPlay) {
+          caseResult.behindLiveSec = await page.locator('video').evaluate(video =>
+            video.buffered.end(video.buffered.length - 1) - video.currentTime);
+          assert.ok(caseResult.behindLiveSec >= 0 && caseResult.behindLiveSec < 4, 'Expected playback near live');
+        }
         if (scenario.warm && scenario.locmaf) {
           const liveGroupsStart = performance.now();
           await page.waitForFunction(() => window.playerAcceptance.snapshot().locmafFailures.length === 0,

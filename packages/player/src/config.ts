@@ -541,27 +541,19 @@ export interface RecoveryConfig {
   /**
    * CMAF bootstrap deadline: once CMAF media objects are arriving, an init
    * segment must materialize (inline initData, initTrack delivery, or an
-   * in-band ftyp+moov object) — and after MSE initialization, a first frame
-   * must render — within this window, or playback fails with a specific
-   * fatal error instead of a silent black player.
+   * in-band ftyp+moov object) within this window. Once MSE is initialized
+   * and play() has been called, a separate deadline applies to the first
+   * frame. Paused and hidden time do not count. Expiry of
+   * either deadline is fatal.
    * Default: 10_000. Set 0 to disable both bootstrap deadlines.
    */
   readonly cmafBootstrapTimeoutMs?: number;
 
   /**
-   * CMAF first-frame bootstrap deadline EXTENSION ceiling.
-   *
-   * The `cmaf_first_frame` deadline (`cmafBootstrapTimeoutMs`) is renewed
-   * each time a video segment is appended, as long as media keeps arriving —
-   * a fixed 10s deadline from `cmaf_init` alone misfires on longer-RTT paths
-   * (e.g. long-haul QUIC handshakes) where legitimate startup buffering can
-   * take longer than 10s even though delivery is healthy the whole time.
-   * This caps the total renewal window measured from `cmaf_init`: once
-   * elapsed time since init exceeds this value, renewal stops and the next
-   * `cmafBootstrapTimeoutMs` deadline is allowed to fire — so a genuinely
-   * broken decode path (segments arriving, appendBuffer succeeding, but the
-   * browser never painting a frame) still surfaces as fatal instead of
-   * buffering forever.
+   * Video segment arrivals renew the first-frame deadline while startup
+   * is buffering. This limits renewal to the first `cmafFirstFrameMaxWaitMs`
+   * of cumulative visible play time after MSE initialization.
+   * The last deadline can still expire after this limit.
    * Default: 60_000. Only meaningful when `cmafBootstrapTimeoutMs` > 0.
    */
   readonly cmafFirstFrameMaxWaitMs?: number;

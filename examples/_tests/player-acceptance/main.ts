@@ -238,6 +238,12 @@ document.querySelector('#start')!.addEventListener('click', () => {
     }
     await player.load();
     if (params.has('gestureAudio')) await player.unmute();
+    if (params.has('waitForPlay')) {
+      const button = document.querySelector('#start')!;
+      button.textContent = 'Play';
+      button.addEventListener('click', () => player.play(), { once: true });
+      return;
+    }
     player.play();
     if (audioObserver) {
       if (audioObserver.taps.length !== 1) throw new Error(`Expected one player audio output, got ${audioObserver.taps.length}`);

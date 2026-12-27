@@ -1176,12 +1176,10 @@ export class MoqtPlayer {
    */
   private locmafFrameReaders = new Map<string, { reader: LocmafFrameReader; options: LocmafReconstructorOptions; header: LocmafFrameHeader | null }>();
   /**
-   * Playback intent as declared through play()/pause()/destroy(), or `null`
-   * when the embedder has never declared one. A media source created later
-   * inherits this rather than its own default, so a player paused before the
-   * catalog arrived cannot get an adapter that starts anyway.
+   * Adapters created after load inherit the latest intent, including an
+   * initial wait for play().
    */
-  private playbackIntent: boolean | null = null;
+  private playbackIntent = false;
   /** Pending `state_changed` announcements; see announceState(). */
   private readonly stateAnnouncements: { from: PlayerStateValue; to: PlayerStateValue }[] = [];
   private announcingState = false;
@@ -1216,15 +1214,15 @@ export class MoqtPlayer {
   private cmafVideoSynced = false;
 
   /**
-   * Wall-clock time `cmaf_init` fulfilled, i.e. when the `cmaf_first_frame`
-   * watchdog expectation was first armed. Used to bound how long video
+   * First-frame deadline origin adjusted for paused and hidden intervals.
+   * Used to bound how long video
    * segment arrivals may keep renewing that deadline — see
    * `cmafFirstFrameMaxWaitMs`.
    */
   private cmafFirstFrameDeadlineStartedAt: number | undefined;
 
-  /** Start of the current hidden interval while the first-frame deadline is pending. */
-  private cmafFirstFrameHiddenAt: number | undefined;
+  /** Start of the current paused or hidden interval while the first-frame deadline is pending. */
+  private cmafFirstFrameSuspendedAt: number | undefined;
 
   /**
    * CMAF media is being held because the MediaSource is not attached yet
@@ -1233,7 +1231,7 @@ export class MoqtPlayer {
    */
   private cmafHoldingForAttach = false;
 
-  /** First-frame timeout to re-arm when a hidden document becomes visible. */
+  /** First-frame timeout waiting for play() or document visibility. */
   private cmafFirstFrameDeferredTimeoutMs: number | undefined;
 
   /** `visibilitychange` listener installed while the first-frame deadline is pending. */
@@ -2595,7 +2593,7 @@ export class MoqtPlayer {
           }
           if (e.event === 'cmaf_first_frame') {
             this.cmafFirstFrameDeadlineStartedAt = undefined;
-            this.cmafFirstFrameHiddenAt = undefined;
+            this.cmafFirstFrameSuspendedAt = undefined;
           }
           this.removeVisibilityListenerIfIdle();
           const detail = e.event === 'cmaf_init'
@@ -2970,7 +2968,7 @@ export class MoqtPlayer {
     this.revokeVideoSwitchRecovery();
     this.fulfillCmafBootstrapDeadline('cmaf_init'); this.fulfillCmafBootstrapDeadline('cmaf_first_frame');
     this.cmafInitDeadlineArmed = false;
-    this.cmafFirstFrameDeadlineStartedAt = undefined; this.cmafFirstFrameHiddenAt = undefined;
+    this.cmafFirstFrameDeadlineStartedAt = undefined; this.cmafFirstFrameSuspendedAt = undefined;
     this.cmafFirstFrameDeferredTimeoutMs = undefined;
     this.mseCompletions = null;
     for (const stream of this.subgroupStreams.values()) stream.releaseReceiving?.();
@@ -6235,6 +6233,11 @@ export class MoqtPlayer {
     // whenever data arrives, but must not start playing on its own. Recorded so
     // an adapter created LATER inherits it (see createPipelines wiring).
     this.playbackIntent = true;
+    const timeout = this.cmafFirstFrameDeferredTimeoutMs;
+    if (timeout !== undefined) {
+      this.cmafFirstFrameDeferredTimeoutMs = undefined;
+      this.expectCmafBootstrapDeadline('cmaf_first_frame', timeout);
+    }
     this.seekPosition?.setPlaying(true);
     this.activeMseSeek?.playback.setPlaying(true);
     this.preparingMseSeek?.playback.setPlaying(true);
@@ -6303,6 +6306,12 @@ export class MoqtPlayer {
     this.livePlaybackOwner = null;
     this.stopLiveCatchUp();
     this.playbackIntent = false;
+    if (this.cmafFirstFrameDeadlineStartedAt !== undefined) {
+      this.watchdog.fulfill('cmaf_first_frame');
+      this.cmafFirstFrameSuspendedAt ??= Date.now();
+      this.cmafFirstFrameDeferredTimeoutMs = this.config.cmafBootstrapTimeoutMs;
+      this.removeVisibilityListener();
+    }
     if (this.pendingSeekLiveJump) this.pendingSeekLiveJump.deadline = null;
     this.pendingVideoSwitch?.frame?.cancelPending();
     this.seekPosition?.setPlaying(false);
@@ -11915,7 +11924,7 @@ export class MoqtPlayer {
       this.locmafBadInit.clear();
       this.cmafInitDeadlineArmed = false;
       this.cmafFirstFrameDeadlineStartedAt = undefined;
-      this.cmafFirstFrameHiddenAt = undefined;
+      this.cmafFirstFrameSuspendedAt = undefined;
       this.cmafFirstFrameDeferredTimeoutMs = undefined;
       this.removeVisibilityListener();
       this.watchdog.destroy();
@@ -14808,14 +14817,7 @@ export class MoqtPlayer {
     this.mediaSource = pipelines.mediaSource;
     this.bindLocDiagnostics(this.mediaDiagnosticRuntime);
     try { this.mediaDiagnosticRuntime?.bindMediaSource(this.mediaSource); } catch { /* Diagnostics are optional. */ }
-    // Re-state playback intent on the newly created adapter. play()/pause() can
-    // both happen before the catalog exists, so the adapter that is created
-    // afterwards must inherit the player's CURRENT intent rather than its own
-    // default. `null` means the embedder has never declared one — leave the
-    // adapter's default alone.
-    if (this.playbackIntent !== null) {
-      this.mediaSource?.setPlaybackIntent?.(this.playbackIntent);
-    }
+    this.mediaSource?.setPlaybackIntent?.(this.playbackIntent);
     this.getRenderCushionUs = pipelines.getRenderCushionUs ?? null;
 
     // Wire MSE stall detection to ABR emergency downshift.
@@ -14985,13 +14987,6 @@ export class MoqtPlayer {
     this._stats.recordDecoderConfigured();
     this.fulfillCmafBootstrapDeadline('cmaf_init');
     if (this.config.cmafBootstrapTimeoutMs! > 0) {
-      // Second bootstrap deadline: initialized but never rendered a frame
-      // (codec/init mismatch class) must not be a silent black player.
-      // Renewed on each video segment arrival in buildCmafAssembler's
-      // onSegment (bounded by cmafFirstFrameMaxWaitMs) so a fixed 10s
-      // deadline from here doesn't misfire while delivery is healthy but
-      // startup buffering legitimately takes longer (e.g. long-haul RTT).
-      this.cmafFirstFrameDeadlineStartedAt = Date.now();
       this.expectCmafBootstrapDeadline('cmaf_first_frame', this.config.cmafBootstrapTimeoutMs!);
     }
     this.log.info('CMAF MediaSource initialized (%s)',
@@ -15040,19 +15035,32 @@ export class MoqtPlayer {
     this.watchdog.fulfill('cmaf_first_frame');
     this.cmafFirstFrameDeferredTimeoutMs = timeoutMs;
     if (this.cmafFirstFrameDeadlineStartedAt !== undefined
-        && this.cmafFirstFrameHiddenAt === undefined) {
-      this.cmafFirstFrameHiddenAt = Date.now();
+        && this.cmafFirstFrameSuspendedAt === undefined) {
+      this.cmafFirstFrameSuspendedAt = Date.now();
     }
     this.installVisibilityListener();
   }
 
-  /** Arm a CMAF deadline, or park it immediately when the document is hidden. */
+  /** Initialization depends on delivery. Only the first frame also needs playback and visibility. */
   private expectCmafBootstrapDeadline(event: string, timeoutMs: number): void {
     if (event === 'cmaf_first_frame') {
+      if (!this.playbackIntent) {
+        this.cmafFirstFrameDeferredTimeoutMs = timeoutMs;
+        return;
+      }
+      this.cmafFirstFrameDeadlineStartedAt ??= Date.now();
       this.installVisibilityListener();
       if (this.documentHidden()) {
         this.deferCmafFirstFrameDeadline(timeoutMs);
         return;
+      }
+      if (this.cmafFirstFrameSuspendedAt !== undefined) {
+        const now = Date.now();
+        this.cmafFirstFrameDeadlineStartedAt += now - this.cmafFirstFrameSuspendedAt;
+        this.cmafFirstFrameSuspendedAt = undefined;
+        // Even repeated resumes cannot extend the last timeout past the renewal ceiling plus one window.
+        const remaining = this.config.cmafFirstFrameMaxWaitMs! - (now - this.cmafFirstFrameDeadlineStartedAt);
+        timeoutMs = Math.max(0, timeoutMs + Math.min(0, remaining));
       }
     }
     this.watchdog.expect(event, timeoutMs);
@@ -15064,7 +15072,7 @@ export class MoqtPlayer {
     if (event === 'cmaf_first_frame') {
       this.cmafFirstFrameDeferredTimeoutMs = undefined;
       this.cmafFirstFrameDeadlineStartedAt = undefined;
-      this.cmafFirstFrameHiddenAt = undefined;
+      this.cmafFirstFrameSuspendedAt = undefined;
     }
     this.removeVisibilityListenerIfIdle();
   }
@@ -15080,16 +15088,11 @@ export class MoqtPlayer {
         }
         return;
       }
-      if (this.cmafFirstFrameHiddenAt !== undefined
-          && this.cmafFirstFrameDeadlineStartedAt !== undefined) {
-        this.cmafFirstFrameDeadlineStartedAt += Date.now() - this.cmafFirstFrameHiddenAt;
-        this.cmafFirstFrameHiddenAt = undefined;
-      }
       const timeoutMs = this.cmafFirstFrameDeferredTimeoutMs;
       this.cmafFirstFrameDeferredTimeoutMs = undefined;
       if (timeoutMs !== undefined) {
         this.log.info('Document visible — re-arming CMAF bootstrap deadline cmaf_first_frame (%dms)', timeoutMs);
-        this.watchdog.expect('cmaf_first_frame', timeoutMs);
+        this.expectCmafBootstrapDeadline('cmaf_first_frame', timeoutMs);
       }
       this.removeVisibilityListenerIfIdle();
     };
@@ -15127,7 +15130,7 @@ export class MoqtPlayer {
    * Renew the `cmaf_first_frame` watchdog deadline on a video segment
    * arrival, as long as media is still flowing.
    *
-   * A fixed 10s deadline measured only from `cmaf_init` treats "delivery is
+   * A fixed 10s deadline from the start of an attempt treats "delivery is
    * healthy but startup buffering needs more time" (observed on long-haul
    * RTT paths) the same as "nothing is arriving at all" — firing a fatal
    * `CMAF_INIT_TIMEOUT` and tearing the player down to `ERROR` even though
@@ -15135,7 +15138,7 @@ export class MoqtPlayer {
    *
    * Only renews while the expectation is still pending (a no-op after
    * `onFirstFrame` has already fulfilled it) and only within
-   * `cmafFirstFrameMaxWaitMs` of the original `cmaf_init` — past that
+   * `cmafFirstFrameMaxWaitMs` of cumulative visible play time — past that
    * ceiling, renewal stops so a genuinely broken decode path (segments
    * arriving, appendBuffer succeeding, but the browser never painting a
    * frame) still surfaces as fatal rather than buffering forever.

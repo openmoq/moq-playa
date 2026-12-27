@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MediaAppendObservation, MediaSeekResource } from '@openmoq/player';
 import { MseMediaSource } from './mse-adapter.js';
 import { MockMediaSource, MockVideoElement, makeTimeRanges } from '../test-support/mse-native.js';
-import { buildChunk, buildInit, SYNC_FLAGS } from '../../locmaf/test-support/cmaf.js';
+import { buildChunk, buildInit, SYNC_FLAGS, NON_SYNC_FLAGS } from '../../locmaf/test-support/cmaf.js';
 
 // Native lifecycle controls, not a decoder or a model of seek landing policy.
 class SeekVideo extends MockVideoElement {
@@ -631,4 +631,49 @@ describe('startup pending with modeled native buffers', () => {
     resource.setPlaybackIntent(true); await settle();
     expect(adapter.isStartupPending()).toBe(false);
   });
+});
+
+it('keeps a paused live seek target while more media arrives', async () => {
+  const { adapter, video } = fixture();
+  adapter.setLiveStartupCushion(500_000);
+  adapter.setPlaybackIntent(false);
+  const resource = adapter.beginSeek({});
+  const native = await initialized(resource);
+  coverage(video, native, 0, 12);
+  await resource.position(0);
+  resource.appendChunk('video', chunk(12), 'v', 2n);
+  await settle();
+  video.buffered = native.videoBuffer.buffered;
+  expect(resource.sample()?.currentTime).toBe(0);
+  expect(native.videoBuffer.removeCalls).toEqual([]);
+  expect(video.paused).toBe(true);
+});
+
+it.each([12, 36])('keeps the last playable long group after buffering %i seconds', async seconds => {
+  const { adapter, video } = fixture();
+  adapter.setLiveStartupCushion(500_000);
+  adapter.setPlaybackIntent(false);
+  adapter.initialize(config);
+  const native = sources[0]!;
+  native.open(); await settle();
+  const buffer = native.videoBuffer;
+  // Removing a reference frame also removes its dependents until the next keyframe.
+  const remove = buffer.remove.bind(buffer);
+  buffer.remove = (start, end) => remove(start, Math.ceil(end / 12) * 12);
+  for (let t = 0; t < seconds; t++) {
+    const sync = t % 12 === 0;
+    adapter.appendChunk('video', buildChunk({ trackId: 1, bmdt: BigInt(t * 1000),
+      samples: [{ duration: 1000, size: 4, flags: sync ? SYNC_FLAGS : NON_SYNC_FLAGS }],
+      mdat: Uint8Array.of(1, 2, 3, 4) }), 'v', BigInt(Math.floor(t / 12)));
+    await settle();
+    if (sync || buffer.buffered.length) coverage(video, native, buffer.buffered.length ? buffer.buffered.start(0) : t, t + 1);
+    else video.buffered = buffer.buffered;
+  }
+  expect(buffer.appendedPayloads).toHaveLength(seconds + 1);
+  expect(buffer.buffered.length).toBe(1);
+  expect(buffer.buffered.start(0)).toBe(seconds - 12);
+  video.modelSeekLifecycle = true;
+  adapter.setPlaybackIntent(true); await settle();
+  expect(video.playCalls).toBe(1);
+  expect(video.currentTime).toBe(seconds - 2);
 });

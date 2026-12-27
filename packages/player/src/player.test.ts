@@ -7548,9 +7548,7 @@ describe('MoqtPlayer', () => {
       await player.destroy();
     });
 
-    it('a player that never declared intent leaves the adapter default alone', async () => {
-      // Backward compatibility: stating `false` here would stop an embedder
-      // that relies on the adapter starting once media arrives.
+    it('a player waiting for play() tells the adapter to wait', async () => {
       const adapter = createMockAdapter();
       const mockMs = { ...createMockMediaSource(), setPlaybackIntent: vi.fn() };
       const player = new MoqtPlayer({
@@ -7564,7 +7562,7 @@ describe('MoqtPlayer', () => {
 
       await deliverCmafCatalog(adapter);
 
-      expect(mockMs.setPlaybackIntent).not.toHaveBeenCalled();
+      expect(mockMs.setPlaybackIntent).toHaveBeenCalledExactlyOnceWith(false);
       await player.destroy();
     });
 
@@ -7611,7 +7609,7 @@ describe('MoqtPlayer', () => {
       await loadPromise;
       await deliverCmafCatalog(adapter);
 
-      expect(mockMs.setPlaybackIntent).not.toHaveBeenCalled();
+      expect(mockMs.setPlaybackIntent).toHaveBeenCalledExactlyOnceWith(false);
       await player.destroy();
     });
 
@@ -11010,7 +11008,7 @@ describe('MoqtPlayer', () => {
 
       player.play();
       expect(player.state).toBe('playing');
-      expect(ms.setPlaybackIntent).toHaveBeenCalledExactlyOnceWith(true);
+      expect(ms.setPlaybackIntent.mock.calls).toEqual([[false], [true]]);
 
       // Tick to trigger ABR evaluation
       for (let i = 0; i < 5; i++) player.tick();
