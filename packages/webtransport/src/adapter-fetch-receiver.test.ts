@@ -16,7 +16,7 @@ function deferred() {
   const promise = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
   return { promise, resolve, reject };
 }
-async function setup(draft: typeof drafts[number], requestGate?: ReturnType<typeof deferred>) {
+async function setup(draft: typeof drafts[number] | 23, requestGate?: ReturnType<typeof deferred>) {
   let p: ConnectedPair;
   if (requestGate) {
     const { a, b } = createLoopback();
@@ -549,4 +549,128 @@ describe.each([14, 16, 18] as const)('Joining cancel-throw draft %i', draft => {
     expect(receive).toHaveBeenCalledOnce(); expect(p.generic).toEqual([]);
     expect(p.client.session.getSubscription(associated)).toBe(subscription); expect(p.errors).toEqual([]);
   });
+});
+
+describe.each([...drafts, 23] as const)('exclusive FETCH draft %i', draft => {
+  it('keeps early FIN and the later acceptance private', async () => {
+    const p = await setup(draft), leaked = vi.fn(), order: string[] = [];
+    p.client.onMessage = p.client.onDataStream = p.client.onStreamClosed = leaked;
+    const events: string[] = [];
+    p.client.onQlogEvent = event => { events.push(event.type); };
+    const h = await p.open({ exclusive: true, onObject() { order.push('data'); },
+      onClosed(terminal) { order.push(terminal); },
+      onResponse(message) { order.push(message instanceof Error ? message.message : message.type); },
+    }, false);
+    await p.send(h.sid, 0n); await p.finish(h.sid); await flush(150);
+    expect(order).toEqual(['data', 'fin']);
+    expect(p.client.session.getReceiveStats().totals.objectsReceived).toBe(1);
+    expect(events).toContain('fetch_object_parsed');
+    if (draft < 18) {
+      p.a.bidiOut[0]!.in.injectRead(draft === 14 ? Uint8Array.of(0x18, 0, 6, Number(h.id), 1, 0, 7, 9, 0)
+        : createControlCodec(16).encode({ type: 'FETCH_OK', requestId: varint(h.id), endOfTrack: 0,
+          endLocation: { group: 7n, object: 9n }, parameters: new Map([[0x22n, [1n]]]) }));
+    } else await p.server.acceptFetch(h.id, { endLocation: { group: 7n, object: 9n } });
+    await flush(150);
+    expect(order).toEqual(['data', 'fin', 'FETCH_OK']);
+    expect(routing(p.client).fetchReceivers.has(h.id)).toBe(false);
+    expect(leaked).not.toHaveBeenCalled(); expect(p.errors).toEqual([]); expect(p.generic).toEqual([]);
+    expect(p.client.session.getFetch(h.id)).toBeUndefined();
+  });
+
+  it('delivers refusal details and aborts just this receiver', async () => {
+    const p = await setup(draft), leaked = vi.fn(), closed = vi.fn(), response = vi.fn();
+    p.client.onMessage = p.client.onDataStream = p.client.onStreamClosed = leaked;
+    const id = await p.client.fetch(ns('history'), nm('video'), { ...range,
+      receiver: { exclusive: true, onObject: leaked, onClosed: closed, onResponse: response } });
+    await flush(128);
+    if (draft < 18) p.a.bidiOut[0]!.in.injectRead(createControlCodec(draft).encode({
+      type: 'REQUEST_ERROR', requestId: varint(id), errorCode: varint(0), retryInterval: varint(0), errorReason: 'miss', requestKind: 'FETCH',
+    }));
+    else await p.server.rejectFetch(id, 0n, 'miss');
+    await flush(128);
+    expect(response).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: 'REQUEST_ERROR', requestId: id, errorReason: 'miss' }), expect.anything());
+    expect(closed).toHaveBeenCalledExactlyOnceWith('error', expect.objectContaining({ signal: expect.objectContaining({ aborted: true }) }));
+    expect(leaked).not.toHaveBeenCalled(); expect(p.errors).toEqual([]);
+  });
+
+  it('discards a late stream after cancellation without announcing its close', async () => {
+    const p = await setup(draft), leaked = vi.fn(), closed = vi.fn();
+    p.client.onMessage = p.client.onDataStream = p.client.onStreamClosed = leaked;
+    const id = await p.client.fetch(ns('history'), nm('video'), { ...range,
+      receiver: { exclusive: true, onObject: leaked, onClosed: closed, onResponse: leaked } });
+    await flush(128);
+    const writer = (await p.b.createUnidirectionalStream()).getWriter();
+    await p.client.fetchCancel(id);
+    await writer.write(encodeFetchHeader({ requestId: id })); await flush(128);
+    expect(p.client.session.state).toBe('established');
+    expect(closed).toHaveBeenCalledExactlyOnceWith('local-discard', expect.objectContaining({ requestId: id }));
+    expect(leaked).not.toHaveBeenCalled(); expect(p.errors).toEqual([]);
+  });
+});
+
+it.each([18, 22, 23] as const)('keeps a draft %i request reset after data FIN private', async draft => {
+  const p = await setup(draft), leaked = vi.fn(), closed = vi.fn(), response = vi.fn();
+  p.client.onMessage = p.client.onDataStream = p.client.onStreamClosed = leaked;
+  const h = await p.open({ exclusive: true, onObject() {}, onClosed: closed, onResponse: response }, false);
+  await p.send(h.sid, 0n); await p.finish(h.sid); await flush(128);
+  expect(closed).toHaveBeenCalledOnce(); expect(response).not.toHaveBeenCalled();
+  p.a.bidiOut.at(-1)!.in.reset(42); await flush(128);
+  expect(response).toHaveBeenCalledExactlyOnceWith(expect.any(Error), expect.objectContaining({ requestId: h.id }));
+  expect(closed).toHaveBeenCalledOnce(); expect(closed.mock.calls[0]![1].signal.aborted).toBe(true);
+  expect(leaked).not.toHaveBeenCalled(); expect(p.errors).toEqual([]);
+});
+
+// Session retirement alone cannot prove that the binding released the receiver.
+function routing(client: MoqtConnection) {
+  return client as unknown as { fetchReceivers: Map<bigint, unknown>; recentlyCancelledFetches: ReadonlyMap<bigint, boolean> };
+}
+
+describe.each([...drafts, 23] as const)('exclusive response lifetime draft %i', draft => {
+  it.each([false, true])('settles on disconnect with early FIN = %s', async fin => {
+    const p = await setup(draft), response = vi.fn(), closed = vi.fn();
+    const h = await p.open({ exclusive: true, onObject() {}, onResponse: response, onClosed: closed }, false);
+    await p.send(h.sid, 0n);
+    if (fin) await p.finish(h.sid);
+    await flush(128);
+    expect(response).not.toHaveBeenCalled();
+    p.a.close({ closeCode: 0, reason: 'peer left' }); await flush(256);
+    expect(response).toHaveBeenCalledExactlyOnceWith(expect.any(Error), expect.objectContaining({ requestId: h.id }));
+    expect(closed).toHaveBeenCalledExactlyOnceWith(fin ? 'fin' : 'error', expect.anything());
+  });
+
+  for (const reason of draft >= 18 ? ['refusal', 'property', 'malformed'] : ['refusal']) {
+    it('retires a post-FIN ' + reason + ' without excusing another stream', async () => {
+      const p = await setup(draft), response = vi.fn();
+      const h = await p.open({ exclusive: true, onObject() {}, onResponse: response }, false);
+      await p.send(h.sid, 0n); await p.finish(h.sid); await flush(128);
+      if (draft === 23 && reason !== 'refusal') {
+        p.a.bidiOut[0]!.in.injectRead(createControlCodec(draft).encode({
+          type: 'REQUEST_OK', requestId: varint(h.id), parameters: new Map(),
+          trackProperties: new Map([[reason === 'property' ? 0x4000n : 0x3en, [1n]]]),
+        }));
+      } else if (reason !== 'refusal') {
+        p.a.bidiOut[0]!.in.injectRead(createControlCodec(draft).encode({
+          type: 'FETCH_OK', requestId: varint(h.id), endOfTrack: 0, endLocation: { group: 7n, object: 1n },
+          parameters: new Map(), trackProperties: new Map([[reason === 'property' ? 0x4000n : 0x3en, [1n]]]),
+        }));
+      } else if (draft < 18) p.a.bidiOut[0]!.in.injectRead(createControlCodec(draft).encode({
+        type: 'REQUEST_ERROR', requestId: varint(h.id), errorCode: 0n, retryInterval: 0n, errorReason: 'miss', requestKind: 'FETCH',
+      }));
+      else await p.server.rejectFetch(h.id, 0n, 'miss');
+      await flush(256);
+      expect.soft(routing(p.client).recentlyCancelledFetches.has(h.id)).toBe(false);
+      expect(response).toHaveBeenCalledOnce();
+      const result = response.mock.calls[0]![0];
+      if (reason === 'property') expect.soft(result?.message).toContain('unsupported Mandatory Track Property');
+      else if (reason === 'malformed') expect.soft(p.errors[0]?.message).toContain('Track rejected');
+      else expect(result.errorReason).toBe('miss');
+      expect(p.client.session.state).toBe('established');
+      if (draft >= 18) {
+        const writer = (await p.b.createUnidirectionalStream()).getWriter();
+        await writer.write(encodeFetchHeader({ requestId: h.id })); await flush(256);
+        expect(p.client.session.state).toBe('closed');
+        expect(p.a.closeInfo?.reason).toContain('not a live FETCH');
+      }
+    });
+  }
 });

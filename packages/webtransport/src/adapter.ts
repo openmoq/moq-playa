@@ -614,7 +614,8 @@ export class MoqtConnection {
    * arrives — the same lossless trade-off the Session makes for crossed-terminal
    * shadows; the entry is otherwise reclaimed the instant its one late stream lands.
    */
-  private recentlyCancelledFetches = new Set<bigint>();
+  // Retain only the delivery mode for a late stream, never the receiver.
+  private recentlyCancelledFetches = new Map<bigint, boolean>();
 
   /**
    * Requested Group Order per FETCH request ID (draft-18). The fetch-object
@@ -997,7 +998,10 @@ export class MoqtConnection {
     if (this.fetchReceivers) {
       const receivers = [...this.fetchReceivers.values()];
       this.fetchReceivers.clear();
-      for (const receiver of receivers) receiver.finish('local-discard');
+      for (const receiver of receivers) {
+        if (receiver.exclusive) receiver.respond(reason);
+        receiver.finish(receiver.exclusive ? 'error' : 'local-discard');
+      }
     }
     this.fillStreams.clear();
     for (const pending of this.pendingFillHeaders.values()) pending.finish(false);
@@ -1151,10 +1155,11 @@ export class MoqtConnection {
   }
 
   /** Fire `onError` for a request/stream failure at most once per Error instance. */
-  private reportStreamError(error: Error, source: 'control' | 'data' = 'control'): void {
+  private reportStreamError(error: Error, source: 'control' | 'data' = 'control', requestId?: bigint): void {
     if (this.reportedStreamErrors.has(error)) return;
     this.reportedStreamErrors.add(error);
     const isFatal = error instanceof ProtocolViolationError;
+    if (!isFatal && requestId !== undefined && this.fetchReceivers?.get(requestId)?.exclusive) return;
     const protocolCode = isFatal ? this.violationCode(error.code)
       : (error as Error & { streamErrorCode?: number }).streamErrorCode;
     // Draft 18 §3.3.2 / draft 22 §6.4.2.3: a reset ends only its request.
@@ -1844,7 +1849,7 @@ export class MoqtConnection {
       }));
       // Surface request-stream failures (unsolicited/wrong-typed response) at once,
       // de-duped against the response-consumer path (same Error instance).
-      this.uniPair.onStreamError = (err) => this.reportStreamError(err);
+      this.uniPair.onStreamError = (err, id) => this.reportStreamError(err, 'control', id);
       // A peer REQUEST_UPDATE on an open outbound PUBLISH stream (§10.9).
       this.uniPair.onPeerRequestUpdate = (originalRequestId, message) =>
         this.handleOutboundPublishPeerUpdate(originalRequestId, message);
@@ -2473,7 +2478,7 @@ export class MoqtConnection {
       this.pendingGenericSubscriptions.delete(stream.requestId);
       this.settlePendingAliasOwnership(stream.requestId);
       // De-duped: the topology's onStreamError path carries the same Error.
-      this.reportStreamError(error);
+      this.reportStreamError(error, 'control', stream.requestId);
     }
   }
 
@@ -2829,7 +2834,12 @@ export class MoqtConnection {
       if (close) this.notifyClose(close, 'FETCH_OK rejected');
       return;
     }
-    const suppress = this.handleRawSubControlMessage(message) || crossed;
+    const receiver = this.fetchReceivers?.get(message.requestId);
+    if (receiver?.exclusive && !crossed) {
+      if (receiver.closed) this.fetchReceivers!.delete(message.requestId);
+      receiver.respond(message);
+    }
+    const suppress = receiver?.exclusive || this.handleRawSubControlMessage(message) || crossed;
     if (!suppress) this.onMessage?.(message);
     this.settleFillHeaders();
     await this.executeActions(actions);
@@ -3001,6 +3011,14 @@ export class MoqtConnection {
     this.settlePendingAliasOwnership(requestId, alias);
     const cancelled = malformed ? this.executeActions(this.session.handleMalformedTrack(requestId)) : undefined;
     if (!malformed) this.session.rollbackRequest(requestId, { retainCancellationProvenance: true });
+    const receiver = this.fetchReceivers?.get(requestId);
+    if (!malformed && receiver?.exclusive) {
+      const stopped = this.fenceFetchCancellation(requestId, receiver.closed);
+      receiver.respond(err);
+      this.finishFetchReceiver(receiver, 'error');
+      await this.cancelFetchTransport(requestId, stopped);
+      return;
+    }
     this.onError?.(err);
     if (cancelled) await cancelled;
     await this.uniPair!.cancelRequest(requestId); // request-local refusal or semantic cancellation
@@ -4455,9 +4473,13 @@ export class MoqtConnection {
       const id = BigInt(msg.requestId);
       const receiver = this.fetchReceivers?.get(id);
       if (receiver) {
-        const stopped = this.fenceFetchCancellation(id, this.session.getFetch(id)?.dataFinished ?? false);
+        // Session processing already reclaimed the request. A retained closed
+        // receiver saw FIN, so there is no outstanding stream to discard.
+        const stopped = this.fenceFetchCancellation(id, receiver.closed);
+        receiver.respond(msg);
         this.finishFetchReceiver(receiver, 'error');
         this.swallow(() => this.cancelFetchTransport(id, stopped));
+        if (receiver.exclusive) return true;
       }
     }
     // A request refused with REQUEST_ERROR can never PUBLISH_DONE — reclaim its
@@ -5288,7 +5310,7 @@ export class MoqtConnection {
       const open = this.fillStreams.get(fillId);
       if (open === undefined) {
         // One-shot marker: the FETCH_HEADER handler discards the late fill stream.
-        if (this.session.cancelFillRequest(fillId)) this.recentlyCancelledFetches.add(fillId);
+        if (this.session.cancelFillRequest(fillId)) this.recentlyCancelledFetches.set(fillId, false);
         this.pendingFillHeaders.get(fillId)?.finish(false);
         continue;
       }
@@ -5334,7 +5356,11 @@ export class MoqtConnection {
       this.fetchGroupOrder.delete(owner.requestId);
       this.session.handleFetchStreamFinished(owner.requestId);
     }
-    this.finishFetchReceiver(owner, terminal);
+    // Data may finish before the response. Keep only the response registration.
+    if (owner.exclusive && this.session.getFetch(owner.requestId)) {
+      owner.finish(terminal);
+      if (terminal !== 'fin') this.swallow(() => this.fetchCancel(owner.requestId));
+    } else this.finishFetchReceiver(owner, terminal);
     this.swallow(() => this.closeCompletedFetchRequest(owner.requestId));
   }
 
@@ -5413,7 +5439,7 @@ export class MoqtConnection {
   }
 
   private fenceFetchCancellation(requestId: bigint, dataFinished = false): { opened: boolean; stopped: Promise<void> } {
-    if (!dataFinished) this.recentlyCancelledFetches.add(requestId);
+    if (!dataFinished) this.recentlyCancelledFetches.set(requestId, this.fetchReceivers?.get(requestId)?.exclusive ?? false);
     const streamId = this.fetchStreams.get(requestId);
     const reader = streamId === undefined ? undefined : this.dataStreamReaders.get(streamId);
     // Start physical cancellation before finalization can release/remove the reader.
@@ -7533,11 +7559,12 @@ export class MoqtConnection {
   ): Promise<void> {
     this.settleEndedUpdates();
     this.settlePublicationLifetimes();
-    const fetchDataStops = new Map<bigint, { opened: boolean; stopped: Promise<void> }>();
+    const fetchDataStops = new Map<bigint, { exclusive: boolean; opened: boolean; stopped: Promise<void> }>();
     for (const action of actions) {
       if (action.type === 'cancel_request' && action.fetchDataError) {
-        fetchDataStops.set(action.requestId, this.fenceFetchCancellation(action.requestId, action.fetchDataFinished));
         const receiver = this.fetchReceivers?.get(action.requestId);
+        fetchDataStops.set(action.requestId, { exclusive: receiver?.exclusive ?? false,
+          ...this.fenceFetchCancellation(action.requestId, action.fetchDataFinished) });
         if (receiver) this.finishFetchReceiver(receiver, 'error');
       }
     }
@@ -7548,6 +7575,7 @@ export class MoqtConnection {
         if (action.type !== 'cancel_request' || !action.malformedTrack) continue;
         malformedOwners.add(action.requestId);
         const receiver = this.fetchReceivers?.get(action.requestId);
+        const dataFinished = receiver?.closed;
         if (receiver) {
           const sid = this.fetchStreams.get(action.requestId);
           const reader = sid === undefined ? undefined : this.dataStreamReaders.get(sid);
@@ -7556,8 +7584,10 @@ export class MoqtConnection {
         }
         const sub = this.session.getSubscription(action.requestId) ?? this.session.getIncomingSubscription(action.requestId);
         if (sub?.trackAlias !== undefined) aliases.add(sub.trackAlias);
-        if (this.session.getFetch(action.requestId)) this.recentlyCancelledFetches.add(action.requestId);
-        for (const id of this.session.expectedFillsOf(action.requestId)) this.recentlyCancelledFetches.add(id);
+        if (!dataFinished && this.session.getFetch(action.requestId)) {
+          this.recentlyCancelledFetches.set(action.requestId, receiver?.exclusive ?? false);
+        }
+        for (const id of this.session.expectedFillsOf(action.requestId)) this.recentlyCancelledFetches.set(id, false);
       }
       // Fence every already-owned reader before the first request reset can wait.
       // These are live owner snapshots, not a historical Object ledger.
@@ -7575,7 +7605,7 @@ export class MoqtConnection {
       }
       for (const [id, fill] of this.fillStreams) {
         if (malformedOwners.has(fill.subscriptionId)) {
-          this.recentlyCancelledFetches.add(id);
+          this.recentlyCancelledFetches.set(id, false);
           const reader = this.dataStreamReaders.get(fill.streamId);
           if (reader) this.locallyDiscardedReaders.add(reader);
         }
@@ -7652,7 +7682,9 @@ export class MoqtConnection {
         }
         case 'cancel_request': {
           if (action.fetchDataError) {
-            await this.cancelFetchTransport(action.requestId, fetchDataStops.get(action.requestId)!);
+            const stop = fetchDataStops.get(action.requestId)!;
+            await this.cancelFetchTransport(action.requestId, stop);
+            if (stop.exclusive) break;
             this.onError?.(new MoqtConnectionError(action.reason, { errorSource: 'data', isFatal: false }));
             break;
           }
@@ -7680,7 +7712,6 @@ export class MoqtConnection {
             } else {
               if (alias !== undefined) this.armSubscriberAliasTeardown(alias);
               if (this.session.getFetch(action.requestId)) {
-                this.recentlyCancelledFetches.add(action.requestId);
                 const sid = this.fetchStreams.get(action.requestId);
                 const reader = sid === undefined ? undefined : this.dataStreamReaders.get(sid);
                 if (sid !== undefined && reader) await this.discardLocalReader(sid, reader, new Error(action.reason));
@@ -9214,11 +9245,12 @@ export class MoqtConnection {
         // finally's reader cleanup) and CONSUME the one-shot marker (a cancellation
         // has at most one such stream; consuming keeps the marker set from lingering).
         if (this.recentlyCancelledFetches.has(fetchReqId)) {
+          const exclusive = this.recentlyCancelledFetches.get(fetchReqId);
           this.recentlyCancelledFetches.delete(fetchReqId);
           await this.discardLocalReader(
             streamId, reader, new Error('FETCH cancelled — late data stream discarded'),
           );
-          this.onStreamClosed?.(streamId, undefined, 'local-discard');
+          if (!exclusive) this.onStreamClosed?.(streamId, undefined, 'local-discard');
           return;
         }
         // §11.4.4: a FETCH response uses EXACTLY ONE unidirectional stream. A second
@@ -9245,7 +9277,7 @@ export class MoqtConnection {
         });
         // Gate: the callback above may have torn this stream down.
         if (this.locallyDiscardedReaders.has(reader)) {
-          this.onStreamClosed?.(streamId, undefined, 'local-discard');
+          if (!fetchReceiver?.exclusive) this.onStreamClosed?.(streamId, undefined, 'local-discard');
           return;
         }
         this.observedQlogEvent?.({
@@ -9255,10 +9287,10 @@ export class MoqtConnection {
         });
         // Gate: the callback above may have torn this stream down.
         if (this.locallyDiscardedReaders.has(reader)) {
-          this.onStreamClosed?.(streamId, undefined, 'local-discard');
+          if (!fetchReceiver?.exclusive) this.onStreamClosed?.(streamId, undefined, 'local-discard');
           return;
         }
-        this.onDataStream?.(streamId, { type: 'fetch', header });
+        if (!fetchReceiver?.exclusive) this.onDataStream?.(streamId, { type: 'fetch', header });
         // Phase 2: Decode fetch objects. draft-18 has its own object format
         // (group-order-aware deltas, End-of-Range prior rules) and correlates by
         // FETCH_HEADER.requestId — not by a (fabricated) track alias.
@@ -9269,7 +9301,7 @@ export class MoqtConnection {
 
       this.endStreamReception(reader, readTerminal);
       if (fetchReceiver) this.finishFetchReceiverData(fetchReceiver, streamId, terminalKind(readTerminal));
-      this.onStreamClosed?.(streamId, undefined, terminalKind(readTerminal));
+      if (!fetchReceiver?.exclusive) this.onStreamClosed?.(streamId, undefined, terminalKind(readTerminal));
     } catch (err) {
       // §10.4, §10.4.2, §10.4.4, §10.2.1.2: Protocol violations on data
       // streams MUST close the session with PROTOCOL_VIOLATION.
@@ -9305,7 +9337,7 @@ export class MoqtConnection {
       this.objectReception?.interrupt(reader,
         locallyDiscarded ? 'local-discard' : terminated ? 'connection-closed' : terminal === 'reset' ? 'reset' : 'error',
         terminal === 'reset' ? streamErrorCode! : null);
-      if (terminal === 'error' && !terminated) {
+      if (terminal === 'error' && !terminated && !fetchReceiver?.exclusive) {
         // Not a RESET_STREAM and not our own teardown — a genuine failure.
         this.onError?.(new MoqtConnectionError(
           err instanceof Error ? err.message : String(err),
@@ -9319,7 +9351,7 @@ export class MoqtConnection {
       if (fetchReceiver) this.finishFetchReceiverData(fetchReceiver, streamId, terminal);
       // ONLY a peer reset carries a code. Holding that invariant keeps a legacy
       // two-argument listener from reading our own cancellation as a reset.
-      this.onStreamClosed?.(
+      if (!fetchReceiver?.exclusive) this.onStreamClosed?.(
         streamId,
         terminal === 'reset' ? streamErrorCode : undefined,
         terminal,

@@ -1,4 +1,4 @@
-import type { MoqtObject } from '@openmoq/transport';
+import type { FetchOk, RequestErrorMsg, MoqtObject } from '@openmoq/transport';
 import type { DataStreamTerminal } from './adapter.js';
 
 /** Local ownership of one FETCH; this context is never sent on the wire. */
@@ -16,6 +16,19 @@ export interface FetchReceiveContext {
  * here are not also delivered to the connection's generic onObject callback.
  */
 export interface FetchReceiver {
+  /**
+   * Claim the response and stream lifecycle too. Otherwise connection callbacks
+   * still report control, stream open/close and errors. Session and malformed
+   * track errors always keep their normal scope. Use fetchCancel to stop.
+   */
+  readonly exclusive?: boolean;
+  /**
+   * Exclusive only. May follow onClosed('fin') when data wins the race.
+   * A refusal or local failure before acceptance supplies the request error
+   * or an Error. Cancellation aborts the signal and suppresses pending replies.
+   * Observer completion never delays protocol processing.
+   */
+  onResponse?(response: FetchOk | RequestErrorMsg | Error, context: FetchReceiveContext): void;
   /** Settlement admits the next Object on this FETCH's single data stream. */
   onObject(object: MoqtObject, context: FetchReceiveContext): void | Promise<void>;
   /** Exactly once; observer completion never delays teardown. */
@@ -31,6 +44,15 @@ export class FetchReceiverState {
   context: FetchReceiveContext;
   closed = false;
   requestStarted = false;
+  readonly exclusive: boolean;
+  private responded = false;
+
+  respond(response: FetchOk | RequestErrorMsg | Error): void {
+    if (!this.exclusive || this.responded) return;
+    this.responded = true;
+    try { void Promise.resolve(this.receiver.onResponse?.(response, this.context)).catch(() => {}); }
+    catch { /* a response observer cannot interrupt teardown */ }
+  }
   private interruption?: ReceiveResult;
   private wake: ((result: ReceiveResult) => void) | undefined;
 
@@ -42,6 +64,7 @@ export class FetchReceiverState {
   }
 
   constructor(readonly requestId: bigint, private readonly receiver: FetchReceiver) {
+    this.exclusive = receiver.exclusive === true;
     this.context = Object.freeze({ requestId, streamId: null, signal: this.controller.signal });
   }
 
@@ -75,6 +98,10 @@ export class FetchReceiverState {
   }
 
   finish(terminal: DataStreamTerminal): void {
+    if (this.exclusive && terminal !== 'fin') {
+      this.controller.abort();
+      if (terminal !== 'local-discard') this.respond(new Error(`FETCH ended with ${terminal}`));
+    }
     if (this.closed) return;
     this.closed = true;
     this.interrupt({ kind: 'stopped' });

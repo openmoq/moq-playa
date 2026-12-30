@@ -196,7 +196,7 @@ export class UniPairTopology {
   /** Called when a request stream fails (e.g. unsolicited / wrong-typed
    *  response), so the owner can surface the error immediately rather than only
    *  on a later operation. */
-  onStreamError?: (error: Error) => void;
+  onStreamError?: (error: Error, requestId?: bigint) => void;
 
   /** Called for each CONTROL-stream message received AFTER the initial SETUP —
    *  in draft-18 that is GOAWAY (§10.4). The owner feeds it to the session and
@@ -581,7 +581,7 @@ export class UniPairTopology {
     void ctx.closed
       .catch((err) => {
         closedClean = false; // a reset/failure — NOT a clean FIN
-        this.onStreamError?.(err instanceof Error ? err : new Error(String(err)));
+        this.onStreamError?.(err instanceof Error ? err : new Error(String(err)), requestId);
       })
       .finally(() => {
         if (this.contexts.get(requestId) === ctx) {
