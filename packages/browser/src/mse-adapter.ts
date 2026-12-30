@@ -1476,22 +1476,61 @@ export class MseMediaSource implements MediaSourceLike {
     return new Promise((resolve, reject) => {
       let done = false, assigning = false, completed = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let retry: ReturnType<typeof setTimeout> | undefined;
+      let initial = true, ignoredAt: number | undefined;
       const wakes = ['loadeddata', 'canplay', 'progress', 'timeupdate'];
       const cleanup = () => {
         done = true;
         if (timer !== undefined) clearTimeout(timer);
+        if (retry !== undefined) clearTimeout(retry);
         this.video.removeEventListener('seeked', onSeeked);
         this.video.removeEventListener('error', evaluate);
         for (const event of wakes) this.video.removeEventListener(event, evaluate);
         if (state.cancelPosition === fail) state.cancelPosition = null;
       };
       const fail = (error: Error) => { if (!done) { cleanup(); reject(error); } };
+      const assign = () => {
+        initial = false;
+        const before = this.video.currentTime, prior = ignoredAt;
+        // Once another owner moves the clock, never resume this retry.
+        ignoredAt = undefined;
+        if (prior !== undefined && (before !== prior || this.video.seeking)) return;
+        let target = time, covered = false;
+        try {
+          const ranges = this.video.buffered;
+          for (let i = 0; ranges && i < ranges.length; i++) {
+            const start = ranges.start(i), end = ranges.end(i);
+            if (start <= time && time <= end) {
+              covered = time < end || (time === 0 && start === 0);
+              break;
+            }
+            // Native timestamps can round just beyond the parsed frame start.
+            if (time < start && start <= time + 0.000002 && start < end) { target = start; covered = true; break; }
+          }
+        } catch { /* Native clamping still works without a buffered snapshot. */ }
+        if (!this.seekCurrent(state) || done) return;
+        // Only a covered fresh zero can settle without a seeked witness.
+        if (target === 0 && before === 0 && !this.video.seeking) {
+          if (covered) { completed = true; return; }
+        } else if (prior === undefined || covered) {
+          this.video.currentTime = target;
+          if (completed || this.video.seeking || this.video.currentTime !== before) return;
+        }
+        ignoredAt = before;
+      };
       const evaluate = () => {
         if (done || assigning) return;
         if (!this.seekCurrent(state)) { fail(new DOMException('Seek resource retired', 'AbortError')); return; }
         try {
           const error = this.video.error;
           if (error) { fail(new Error(`Native media error ${error.code}: ${error.message}`)); return; }
+          if (!completed && (initial || ignoredAt !== undefined)) {
+            assigning = true;
+            try { assign(); } finally { assigning = false; }
+            if (!this.seekCurrent(state) || done) { fail(new DOMException('Seek resource retired', 'AbortError')); return; }
+            // Paused elements may emit no event when more media arrives.
+            if (ignoredAt !== undefined && retry === undefined) retry = setTimeout(() => { retry = undefined; evaluate(); }, 25);
+          }
           if (!completed) return;
           const sample = this.seekSample(state);
           if (done) return;
@@ -1506,13 +1545,7 @@ export class MseMediaSource implements MediaSourceLike {
       for (const event of wakes) this.video.addEventListener(event, evaluate);
       // Application policy shared with startup, not an HTML seek-time guarantee.
       timer = setTimeout(() => { evaluate(); if (!done) fail(new DOMException('Native seek completion unproven', 'TimeoutError')); }, STARTUP_SEEK_TIMEOUT_MS);
-      try {
-        // Fresh zero may already be ready; setting the official position alone
-        // does not prove a changed seek complete. Its seeked witness is required.
-        if (time === 0 && this.video.currentTime === 0 && !this.video.seeking) completed = true;
-        else { assigning = true; this.video.currentTime = time; assigning = false; }
-        evaluate();
-      } catch (error) { fail(error instanceof Error ? error : new Error(String(error))); }
+      evaluate();
     });
   }
 

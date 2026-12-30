@@ -13,6 +13,33 @@ class SeekVideo extends MockVideoElement {
   override removeAttribute(name: string): void { if (name === 'src') this.src = ''; }
 }
 
+// Model the shared range after AAC priming and native microsecond rounding.
+// An empty seekable range silently ignores assignments.
+class BufferedSeekVideo extends SeekVideo {
+  clampToSeekable = false;
+  readonly attempts: number[] = [];
+  override modelSeekLifecycle = true;
+
+  setMedia(start: number, videoEnd: number, audioEnd: number, priming: number): void {
+    const rounded = (seconds: number) => Math.round(seconds * 1e6) / 1e6;
+    const end = rounded(Math.min(videoEnd, audioEnd - priming));
+    this.buffered = makeTimeRanges(end > rounded(start) ? [[rounded(start), end]] : []);
+    if (!this.seekCount) this.readyState = 1;
+  }
+
+  override get currentTime(): number { return super.currentTime; }
+  override set currentTime(time: number) {
+    this.attempts.push(time);
+    if (!this.buffered.length) return;
+    const start = this.buffered.start(0), end = this.buffered.end(0);
+    if (start >= end) return;
+    if (this.clampToSeekable) time = Math.min(end, Math.max(start, time));
+    else if (time < start || time >= end) return;
+    super.currentTime = Math.round(time * 1e6) / 1e6;
+    this.readyState = 2;
+  }
+}
+
 const config = { video: { codec: 'avc1.640028', initData: buildInit({
   trackId: 1, timescale: 1000, handler: 'vide',
 }) } };
@@ -42,8 +69,8 @@ afterEach(() => {
   vi.restoreAllMocks(); vi.useRealTimers(); vi.unstubAllGlobals();
 });
 
-function fixture(options: { stallThresholdMs?: number } = {}) {
-  const video = new SeekVideo(); video.paused = true;
+function fixture(options: { stallThresholdMs?: number } = {}, video = new SeekVideo()) {
+  video.paused = true;
   const adapter = new MseMediaSource(video as unknown as HTMLVideoElement,
     { reorderWindowMs: 0, maxAheadSec: Infinity, ...options });
   adapters.push(adapter);
@@ -184,6 +211,137 @@ describe('owned native MSE seek resource', () => {
     expect(video.playCalls).toBe(0);
     expect(video.paused).toBe(true);
     expect(() => resource.setPlaybackIntent(true)).toThrow();
+  });
+
+  it('reports the native clamp at the edited seekable end', async () => {
+    const video = new BufferedSeekVideo(), resource = fixture({}, video).adapter.beginSeek({});
+    await initialized(resource);
+    video.clampToSeekable = true;
+    video.setMedia(30, 32, 31.018666, 1024 / 48000);
+    const result = resource.position(30.999);
+    await settle();
+    vi.advanceTimersByTime(2000);
+    await expect(result).resolves.toMatchObject({ currentTime: 30.997333 });
+    expect(video.attempts).toEqual([30.999]);
+  });
+
+  it.each(['missing', 'throwing'])('allows a native seek with temporarily %s buffered', async mode => {
+    const { adapter, video } = fixture(), resource = adapter.beginSeek({});
+    const source = await initialized(resource);
+    video.modelSeekLifecycle = true;
+    Object.defineProperty(video, 'buffered', { configurable: true, get() {
+      if (mode === 'throwing') throw new Error('unavailable');
+      return undefined;
+    } });
+    const result = resource.position(5);
+    Object.defineProperty(video, 'buffered', { configurable: true, writable: true, value: source.videoBuffer.buffered });
+    coverage(video, source);
+    await expect(result).resolves.toMatchObject({ currentTime: 5 });
+  });
+
+  it('keeps the inclusive end instead of jumping to a nearby start', async () => {
+    const { adapter, video } = fixture(), resource = adapter.beginSeek({});
+    await initialized(resource);
+    video.modelSeekLifecycle = true;
+    video.readyState = 2;
+    video.buffered = makeTimeRanges([[0, 5], [5.000002, 10]]);
+    expect((await resource.position(5)).currentTime).toBe(5);
+  });
+
+  it('never adjusts or retries into an empty interval', async () => {
+    const video = new BufferedSeekVideo(), resource = fixture({}, video).adapter.beginSeek({});
+    await initialized(resource);
+    video.buffered = makeTimeRanges([[5.000001, 5.000001]]);
+    const result = resource.position(5);
+    vi.advanceTimersByTime(100);
+    resource.cancel();
+    await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+    expect(video.attempts).toEqual([5]);
+  });
+
+  it('ignores progress reentering a retry through buffered', async () => {
+    const video = new BufferedSeekVideo(), resource = fixture({}, video).adapter.beginSeek({});
+    await initialized(resource);
+    const result = resource.position(5);
+    video.setMedia(5, 6, 6, 0);
+    const ranges = video.buffered;
+    let fired = false;
+    Object.defineProperty(video, 'buffered', { configurable: true, set() {}, get() {
+      if (!fired) { fired = true; video.fire('progress'); }
+      return ranges;
+    } });
+    video.fire('progress');
+    await result;
+    expect(video.attempts).toEqual([5, 5]);
+  });
+
+  it('rejects immediately when reading buffered detaches the element', async () => {
+    const { adapter, video } = fixture(), resource = adapter.beginSeek({});
+    await initialized(resource);
+    Object.defineProperty(video, 'buffered', { configurable: true, set() {}, get() {
+      video.src = 'blob:replacement';
+      return makeTimeRanges([]);
+    } });
+    const rejected = vi.fn();
+    void resource.position(5).catch(rejected);
+    await settle();
+    expect(rejected).toHaveBeenCalledWith(expect.objectContaining({ name: 'AbortError' }));
+    expect(video.seekCount).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('withdraws retries permanently when the clock moves away and back', async () => {
+    const video = new BufferedSeekVideo(), resource = fixture({}, video).adapter.beginSeek({});
+    await initialized(resource);
+    const result = resource.position(5);
+    video.advancePlayback(3); video.fire('timeupdate');
+    video.advancePlayback(0); video.setMedia(5, 6, 6, 0);
+    vi.advanceTimersByTime(100);
+    resource.cancel();
+    await expect(result).rejects.toMatchObject({ name: 'AbortError' });
+    expect(video.attempts).toEqual([5]);
+  });
+
+  it.each([0, 0.000002])('waits for delayed coverage at %s on a fresh zero seek', async start => {
+    const video = new BufferedSeekVideo(), resource = fixture({}, video).adapter.beginSeek({});
+    await initialized(resource);
+    const landed = vi.fn();
+    void resource.position(0).then(landed, () => {});
+    video.setMedia(start, 6, 6, 0);
+    video.readyState = 2;
+    await vi.advanceTimersByTimeAsync(100);
+    expect(landed).toHaveBeenCalledWith(expect.objectContaining({ currentTime: start }));
+    expect(video.attempts).toEqual(start ? [start] : []);
+  });
+
+  it('retries an ignored seek when edited audio reaches the rounded video start without an element event', async () => {
+    const video = new BufferedSeekVideo(), { adapter } = fixture({}, video);
+    const resource = adapter.beginSeek({});
+    await initialized(resource);
+    const start = 121 / 24, priming = 1024 / 48000;
+    video.setMedia(start, start + 6, start + 0.01, priming);
+    const result = expect(resource.position(start)).resolves.toMatchObject({ currentTime: 5.041667 });
+    expect(video.attempts).toEqual([start]);
+    expect(video.currentTime).toBe(0);
+    expect(video.seeking).toBe(false);
+    video.setMedia(start, start + 6, start + 6, priming);
+    await vi.advanceTimersByTimeAsync(100);
+    vi.advanceTimersByTime(1900);
+    await result;
+    expect(video.attempts).toEqual([start, 5.041667]);
+    expect(video.playCalls).toBe(0);
+  });
+
+  it('uses the native start up to two microseconds after the target', async () => {
+    const video = new BufferedSeekVideo(), { adapter } = fixture({}, video);
+    const resource = adapter.beginSeek({});
+    await initialized(resource);
+    video.setMedia(5.000002, 6, 6, 0);
+    const result = expect(resource.position(5)).resolves.toMatchObject({ currentTime: 5.000002 });
+    await vi.advanceTimersByTimeAsync(100);
+    vi.advanceTimersByTime(1900);
+    await result;
+    expect(video.attempts).toEqual([5.000002]);
   });
 
   it('positions an already-ready fresh zero without a native seeked event', async () => {
