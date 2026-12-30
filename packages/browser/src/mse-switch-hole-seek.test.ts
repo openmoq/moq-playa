@@ -84,7 +84,7 @@ const refusals: [string, (f: Awaited<ReturnType<typeof ready>>) => void, Partial
   ['play intent is withdrawn', f => { f.adapter.setPlaybackIntent(false); f.video.paused = false; }, {}],
   ['the element is paused', f => { f.video.paused = true; }, {}],
   ['the track did not change', () => {}, { track: 'high' }],
-  ['the hole is wider than the bound', () => {}, { v: [[0, 1.9], [4, 5]] }],
+  ['the hole is wider than the bound', () => {}, { v: [[0, 1.9], [6, 7]] }],
   ['audio does not reach past the landing', () => {}, { a: [[0, 4.2]] }],
   ['there is no hole', () => {}, { v: [[0, 5]] }],
   ['old video is still playing out', () => {}, { at: 2.8 }],
@@ -152,5 +152,13 @@ it('plays out the last of a range before crossing the hole after it', async () =
   try {
     for (const at of [4.3, 4.35, 4.4]) await f.append(at, [[0, 3], [4, 4.47], [6, 6.6]]);
     expect(f.video.seekCount).toBe(0);
+  } finally { f.adapter.destroy(); }
+});
+
+it.each([2.53, 4])('crosses a %d s switch hole, wider than an ordinary jump may', async width => {
+  const f = await ready();
+  try {
+    for (const at of [3.3, 3.4, 3.5]) await f.append(at, [[0, 3], [3 + width, 4.5 + width]]);
+    expect(f.jumps).toHaveLength(1); expect(f.video.currentTime).toBeCloseTo(3.01 + width, 5); expect(f.errors).toEqual([]);
   } finally { f.adapter.destroy(); }
 });

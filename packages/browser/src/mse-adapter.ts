@@ -902,6 +902,9 @@ export class MseMediaSource implements MediaSourceLike {
   private static readonly GAP_WIDE_HOLE_FATAL_MS = 10_000;
   /** How long after a video track change a hole may still be crossed at once. */
   private static readonly SWITCH_SEEK_WINDOW_MS = 15_000;
+  /** Widest switch hole crossed at once. Above GAP_JUMP_MAX_HOLE_SEC because the old
+   * track has ended and the new one starts past the hole, so waiting rarely fills it. */
+  private static readonly SWITCH_SEEK_MAX_HOLE_SEC = 4.0;
   /** Frames (and, short of the hole, the clock) must be still this long first. */
   private static readonly SWITCH_SEEK_FLAT_MS = 150;
   /** Media both tracks need ahead for a seek in place, which skips nothing: live
@@ -2343,7 +2346,7 @@ export class MseMediaSource implements MediaSourceLike {
     if (next + 1 < ranges.length && ct >= ranges[next]![0]
         && ranges[next]![1] - ct < MseMediaSource.SWITCH_SEEK_INSIDE_MIN_SEC) next++;
     const from = ranges[next - 1]![1], start = ranges[next]![0], holeSec = start - from;
-    if (holeSec <= tol || holeSec > MseMediaSource.GAP_JUMP_MAX_HOLE_SEC + 1e-9) return;
+    if (holeSec <= tol || holeSec > MseMediaSource.SWITCH_SEEK_MAX_HOLE_SEC + 1e-9) return;
     // Past the old video's end, or stopped just short of it.
     if (ct < from && (nowMs - watch.timeAtMs < flatMs || from - ct >= MseMediaSource.GAP_EDGE_WINDOW_SEC)) return;
     const inside = ct >= start, to = inside ? ct : start + 0.01;

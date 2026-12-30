@@ -704,8 +704,8 @@ export interface MediaSourceLike extends VideoPlayoutCounters {
    * their existing startup behavior. This is the player's shared buffer target. */
   setLiveStartupCushion?(cushionUs: number | null): void;
 
-  /** Live playback: when a video switch leaves a hole of at most the gap-jump
-   * bound and frames have stopped at it, seek once as soon as both tracks can
+  /** Live playback: when a video switch leaves a hole of at most 4 s
+   * and frames have stopped at it, seek once as soon as both tracks can
    * play on, instead of waiting for the periodic checks. Off unless enabled. */
   setSwitchHoleSeek?(enabled: boolean): void;
 
