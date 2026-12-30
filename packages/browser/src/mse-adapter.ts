@@ -2337,8 +2337,11 @@ export class MseMediaSource implements MediaSourceLike {
     if (ranges === null) return;
     // The nearest hole whose far side the playhead has not played out.
     const tol = MseMediaSource.GAP_IDENTITY_TOLERANCE_SEC;
-    const next = ranges.findIndex(([, end], i) => i > 0 && end > ct);
+    let next = ranges.findIndex(([, end], i) => i > 0 && end > ct);
     if (next < 1) return;
+    // Nearly played out too: a later switch's hole is the one that holds playback.
+    if (next + 1 < ranges.length && ct >= ranges[next]![0]
+        && ranges[next]![1] - ct < MseMediaSource.SWITCH_SEEK_INSIDE_MIN_SEC) next++;
     const from = ranges[next - 1]![1], start = ranges[next]![0], holeSec = start - from;
     if (holeSec <= tol || holeSec > MseMediaSource.GAP_JUMP_MAX_HOLE_SEC + 1e-9) return;
     // Past the old video's end, or stopped just short of it.

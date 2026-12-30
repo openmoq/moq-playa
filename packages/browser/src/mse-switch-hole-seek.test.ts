@@ -137,3 +137,20 @@ it('a hole long after the switch keeps the ordinary wait', async () => {
     expect(f.video.seekCount).toBe(0);
   } finally { f.adapter.destroy(); }
 });
+
+it('crosses the second of two holes when the clock stopped just before it', async () => {
+  const f = await ready();
+  try {
+    f.video.advancePlayback(4.3);
+    for (let i = 0; i < 3; i++) await f.append(4.3, [[0, 3], [4, 4.47], [6, 6.6]]);
+    expect(f.jumps).toEqual([{ from: 4.3, to: f.video.currentTime }]); expect(f.video.currentTime).toBeCloseTo(6.01, 5);
+  } finally { f.adapter.destroy(); }
+});
+
+it('plays out the last of a range before crossing the hole after it', async () => {
+  const f = await ready();
+  try {
+    for (const at of [4.3, 4.35, 4.4]) await f.append(at, [[0, 3], [4, 4.47], [6, 6.6]]);
+    expect(f.video.seekCount).toBe(0);
+  } finally { f.adapter.destroy(); }
+});
