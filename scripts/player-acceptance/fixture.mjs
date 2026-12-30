@@ -7,12 +7,28 @@ import { createRequire } from 'node:module';
 
 const exec = promisify(execFile);
 
+// Ten complementary black/white pairs survive 10:1 downsampling in the page probe.
+function frameCode() {
+  const boxes = ['drawbox=x=0:y=100:w=600:h=100:color=black:t=fill'];
+  for (let bit = 0; bit < 10; bit++) {
+    const on = `mod(floor(n/${2 ** bit}),2)`;
+    const box = `drawbox=x=${60 * bit}:w=60:h=50:color=white:t=fill`;
+    boxes.push(`${box}:y=100:enable='${on}'`, `${box}:y=150:enable='not(${on})'`);
+  }
+  return boxes.join(',');
+}
+
 export async function prepareFixture(directory, namespace, frozen = false, signal, alternatives = false, audioCodec = 'aac', views = false, mux = {}) {
   const commands = [];
   const timing = {};
   const headers = {};
   const tracks = [];
-  const duration = 6;
+  const fractional = mux.seek === 'fractional';
+  const rate = fractional ? '30000/1001' : '24';
+  const fps = fractional ? 30000 / 1001 : 24;
+  const gop = mux.seek === 'long' ? 144 : fractional ? 16 : 12;
+  const segment = String(gop / fps);
+  const duration = mux.seek ? 30 : 6;
   const videoDefinitions = alternatives
     ? [[640, 360, 800000], [1280, 720, 1800000], [1920, 1080, 3500000]]
     : [[640, 360, 800000]];
@@ -24,11 +40,11 @@ export async function prepareFixture(directory, namespace, frozen = false, signa
       name: `video-${height}`, role: 'video', codec: config.codec,
       source: frozen
         ? 'testsrc2=size=640x360:rate=24,trim=end_frame=1,loop=loop=-1:size=1:start=0,setpts=N/(24*TB)'
-        : `testsrc2=size=${alternatives ? '1920x1080' : '640x360'}:rate=24`,
-      encoding: ['-an', '-vf', `drawbox=x=0:y=0:w=${alternatives ? 144 : 48}:h=${alternatives ? 144 : 48}:color=0x00ff00:t=fill,scale=${width}:${height}`,
+        : `testsrc2=size=${alternatives ? '1920x1080' : '640x360'}:rate=${rate}`,
+      encoding: ['-an', '-vf', mux.seek ? frameCode() : `drawbox=x=0:y=0:w=${alternatives ? 144 : 48}:h=${alternatives ? 144 : 48}:color=0x00ff00:t=fill,scale=${width}:${height}`,
         '-c:v', 'libx264', '-profile:v', 'baseline', '-level:v', config.level, '-pix_fmt', 'yuv420p',
-        '-preset', 'veryfast', '-b:v', String(bitrate), '-g', '12', '-keyint_min', '12', '-sc_threshold', '0', '-bf', '0'],
-      metadata: { width, height, framerate: 24, bitrate, altGroup: 1, label: `${height}p synthetic video` },
+        '-preset', 'veryfast', '-b:v', String(bitrate), '-g', String(gop), '-keyint_min', String(gop), '-sc_threshold', '0', '-bf', '0'],
+      metadata: { width, height, framerate: fps, bitrate, altGroup: 1, label: `${height}p synthetic video` },
     };
   });
   if (views) definitions.push({
@@ -42,12 +58,12 @@ export async function prepareFixture(directory, namespace, frozen = false, signa
   for (const [lang, frequency] of (alternatives ? [['en', 440], ['es', 880]] : [['en', 440]])) {
     definitions.push({
       name: `audio-${lang}`, role: 'audio', codec: audioCodec === 'opus' ? 'opus' : 'mp4a.40.2',
-      source: `sine=frequency=${frequency}:sample_rate=48000`,
+      source: mux.seek ? 'aevalsrc=0.15*sin(2*PI*(400*t+80*t*t)):s=48000' : `sine=frequency=${frequency}:sample_rate=48000`,
       encoding: ['-vn', '-c:a', audioCodec === 'opus' ? 'libopus' : 'aac',
         ...(audioCodec === 'opus' ? ['-frame_duration', '20'] : []), '-b:a', '128k', '-ar', '48000', '-ac', '2'],
       // Different language signals are distinct content, not a CMAF switching set.
       metadata: { samplerate: 48000, channelConfig: '2', bitrate: 128000, lang,
-        altGroup: lang === 'en' ? 2 : 3, label: `${lang}: ${frequency} Hz test signal (not speech)` },
+        altGroup: lang === 'en' ? 2 : 3, label: mux.seek ? 'Time signal' : `${lang}: ${frequency} Hz test signal (not speech)` },
     });
   }
   const hashes = {};
@@ -68,14 +84,24 @@ export async function prepareFixture(directory, namespace, frozen = false, signa
     const trackDir = join(directory, track.name);
     await mkdir(trackDir, { recursive: true });
     const args = ['-y', '-v', 'error', '-f', 'lavfi', '-i', track.source, '-t', String(duration),
-      ...track.encoding, '-f', 'dash', '-dash_segment_type', 'mp4', '-seg_duration', '0.5',
+      ...track.encoding, '-f', 'dash', '-dash_segment_type', 'mp4', '-seg_duration', segment,
       ...(track.role === 'video' && videoTimescale ? ['-format_options', `video_track_timescale=${videoTimescale}`] : []),
-      '-frag_duration', '0.5', '-use_template', '1', '-use_timeline', '0',
+      '-frag_duration', segment, '-use_template', '1', '-use_timeline', '0',
       '-init_seg_name', 'init.mp4', '-media_seg_name', 'chunk-$Number%03d$.m4s', join(trackDir, 'manifest.mpd')];
     await exec('ffmpeg', args, { timeout: 60000, signal });
     commands.push({ tool: 'ffmpeg', args });
     const chunks = (await readdir(trackDir)).filter((name) => /^chunk-\d+\.m4s$/.test(name)).sort();
     if (chunks.length < 4) throw new Error(`${track.name}: insufficient generated chunks`);
+    if (mux.seek === 'wrong-picture' && track.role === 'video') {
+      // Substitute pictures two seconds ahead only in history. Preserve the
+      // target decode times, timeline, audio and both live observations.
+      const { rebaseTfdtCopy } = await tsImport('../../examples/node-publisher/src/cmaf-loop-rebase.ts', import.meta.url);
+      const original = await Promise.all(chunks.map(name => readFile(join(trackDir, name))));
+      const { timescale } = provenanceTiming(await readFile(join(trackDir, 'init.mp4')), original);
+      for (let i = 2; i < 8; i++) {
+        await writeFile(join(trackDir, chunks[i]), rebaseTfdtCopy(original[i + 4], -2n * BigInt(timescale)));
+      }
+    }
     if (options.trackId !== undefined) {
       const rewritten = rewriteTrackIds(await readFile(join(trackDir, 'init.mp4')),
         await Promise.all(chunks.map(name => readFile(join(trackDir, name)))), options.trackId);
@@ -102,7 +128,7 @@ export async function prepareFixture(directory, namespace, frozen = false, signa
       init: 'init.mp4', chunks, ...track.metadata });
     loaded.push({ meta: tracks.at(-1), initData, chunks: chunkBytes });
   }
-  const fixture = { namespace: [namespace], renderGroup: 1, chunkDurationMs: 500, tracks };
+  const fixture = { namespace: [namespace], renderGroup: 1, chunkDurationMs: Math.round(1000 * gop / fps), tracks };
   await writeFile(join(directory, 'manifest.json'), `${JSON.stringify(fixture, null, 2)}\n`);
   const ffmpeg = (await exec('ffmpeg', ['-version'], { timeout: 10000, signal })).stdout.split('\n')[0];
   const alignment = inspectAlternatives(loaded);
@@ -123,10 +149,10 @@ export async function prepareFixture(directory, namespace, frozen = false, signa
     frozen, alternatives, views, audioCodec, mux, commands, sha256: hashes, headers, timing, alignment,
     ...(locmaf ? { locmaf, locmafProof: 'local encoder/decoder equality, not an independent conformance oracle' } : {}),
     ...(elementaryLoc ? { elementaryLoc, opusTiming: 'single-frame 20ms packets; MP4 final trim not carried into LOC' } : {}),
-    expected: { videoMarker: 'green top-left square covering 7.5% of width', videoFps: 24,
+    expected: { videoMarker: mux.seek ? '10-bit frame number, low bit left, white over black means one' : 'green top-left square covering 7.5% of width', videoFps: fps,
       videos: definitions.filter(track => track.role === 'video')
         .map(track => ({ name: track.name, width: track.metadata.width, height: track.metadata.height, altGroup: track.metadata.altGroup })),
-      audio: alternatives ? { 'audio-en': 440, 'audio-es': 880 } : { 'audio-en': 440 } } };
+      audio: mux.seek ? '400 + 160 Hz per second' : alternatives ? { 'audio-en': 440, 'audio-es': 880 } : { 'audio-en': 440 } } };
   await writeFile(join(directory, 'provenance.json'), `${JSON.stringify(provenance, null, 2)}\n`);
   return provenance;
 }

@@ -6,6 +6,7 @@ export interface PlaybackSample {
   presentedMediaTimeS: number;
   presentedFrames: number;
   pictureDigest: string;
+  frameCode?: number | null;
   pictureChange: number;
   markerRgb: number[];
   videoWidth: number;

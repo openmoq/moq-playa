@@ -13,6 +13,7 @@ import { assessVideoPresentation } from './presentation.mjs';
 import { prepareFixture } from './fixture.mjs';
 import { stopProcess as stop } from './shutdown.mjs';
 import { checkExampleViews } from './view-ui.mjs';
+import { seekCases, checkLiveSeek } from './live-seek.mjs';
 import { checkHandover } from './handover.mjs';
 import { assessWarmStart } from './warm-start.mjs';
 import { checkRenditionSwitch } from './rendition-switch.mjs';
@@ -41,6 +42,7 @@ const cmafAudioSwitches = [
   { name: 'cmaf-audio-language-switch-same-set', fixture: 'audioSwitchSameSet', audioSwitchMode: 'same-set', audioHz: 880 },
   { name: 'cmaf-audio-language-switch-reference-map', fixture: 'audioSwitchMapped', audioSwitchMode: 'reference-map', audioHz: 880 },
 ].filter(scenario => selectedCase === null || scenario.name === selectedCase);
+const seekCase = seekCases.find(item => item.name === selectedCase);
 const tailCase = ['cmaf-group-tail-ordinary', 'cmaf-group-tail-held'].includes(selectedCase);
 const tailExpectedLoss = tailCase && selectedCase.endsWith('-held') && process.env.PLAYER_TAIL_EXPECT_LOSS === '1';
 const onInterrupt = () => abort.abort(new Error('Playback test interrupted'));
@@ -169,7 +171,11 @@ try {
   const cert = new X509Certificate(await readFile(relayCert));
   const pin = cert.fingerprint256.replaceAll(':', '').toLowerCase();
   result.transport.serverCertificateSha256 = pin;
-  if (tailCase) {
+  if (seekCase) {
+    result.audioEvidence = 'Post-gain PCM swept tone, 400 Hz + 160 Hz per media second';
+    result.fixtures.seek = await prepareFixture(join(artifacts, 'seek'), namespace, false, abort.signal, false,
+      seekCase.version ? 'opus' : 'aac', false, { seek: seekCase.seek });
+  } else if (tailCase) {
     const fixtureDirectory = process.env.PLAYER_TAIL_FIXTURE ?? join(artifacts, 'moving');
     if (process.env.PLAYER_TAIL_FIXTURE) {
       result.fixtures.moving = JSON.parse(await readFile(join(fixtureDirectory, 'provenance.json'), 'utf8'));
@@ -270,6 +276,7 @@ try {
       version: 4, mode: 'media' },
   ].filter(scenario => scenario.name === selectedCase);
   const scenarios = [
+    ...(seekCase ? [{ ...seekCase, fixture: 'seek' }] : []),
     ...['ordinary', 'held'].map(mode => ({ name: `cmaf-group-tail-${mode}`, fixture: 'moving', tailMode: mode,
       silent: false, expectedFailure: mode === 'held' && tailExpectedLoss ? 'tail-loss-control' : null }))
       .filter(scenario => scenario.name === selectedCase),
@@ -375,6 +382,8 @@ try {
         ? ['--filter', '@moqt/example-node-relay', 'exec', 'tsx', '../../scripts/player-acceptance/warm-start-relay.ts']
         : ['--filter', '@moqt/example-node-relay', 'relay-server'],
       { HOST: '127.0.0.1', PORT: '0', DEMO_NAMESPACE: namespace, RELAY_CERT: relayCert, RELAY_KEY: relayKey,
+        ...(scenario.seek ? { DEMO_TRACK: 'audio-timeline', RELAY_HISTORY_GROUPS: '1600',
+          RELAY_HISTORY_OBJECTS: '2048', RELAY_HISTORY_BYTES: '16777216' } : {}),
         ...(scenario.view !== undefined || scenario.exampleViews ? { DEMO_TRACK: 'video-portrait' } : {}),
         // A shaped link queues seconds of media at the relay by design. The
         // default backlog (256 objects) sheds the session within ~5 s of audio,
@@ -399,7 +408,10 @@ try {
     const startLoopArgs = scenario.startLoop ? ['--start-loop', String(scenario.startLoop)] : [];
     const startPublisher = (name, relayUrl, fixture = scenario.fixture) => scenario.mixed ? launch(name, process.execPath, [
       'scripts/player-acceptance/mixed-publisher.mjs', relayUrl, join(artifacts, 'moving'), join(artifacts, 'loc'), scenario.mixed,
-    ], { RELAY_CERT: relayCert }) : launch(name, 'pnpm', scenario.version ? [
+    ], { RELAY_CERT: relayCert }) : launch(name, 'pnpm', scenario.seek ? [
+      '--filter', '@moqt/example-node-publisher', 'exec', 'tsx', '../../scripts/player-acceptance/seek-publisher.ts',
+      relayUrl, join(artifacts, fixture),
+    ] : scenario.version ? [
       '--filter', '@moqt/example-node-publisher', 'exec', 'tsx', 'src/publish-loc.ts',
       relayUrl, tailCase ? result.tailFixtureDirectory : join(artifacts, fixture), String(scenario.version), scenario.mode,
     ] : [
@@ -410,7 +422,8 @@ try {
     const publisher = startPublisher(`${scenario.name}-publisher`, relayUrl);
     const replacementPublisher = handover
       ? startPublisher(`${scenario.name}-replacement-publisher`, handover.target, scenario.replacementFixture ?? scenario.fixture) : null;
-    await waitForLine(publisher, /loop mode: (\d+ tracks established)/);
+    if (scenario.seek) scenario.publisherEpochMs = Number(await waitForLine(publisher, /seek: 2 tracks established; epoch_ms=(\d+)/));
+    else await waitForLine(publisher, /loop mode: (\d+ tracks established)/);
     if (replacementPublisher) await waitForLine(replacementPublisher, /loop mode: (\d+ tracks established)/);
     if (warmPeer) {
       // Observe publication before dialing; never spend the player's warm
@@ -425,7 +438,7 @@ try {
         await new Promise(resolve => setTimeout(resolve, 20));
       }
     }
-    if ((scenario.version || scenario.mixed === 'audio') && scenario.expected) {
+    if (!scenario.seek && (scenario.version || scenario.mixed === 'audio') && scenario.expected) {
       const epochUs = await waitForLine(publisher, /epoch_us=(\d+)/);
       scenario.expected.timestampDomain = scenario.mode ?? 'media';
       scenario.expected.publisherEpochMs = Number(epochUs) / 1000;
@@ -477,6 +490,7 @@ try {
       }
       const query = new URLSearchParams({ url: browserUrl, ns: namespace, hash: pin });
       if (scenario.abrTrace) { query.set('abr', '1'); query.set('lang', scenario.lang); }
+      if (scenario.seek) query.set('seek', '1');
       if (scenario.waitForPlay) query.set('waitForPlay', '1');
       if (scenario.tailMode) query.set('groupTail', scenario.tailMode);
       if (scenario.warm !== undefined) query.set('warm', scenario.warm ? '1' : '0');
@@ -575,7 +589,17 @@ try {
           assert.ok(caseResult.locmafLiveGroupsReadyAfterMs < 20000, 'LOCMAF live-group readiness deadline');
         }
         let observed;
-        if (scenario.tailMode) {
+        if (scenario.seek) {
+          caseResult.seek = { publisherEpochMs: scenario.publisherEpochMs };
+          const remaining = 24000 - (Date.now() - scenario.publisherEpochMs);
+          observed = await bounded(checkLiveSeek(page, caseResult.seek, scenario.seek, result.fixtures.seek), remaining, 'live seek');
+          const { failures, samples, startMs, targetMs } = caseResult.seek.history;
+          if (scenario.expectedFailure) {
+            assert.ok(samples.every(s => Math.abs(s.frameCode * 1000 / 24 - targetMs - (s.wallMs - startMs) - 2000) <= 300),
+              'Control must display the substituted pictures two seconds ahead');
+          }
+          caseResult.assessment = { passed: failures.length === 0, failures };
+        } else if (scenario.tailMode) {
           caseResult.groupTail = {};
           observed = await bounded(checkGroupTail(page, caseResult.groupTail, scenario.tailMode), 40000, 'tail observation');
           caseResult.assessment = tailExpectedLoss && caseResult.groupTail.retention.causalLoss
@@ -637,9 +661,14 @@ try {
           : scenario.mseProgramSwitch ? caseResult.mseProgramSwitch.assessment
           : scenario.programSwitch ? caseResult.programSwitch.assessment
             : scenario.audioSwitch ? caseResult.audioSwitch.assessment : assessPlayback(observed.samples, scenario.expected);
-        caseResult.presentationFailures = assessVideoPresentation(observed.samples);
+        // Frame output is replaced during seek. Compare draws only while
+        // the corresponding renderer owns the picture, across all three windows.
+        const presented = scenario.seek ? ['baseline', 'history', 'live'].flatMap(key => caseResult.seek[key].samples) : observed.samples;
+        caseResult.presentationFailures = assessVideoPresentation(presented);
         assert.deepEqual(caseResult.presentationFailures, [], 'Public video draw observation');
-        if (scenario.expected?.outputKind === 'canvas') {
+        if (scenario.seek) {
+          assert.equal(observed.decodedSource, null, 'Seek needs the built-in output factory');
+        } else if (scenario.expected?.outputKind === 'canvas') {
           assert.ok(observed.decodedSource?.matched > 0, 'No decoded source timestamp evidence');
           assert.deepEqual(observed.decodedSource.failures, [], 'Decoded source timestamp correlation');
         } else assert.equal(observed.decodedSource, null, 'MSE must not claim WebCodecs output evidence');
@@ -753,7 +782,7 @@ try {
         if (scenario.tailMode) assert.deepEqual(assessTailDiagnostics(caseResult.teardown.groupTail, 'before-player-destroy').failures, [], 'Loss-free diagnostics through teardown');
       }
       assert.deepEqual(pageErrors, [], 'Uncaught browser error');
-      if (scenario.manualSwitch || scenario.tailMode) {
+      if (scenario.manualSwitch || scenario.tailMode || scenario.seek) {
         assert.deepEqual(consoleLines.filter(line => line.type === 'error'), [], 'Native Chrome console error');
         assert.equal(httpErrorCount, 0, `HTTP errors: ${JSON.stringify(httpErrors)}`);
       }

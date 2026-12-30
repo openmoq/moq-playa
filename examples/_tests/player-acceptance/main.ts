@@ -1,3 +1,4 @@
+import { readFrameCode } from '../../../scripts/player-acceptance/seek-oracle.mjs';
 import { Player } from '@openmoq/playa';
 import { createWebTransport, MseMediaSource, WebCodecsVideoDecoder } from '@openmoq/browser';
 import { MoqtConnection, type WebTransportLike } from '@openmoq/webtransport';
@@ -19,6 +20,7 @@ import type { TailCheckpoint } from '../../../scripts/player-acceptance/group-ta
 const video = document.querySelector<HTMLVideoElement>('#video')!;
 const canvas = document.querySelector<HTMLCanvasElement>('#canvas')!;
 const params = new URLSearchParams(location.search);
+const seekTest = params.has('seek');
 const frameOutput = params.get('output') === 'canvas';
 const runtimeMedia = params.get('runtimeMedia') === '1';
 const webAudioOutput = params.has('audio') ? params.get('audio') === 'webcodecs' : frameOutput;
@@ -31,7 +33,9 @@ canvas.width = 640;
 canvas.height = 360;
 const audioObserver = webAudioOutput ? observeAudio() : undefined;
 const canvasObserver = frameOutput ? observeCanvas(canvas, () => audioObserver?.taps[0]?.context) : undefined;
-const decodedSource = frameOutput ? runtimeMedia ? observeProgramDecodedSource() : observeDecodedSource() : undefined;
+// A startup decoder override disables Playa's built-in frame preparation
+// factory. Seek needs that factory and reads the actual canvas instead.
+const decodedSource = frameOutput && !seekTest ? runtimeMedia ? observeProgramDecodedSource() : observeDecodedSource() : undefined;
 const pinHex = params.get('hash')!;
 if (!/^[a-f0-9]{64}$/.test(pinHex)) throw new Error('Missing local certificate pin');
 const pin = Uint8Array.from(pinHex.match(/../g)!, (byte) => parseInt(byte, 16)).buffer;
@@ -134,6 +138,9 @@ for (const type of ['ready', 'playing', 'statechange', 'error', 'stall', 'qualit
   'programchange', 'programchangefailed', 'viewchange', 'viewchangefailed'] as const) {
   player.on(type, (data) => events.push({ timeMs: performance.now(), type, data }));
 }
+if (seekTest) for (const type of ['seeking', 'seeked'] as const) {
+  player.on(type, data => events.push({ timeMs: performance.now(), type, data }));
+}
 if (runtimeMedia) for (const type of ['pause', 'play'] as const) {
   player.on(type, data => events.push({ timeMs: performance.now(), type, data }));
 }
@@ -203,6 +210,7 @@ function sample(): void {
     outputKind: frameOutput ? 'canvas' : 'video',
     wallMs: performance.now(), wallEpochMs: Date.now(), mediaTimeS: frameOutput ? player.currentTime / 1000 : video.currentTime,
     presentedMediaTimeS, presentedFrames, pictureDigest: (hash >>> 0).toString(16),
+    ...(seekTest ? { frameCode: readFrameCode(pixels) } : {}),
     pictureChange: difference / (64 * 36 * 3), markerRgb,
     videoWidth: canvasObserver?.width ?? video.videoWidth, videoHeight: canvasObserver?.height ?? video.videoHeight,
     ...(!frameOutput ? { nativeFrameWidth, nativeFrameHeight, nativeFrameAtMs } : {}),
@@ -297,6 +305,8 @@ const acceptance = {
   get errors() { return events.filter(event => event.type === 'error'); },
   get latestSample() { return samples.at(-1); },
   get abrTrace() { return { timeOrigin: performance.timeOrigin, events: abrTrace.slice() }; },
+  get timeline() { return { live: player.isLive, seekable: player.seekable, start: player.seekableStart, tip: player.duration }; },
+  seek(targetMs: number) { return player.seek(targetMs); },
   get playback() { return playbackPoint(); },
   pausePlayback() {
     const actionAtMs = performance.now(); player.pause();
@@ -373,7 +383,7 @@ const acceptance = {
     recording = true;
     observationStartMs = performance.now();
     sample();
-    timer = setInterval(sample, SAMPLE_PERIOD_MS);
+    timer = setInterval(sample, seekTest ? 100 : SAMPLE_PERIOD_MS);
   },
   finish() {
     const wasRecording = recording;
