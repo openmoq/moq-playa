@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { assessSeekWindow, readFrameCode } from './seek-oracle.mjs';
+import { assessLiveRecovery, assessSeekWindow, readFrameCode } from './seek-oracle.mjs';
 import { classifyCaseResult, formatCaseResult } from './case-result.mjs';
 
 function picture(frame: number) {
@@ -51,4 +51,17 @@ it('checks fractional-rate pictures against their own media clock', () => {
   const frames = samples().map(s => ({ ...s, frameCode: picture(Math.floor(s.mediaTimeS * fps)) }));
   expect(assessSeekWindow(frames, 0, 1500, fps)).toEqual([]);
   expect(assessSeekWindow(frames, 0, 1500)).toEqual(['wrong-picture']);
+});
+
+it('requires live picture and sound across a frame counter wrap', () => {
+  const window = samples().map(s => {
+    const seconds = 42 + s.wallMs / 1000;
+    return { ...s, wallEpochMs: seconds * 1000 + 900, frameCode: picture(Math.floor(seconds * 24)),
+      audioPeakHz: 400 + 160 * seconds };
+  });
+  expect(assessLiveRecovery(window, 0, 24)).toEqual([]);
+  expect(assessLiveRecovery([], 0, 24)).toContain('insufficient-playback');
+  expect(assessLiveRecovery(window, -8000, 24)).toContain('behind-live');
+  expect(assessLiveRecovery(window.map(s => ({ ...s, frameCode: 36 })), 0, 24)).toContain('picture-clock');
+  expect(assessLiveRecovery(window.map(s => ({ ...s, audioRms: 0 })), 0, 24)).toContain('wrong-audio');
 });

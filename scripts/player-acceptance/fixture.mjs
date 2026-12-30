@@ -28,7 +28,7 @@ export async function prepareFixture(directory, namespace, frozen = false, signa
   const fps = fractional ? 30000 / 1001 : 24;
   const gop = mux.seek === 'long' ? 144 : fractional ? 16 : 12;
   const segment = String(gop / fps);
-  const duration = mux.seek ? 30 : 6;
+  const duration = mux.seek ? (mux.durationS ?? 30) : 6;
   const videoDefinitions = alternatives
     ? [[640, 360, 800000], [1280, 720, 1800000], [1920, 1080, 3500000]]
     : [[640, 360, 800000]];

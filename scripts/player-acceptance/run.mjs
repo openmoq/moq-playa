@@ -174,7 +174,7 @@ try {
   if (seekCase) {
     result.audioEvidence = 'Post-gain PCM swept tone, 400 Hz + 160 Hz per media second';
     result.fixtures.seek = await prepareFixture(join(artifacts, 'seek'), namespace, false, abort.signal, false,
-      seekCase.version ? 'opus' : 'aac', false, { seek: seekCase.seek });
+      seekCase.version ? 'opus' : 'aac', false, { seek: seekCase.seek, durationS: seekCase.durationS });
   } else if (tailCase) {
     const fixtureDirectory = process.env.PLAYER_TAIL_FIXTURE ?? join(artifacts, 'moving');
     if (process.env.PLAYER_TAIL_FIXTURE) {
@@ -382,8 +382,8 @@ try {
         ? ['--filter', '@moqt/example-node-relay', 'exec', 'tsx', '../../scripts/player-acceptance/warm-start-relay.ts']
         : ['--filter', '@moqt/example-node-relay', 'relay-server'],
       { HOST: '127.0.0.1', PORT: '0', DEMO_NAMESPACE: namespace, RELAY_CERT: relayCert, RELAY_KEY: relayKey,
-        ...(scenario.seek ? { DEMO_TRACK: 'audio-timeline', RELAY_HISTORY_GROUPS: '1600',
-          RELAY_HISTORY_OBJECTS: '2048', RELAY_HISTORY_BYTES: '16777216' } : {}),
+        ...(scenario.seek ? { DEMO_TRACK: 'audio-timeline', RELAY_HISTORY_GROUPS: scenario.historyGroups ?? '1600',
+          RELAY_HISTORY_OBJECTS: scenario.historyObjects ?? '2048', RELAY_HISTORY_BYTES: '16777216' } : {}),
         ...(scenario.view !== undefined || scenario.exampleViews ? { DEMO_TRACK: 'video-portrait' } : {}),
         // A shaped link queues seconds of media at the relay by design. The
         // default backlog (256 objects) sheds the session within ~5 s of audio,
@@ -424,7 +424,7 @@ try {
       ? startPublisher(`${scenario.name}-replacement-publisher`, handover.target, scenario.replacementFixture ?? scenario.fixture) : null;
     if (scenario.seek) scenario.publisherEpochMs = Number(await waitForLine(publisher, /seek: 2 tracks established; epoch_ms=(\d+)/));
     else await waitForLine(publisher, /loop mode: (\d+ tracks established)/);
-    if (replacementPublisher) await waitForLine(replacementPublisher, /loop mode: (\d+ tracks established)/);
+    if (replacementPublisher) await waitForLine(replacementPublisher, scenario.seek ? /seek: (2 tracks established)/ : /loop mode: (\d+ tracks established)/);
     if (warmPeer) {
       // Observe publication before dialing; never spend the player's warm
       // deadline waiting for this test's setup to manufacture a longer prefix.
@@ -591,8 +591,9 @@ try {
         let observed;
         if (scenario.seek) {
           caseResult.seek = { publisherEpochMs: scenario.publisherEpochMs };
-          const remaining = 24000 - (Date.now() - scenario.publisherEpochMs);
-          observed = await bounded(checkLiveSeek(page, caseResult.seek, scenario.seek, result.fixtures.seek), remaining, 'live seek');
+          const remaining = (result.fixtures.seek.durationS - 6) * 1000 - (Date.now() - scenario.publisherEpochMs);
+          observed = await bounded(checkLiveSeek(page, caseResult.seek, scenario.seek, result.fixtures.seek,
+            scenario.afterSeek, handover?.control), remaining, 'live seek');
           const { failures, samples, startMs, targetMs } = caseResult.seek.history;
           if (scenario.expectedFailure) {
             assert.ok(samples.every(s => Math.abs(s.frameCode * 1000 / 24 - targetMs - (s.wallMs - startMs) - 2000) <= 300),
@@ -662,8 +663,11 @@ try {
           : scenario.programSwitch ? caseResult.programSwitch.assessment
             : scenario.audioSwitch ? caseResult.audioSwitch.assessment : assessPlayback(observed.samples, scenario.expected);
         // Frame output is replaced during seek. Compare draws only while
-        // the corresponding renderer owns the picture, across all three windows.
-        const presented = scenario.seek ? ['baseline', 'history', 'live'].flatMap(key => caseResult.seek[key].samples) : observed.samples;
+        // the corresponding renderer owns the picture.
+        const windows = ['baseline', 'history'];
+        if (scenario.afterSeek !== 'expire-history') windows.push('live');
+        if (scenario.afterSeek) windows.push('recovery');
+        const presented = scenario.seek ? windows.flatMap(key => caseResult.seek[key].samples) : observed.samples;
         caseResult.presentationFailures = assessVideoPresentation(presented);
         assert.deepEqual(caseResult.presentationFailures, [], 'Public video draw observation');
         if (scenario.seek) {
@@ -788,7 +792,9 @@ try {
       }
       if (!scenario.exampleViews) {
         const errors = caseResult.teardown.events.filter(event => event.type === 'error');
-        if (scenario.handover && scenario.handover !== 'accept') {
+        if (scenario.afterSeek?.startsWith('expire')) {
+          assert.deepEqual(errors, caseResult.seek.resumeErrors, 'Additional error during teardown');
+        } else if (scenario.handover && scenario.handover !== 'accept') {
           assert.deepEqual(errors, caseResult.handover.after.events.filter(event => event.type === 'error'), 'Additional error during teardown');
         } else assert.deepEqual(errors, [], 'Player emitted an error, including during teardown');
       }

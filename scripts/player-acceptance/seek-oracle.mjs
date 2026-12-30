@@ -32,3 +32,26 @@ export function assessSeekWindow(samples, startMs, targetMs, fps = 24) {
   if (samples.length < 8 || previous - startMs < 1100 || pictures.size < 8) failures.add('insufficient-playback');
   return [...failures];
 }
+
+// The picture counter wraps every 1024 frames. Pick the turn nearest the
+// publisher clock. The swept tone is absolute and disambiguates old pictures.
+export function assessLiveRecovery(samples, epochMs, fps) {
+  const failures = new Set(), frames = new Set();
+  let first, previous;
+  for (const s of samples) {
+    const live = s.wallEpochMs - epochMs;
+    if (s.paused || s.seeking || (previous && s.wallMs - previous.wallMs > 350)) failures.add('interrupted');
+    previous = s;
+    if (!Number.isInteger(s.frameCode)) { failures.add('unreadable-picture'); continue; }
+    const frame = s.frameCode + 1024 * Math.round((live * fps / 1000 - s.frameCode) / 1024);
+    const picture = frame * 1000 / fps;
+    const sound = (s.audioPeakHz - 400) * 1000 / 160;
+    frames.add(frame);
+    first ??= { picture, wall: s.wallMs };
+    if (!(live - picture >= -550 && live - picture < 2500)) failures.add('behind-live');
+    if (Math.abs(picture - first.picture - (s.wallMs - first.wall)) > 300) failures.add('picture-clock');
+    if (!(s.audioRms > 0.015 && Math.abs(sound - picture) <= 350)) failures.add('wrong-audio');
+  }
+  if (frames.size < 8 || previous.wallMs - first.wall < 1100) failures.add('insufficient-playback');
+  return [...failures];
+}

@@ -50,6 +50,7 @@ const established = (relay: 'source' | 'target') => (conn: Connection) => {
     else dispatch(serve);
   };
   conn.onFetch = (requestId, fetch) => {
+    if (relay === 'source' && requestId + 2n > (viewers.get(conn) ?? 0n)) viewers.set(conn, requestId + 2n);
     record('fetch', requestId);
     const serve = async () => {
       if (!connections.has(conn)) return;
@@ -81,9 +82,13 @@ const established = (relay: 'source' | 'target') => (conn: Connection) => {
   };
 };
 
-const source = await startRelayServer({ host: '127.0.0.1', port: 0, onEstablished: established('source') });
+const relayOptions = process.env.RELAY_HISTORY_GROUPS ? { historyCache: {
+  maxGroups: Number(process.env.RELAY_HISTORY_GROUPS), maxObjects: Number(process.env.RELAY_HISTORY_OBJECTS),
+  maxBytes: Number(process.env.RELAY_HISTORY_BYTES),
+} } : {};
+const source = await startRelayServer({ relayOptions, host: '127.0.0.1', port: 0, onEstablished: established('source') });
 relays.set('source', source.relay);
-const target = await startRelayServer({ host: '127.0.0.1', port: 0, onEstablished: established('target') })
+const target = await startRelayServer({ relayOptions, host: '127.0.0.1', port: 0, onEstablished: established('target') })
   .catch(async error => { await source.stop(); throw error; });
 relays.set('target', target.relay);
 const control = createServer((request, response) => {
@@ -95,6 +100,9 @@ const control = createServer((request, response) => {
         events.push({ at: performance.now(), relay: 'source', type: 'goaway' });
         await conn.sendGoaway({ newSessionUri: target.url, requestId: nextRequestId, timeout: 0n });
       }
+    } else if (request.method === 'POST' && request.url === '/close-source') {
+      if (!redirected) throw new Error('Missing GOAWAY');
+      for (const conn of [...viewers.keys()]) await conn.close();
     } else if (request.method === 'POST' && request.url === '/release') {
       released = true;
       for (const serve of held.splice(0)) dispatch(serve);
