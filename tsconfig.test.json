@@ -41,6 +41,7 @@
     "packages/quic/src/connect.test.ts",
     "packages/webtransport/src/adapter-done-bounded.test.ts",
     "packages/webtransport/src/adapter-done-order.test.ts",
+    "packages/webtransport/src/adapter-subscribe-forward-state.loopback.test.ts",
     "packages/webtransport/src/adapter-duplicate-done.test.ts",
     "packages/webtransport/src/adapter-failed-data-fin.test.ts",
     "packages/webtransport/src/adapter-fetch-open-reset-ownership.test.ts",
