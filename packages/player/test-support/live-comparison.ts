@@ -243,7 +243,7 @@ export function stream(draft: Draft, format: Format, shape: Shape, initial = 'vi
       async function history(id: bigint, name: string, start: number, end: number, fill: boolean) {
         if (!fill) {
           if (!server.session.getIncomingFetch(id)) return;
-          if (start < head - 64) return server.rejectFetch(id, 3n, 'history unavailable');
+          if (start < head - 64) return server.rejectFetch(id, 0x11n, 'history unavailable');
           await server.acceptFetch(id, { endOfTrack: 0, endLocation: { group: groupOf(end), object: BigInt(end % 2 + (draft === 22 ? 0 : 1)) } });
         }
         // The serving helper only supports modern streams.

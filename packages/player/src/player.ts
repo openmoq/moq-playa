@@ -9,6 +9,7 @@ import { MseSeekPlayback, type SeekTrack, type SeekRoleCandidate, type SeekRoleC
 import { selectSeekQualityCut, selectFrameQualityCut } from './seek-fetch-pages.js';
 import type { SeekLiveBridge } from './seek-live-bridge.js';
 import type { SeekCmafTimingObservation } from './seek-cmaf-input.js';
+import { SeekFetchRefused } from './seek-fetch-requests.js';
 import { SeekRoleRetrieval, type SeekRoleBridgeOwner, type SeekRetrievalTrack } from './seek-role-retrieval.js';
 import { LocSeekPlayback, locSeekTrackContext, type LocSeekTrack, type LocSeekResume, type LocVideoRoleCandidate, type LocVideoRoleTrack } from './loc-seek-playback.js';
 import type { PreparedFramePipelines } from './player-frame-output.js';
@@ -18344,7 +18345,7 @@ export class MoqtPlayer {
 
 
   /** Resume flushed frame output through the same owned historical preparation as seek. */
-  private resumeLocPlayback(timeMs: number): void {
+  private resumeLocPlayback(timeMs: number, atLiveEdge = false): void {
     const connection = this.connection, selection = this._selection, dispatcher = this.commandDispatcher;
     const previous = this.locSeekAdmission, admission = {};
     const ownsFailure = () => !this._destroyed && this.connection === connection && this._selection === selection
@@ -18356,7 +18357,7 @@ export class MoqtPlayer {
       if ('error' in context) throw new Error(context.error);
       const targets = this.seekTargets(context, timeMs);
       if (!targets) throw new RangeError('Resume position precedes the available media timeline');
-      const resume = this.activeLocSeek?.playback.resumePoint ?? undefined;
+      const resume = atLiveEdge ? undefined : this.activeLocSeek?.playback.resumePoint ?? undefined;
       this.startLocSeek(timeMs, targets, context, { admission, reason: 'resume', ...(resume ? { resume } : {}) });
     } catch (error) {
       if (!ownsFailure() || this.state !== PlayerState.PLAYING || this.playbackIntent !== true) return;
@@ -18462,6 +18463,22 @@ export class MoqtPlayer {
       }
       if (!committed && prior?.playback.suspended && this.locSeekAdmission === epoch && this.connection === connection
           && this._selection === selection && !this._destroyed && this.state === PlayerState.PLAYING && this.playbackIntent === true) {
+        // Only a refused resume can discard the paused position. Retry once
+        // without its placement, using the newest indexed live media.
+        const tip = this.primaryTimeline()?.state?.entries.at(-1)?.mediaPts;
+        if (resume && cause instanceof SeekFetchRefused && cause.missingRange(connection.draftVersion)
+            && tip !== undefined && tip > timeMs
+            && !this.currentMigration && !this.pendingGoaway && tracks.every(track =>
+              attempt.roleTimelines.get(track.role)?.state?.isLive === true
+              && this.catalogTrackFor(track.name, track.namespace, track.role)?.isLive === true)) {
+          this._stats.recordSeek('failed', epoch);
+          this.emitError(createPlayerError('degraded', 'player', PlayerErrorCode.SEEK_FAILED,
+            `Paused history unavailable: ${cause.message}`, { cause }));
+          if (!this._destroyed && this.locSeekAdmission === epoch && this.activeLocSeek === prior
+              && this.connection === connection && this._selection === selection && this.state === PlayerState.PLAYING
+              && this.playbackIntent && !this.currentMigration && !this.pendingGoaway) this.resumeLocPlayback(tip, true);
+          return;
+        }
         try { this.pause(); } catch (cleanup) { cause = new AggregateError([cause, cleanup], 'LOC preparation and pause failed'); }
       }
       if (!committed && this.locSeekAdmission !== epoch) return;

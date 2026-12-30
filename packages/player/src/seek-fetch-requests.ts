@@ -2,6 +2,19 @@ import { failedConnections } from './connection-failure.js';
 import { MAX_VARINT, MAX_VI64, isDraft22, type FetchOk, type TrackPropertyValue } from '@openmoq/transport';
 import type { FetchReceiver, MoqtConnection } from '@openmoq/webtransport';
 
+export class SeekFetchRefused extends Error {
+  constructor(readonly code: bigint, readonly retryInterval: bigint, reason: string) {
+    super(`Historical FETCH ${code}: ${reason}`);
+  }
+
+  missingRange(draft: number): boolean {
+    // FETCH_ERROR in draft 14 uses a different code space from REQUEST_ERROR.
+    return this.retryInterval === 0n && (draft === 14
+      ? [4n, 5n, 6n, 8n].includes(this.code)
+      : this.code === 0x10n || this.code === 0x11n);
+  }
+}
+
 export interface SeekFetchResponse {
   readonly endOfTrack: boolean;
   readonly endLocation: FetchOk['endLocation'];
@@ -167,7 +180,7 @@ export class SeekFetchRequests {
             if (registrationRejected) return;
             if (message instanceof Error || message.type === 'REQUEST_ERROR') {
               const error = message instanceof Error ? message
-                : new Error(`Historical FETCH ${message.errorCode}: ${message.errorReason}`);
+                : new SeekFetchRefused(message.errorCode, message.retryInterval ?? 0n, message.errorReason);
               // Let the consumer observe its terminal before reporting the refusal.
               queueMicrotask(() => fail(error));
               return;

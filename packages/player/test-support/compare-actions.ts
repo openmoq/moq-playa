@@ -240,6 +240,37 @@ export function matrix(draft: Draft, format: Format) {
     for (const key of ['VideoDecoder', 'AudioDecoder', 'MediaSource']) vi.stubGlobal(key, class {});
   });
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); });
+  if (format === 'loc') it.each([
+    { code: 0x11n, interval: 0n }, { code: 3n, interval: 0n }, { code: 9n, interval: 5000n },
+    { code: 0x11n, interval: 5000n }, { code: 0x10n, interval: 1n },
+  ])('keeps the paused picture on refusal $code with interval $interval', async ({ code, interval }) => {
+    const t = stream(draft, format, 'video'), v = t.viewer();
+    try {
+      await v.join(); await t.advance([v], 4);
+      await v.seek(1500); await t.advance([v], 4);
+      v.facade.pause(); await v.drain();
+      const paused = v.player.playbackPositionMs;
+      await t.advance([v], 8);
+      const session = v.peers[0]!.server.session, reject = session.rejectFetch.bind(session);
+      // Model a delayed refusal through the real response encoder.
+      const refusal = vi.spyOn(session, 'rejectFetch').mockImplementation((id, _, reason) =>
+        reject(id, code, reason).map(action =>
+          action.type === 'send_control' && action.message.type === 'REQUEST_ERROR'
+            ? { ...action, message: { ...action.message, retryInterval: varint(interval) } } : action));
+      v.peers[0]!.server.onFetch = id => { void v.peers[0]!.server.rejectFetch(id, code, 'refused'); };
+      const moving = code === 0x11n && interval === 0n;
+      if (moving) v.player.on('error', () => {
+        // Model a queued handover appearing during synchronous error publication.
+        (v.player as unknown as { pendingGoaway: object }).pendingGoaway = { sourceConnection: v.peers[0]!.client };
+      });
+      v.facade.play(); await t.advance([v], 4);
+      expect(refusal).toHaveBeenCalledOnce();
+      expect(v.errors).toEqual([expect.stringMatching(/^degraded 4864 .*refused/)]);
+      if (moving) return;
+      expect(v.player.state).toBe('paused');
+      expect(v.player.playbackPositionMs).toBe(paused);
+    } finally { await v.close(); }
+  });
   describe.each(['video', 'audio', 'both'] as const)(format + ' %s', shape => {
     for (const action of actions) {
       if ((shape === 'audio' && ['view', 'manual', 'up', 'auto', 'autoUp'].includes(action)) || (shape === 'video' && action === 'sound')) continue;
@@ -256,6 +287,18 @@ export function matrix(draft: Draft, format: Format) {
           if (action === 'move' && format === 'loc') {
             expect([fresh.at(-1)!.state[0], returned.at(-1)!.state[0]]).toEqual(['playing', 'error']);
             expect(returned.flatMap(frame => frame.errors).join(' ')).toMatch(/Cannot migrate.*busy/);
+          }
+          if (action === 'expired' && format === 'loc') {
+            expect(returned.flatMap(frame => frame.errors)).toEqual([expect.stringMatching(/^degraded 4864 .*history unavailable/)]);
+            expect(returned.at(-1)!.state[0]).toBe('playing');
+            for (const output of ['draw', 'pcm']) {
+              if (shape === (output === 'draw' ? 'audio' : 'video')) continue;
+              const times = (trace: Frame[]) => trace.slice(-4).flatMap(frame => frame.media)
+                .filter(sample => sample.startsWith(output + ' ')).map(sample => Number(sample.split(' ')[1]));
+              const last = times(returned).at(-1)!;
+              expect(times(returned)).toEqual([last - 1500000, last - 1000000, last - 500000, last]);
+              expect(Math.abs(last - times(fresh).at(-1)!)).toBeLessThanOrEqual(500000);
+            }
           }
           if (action === 'short' && format === 'cmaf') {
             const updates = (trace: Frame[]) => trace.flatMap(frame => frame.wire).filter(row => row[0] === 'update');
