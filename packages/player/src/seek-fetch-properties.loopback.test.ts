@@ -1,3 +1,4 @@
+import { observeSeekFetches } from '../test-support/seek-fetch-observer.js';
 import { describe, expect, it } from 'vitest';
 import type { TrackProperties } from '@openmoq/transport';
 import { connectedPair } from '../../webtransport/src/testkit/pair.js';
@@ -9,10 +10,9 @@ describe.each([18, 22] as const)('draft-%i historical response defaults', draft 
     const p = await connectedPair(draft), failures: Error[] = [];
     let request: bigint | undefined, response: SeekFetchResponse | undefined, wire: TrackProperties | undefined;
     const owner = new SeekFetchRequests(p.client, { isCurrent: () => true, onError: error => { failures.push(error); } });
-    p.client.onMessage = message => {
-      if (message.type === 'FETCH_OK') wire = message.trackProperties;
-      owner.handleControl(message);
-    };
+    observeSeekFetches(p.client, { onResponse(message) {
+      if (!(message instanceof Error) && message.type === 'FETCH_OK') wire = message.trackProperties;
+    } });
     p.server.onFetch = id => { request = id; };
     try {
       owner.open({ namespace: ['vod'], name: 'video' }, { groupId: 0n, objectId: 0n }, { onObject() {} }, value => { response = value; });
@@ -40,7 +40,6 @@ describe.each([18, 22] as const)('draft-%i historical response defaults', draft 
     const p = await connectedPair(draft), responses: SeekFetchResponse[] = [];
     let request: bigint | undefined;
     const owner = new SeekFetchRequests(p.client, { isCurrent: () => true, onError: error => { throw error; } });
-    p.client.onMessage = message => { owner.handleControl(message); };
     p.server.onFetch = id => { request = id; };
     try {
       owner.open({ namespace: ['vod'], name: 'video' }, { groupId: 0n, objectId: 0n }, { onObject() {} }, value => { responses.push(value); });

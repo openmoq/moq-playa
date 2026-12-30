@@ -58,9 +58,6 @@ async function fixture(draft: 18 | 22, packaging: 'locmaf' | 'cmaf' = 'locmaf', 
     beforeResourceChange: vi.fn(), adopt: vi.fn(), onSegment: vi.fn(), onPosition: positions,
     onPageDrained: vi.fn(), onPageError: failures, onError: failures, onDiscard: discarded });
   const requests = new SeekFetchRequests(client, { isCurrent: () => current, onError: targetErrors });
-  client.onMessage = message => { retrieval?.requests.handleControl(message) || requests.handleControl(message); };
-  client.onDataStream = (id, header) => { retrieval?.requests.handleStreamOpen(id, header) || requests.handleStreamOpen(id, header); };
-  client.onStreamClosed = id => { retrieval?.requests.handleStreamClose(id) || requests.handleStreamClose(id); };
   const cancels: Array<() => void> = [], candidates: SeekRoleCandidate[] = [];
   function complete(index: number) { observer?.({ token: native[index]!.token, state: 'appended', reason: null }); }
   actor.start(); const oldId = {}, old = actor.beginPage('video', oldId); actor.acceptPage('video', oldId, false);

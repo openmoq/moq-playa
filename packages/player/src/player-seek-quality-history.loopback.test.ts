@@ -1,3 +1,4 @@
+import { observeSeekFetches } from '../test-support/seek-fetch-observer.js';
 import { refuseTimelineJoin } from '../test-support/timeline-join.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MessageParam } from '@openmoq/transport';
@@ -1028,6 +1029,8 @@ describe.each([18, 22] as const)('lawful cache refusal after promotion draft%i',
     try {
       const history = await f.landHistory(), severities: string[] = [];
       f.player.on('error', event => severities.push(event.error.severity));
+      const delivered = vi.fn();
+      observeSeekFetches(f.client, { onResponse(message) { if (!(message instanceof Error) && message.type === 'REQUEST_ERROR') delivered(message); } });
       await f.player.selectVideoTrack(ref('new-video')); await flush(512);
       const target = f.request('new-video', 4n, 0n);
       await f.send(history.audio, 4n, 0n, 6000n); await f.completeNative('audio');
@@ -1037,9 +1040,13 @@ describe.each([18, 22] as const)('lawful cache refusal after promotion draft%i',
       await f.send(target, 5n, 0n, 10000n); await f.completeNative(); await f.close(target);
       f.advance(7.125); await flush(512);
       const later = f.request('new-video', 5n, 1n), refusal = vi.fn();
-      const onMessage = f.client.onMessage;
-      f.client.onMessage = message => { if (message.type === 'REQUEST_ERROR') refusal(message); onMessage?.(message); };
+      const qlog = f.client.onQlogEvent;
+      f.client.onQlogEvent = event => {
+        if (event.type === 'control_message_parsed' && event.message.type === 'REQUEST_ERROR') refusal(event.message);
+        qlog?.(event);
+      };
       await f.server.rejectFetch(later.id, 16n, 'not cached'); await flush(512);
+      expect(delivered).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ requestId: later.id, errorReason: 'not cached' }));
       expect(refusal).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: 'REQUEST_ERROR', requestId: later.id, errorCode: 16n, errorReason: 'not cached' }));
       expect.soft(f.player.state).toBe('playing'); expect.soft(history.resource.current).toBe(true);
       expect.soft(history.resource.cancel).not.toHaveBeenCalled(); expect.soft(severities).toEqual(['degraded']);

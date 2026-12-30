@@ -1,3 +1,4 @@
+import { observeSeekFetches } from '../test-support/seek-fetch-observer.js';
 import { refuseTimelineJoin } from '../test-support/timeline-join.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MAX_VARINT, MessageParam, varint, encodeFetchHeader, encodeFetchObject, FetchFlags, FetchSubgroupMode, writeVarint, varintEncodingLength } from '@openmoq/transport';
@@ -222,11 +223,9 @@ async function fixture(draft: 14 | 16, options: {
   }
   try {
     await player.load(); await connected; await flush(256);
-    const onMessage = client.onMessage;
-    client.onMessage = message => {
-      if (message.type === 'FETCH_OK') responses.push({ id: message.requestId, end: { ...message.endLocation }, endOfTrack: message.endOfTrack });
-      onMessage?.(message);
-    };
+    observeSeekFetches(client, { onResponse(message) {
+      if (!(message instanceof Error) && message.type === 'FETCH_OK') responses.push({ id: message.requestId, end: { ...message.endLocation }, endOfTrack: message.endOfTrack });
+    } });
     await acceptSub('catalog', 100n);
     const tracks = [{ name: 'old-video', role: 'video', altGroup: 11, bitrate: 100000, width: 640, height: 360 },
       { name: 'new-video', role: 'video', altGroup: 11, bitrate: 200000, width: 640, height: 360 },

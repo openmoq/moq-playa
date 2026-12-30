@@ -1,3 +1,4 @@
+import { observeSeekFetches } from '../test-support/seek-fetch-observer.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { encodeLocHeaders, locWireProfileForDraft } from '@openmoq/loc';
 import { MessageParam } from '@openmoq/transport';
@@ -237,16 +238,22 @@ it('keeps an issued playing-role automatic FETCH authoritative after automatic m
 it('retains old A/V output when the target history is refused',async()=>{
   const {f,video,audio}=await playingWithFutureCut();let error:unknown;let operation:Promise<void>|undefined;
   try {
+    const delivered = vi.fn();
+    observeSeekFetches(f.client, { onResponse(message) { if (!(message instanceof Error) && message.type === 'REQUEST_ERROR') delivered(message); } });
     operation=f.player.selectVideoTrack({name:'alternate-video',namespace:ns}).catch(cause=>{error=cause;});await flush(512);
     const id=f.fetchIds.at(-1)!,peerErrors:string[]=[];
-    const original=f.client.onMessage;
-    f.client.onMessage=message=>{if(message.type==='REQUEST_ERROR'&&message.requestId===id)peerErrors.push(message.errorReason);original?.(message);};
+    const original=f.client.onQlogEvent;
+    f.client.onQlogEvent=event=>{
+      if(event.type==='control_message_parsed'&&event.message.type==='REQUEST_ERROR'&&event.message.requestId===id)peerErrors.push(event.message.errorReason);
+      original?.(event);
+    };
     await f.server.rejectFetch(id,1n,'target history unavailable');await flush(512);await operation;
     expect(error).toBeInstanceOf(Error);expect(f.player.state).toBe('playing');expect(f.player.selection.video?.name).toBe('video');
     expect(video.decoder.destroy).not.toHaveBeenCalled();expect(audio.decoder.destroy).not.toHaveBeenCalled();expect(audio.output.destroy).not.toHaveBeenCalled();
     expect(f.outputs[1]!.decoder.destroy).toHaveBeenCalledOnce();expect(f.outputs[1]!.draw).not.toHaveBeenCalled();
     await live(f,401n,4n,4n,3400n);audio.head.value={...audio.head.value!,sourceTimestampUs:3_400_000n};f.advance(1_400_000);await flush(512);
     expect(video.draw.mock.calls.at(-1)![0].timestamp).toBe(3_400_000);expect(f.audioOutputs[0]).toBe(audio);
+    expect(delivered).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ requestId: id, errorReason: 'target history unavailable' }));
     expect(peerErrors).toEqual(['target history unavailable']);
     expect(f.errors).toEqual([expect.stringContaining('failed: Seek live stream ended with error')]);
   }finally{await f.destroy();await operation;}

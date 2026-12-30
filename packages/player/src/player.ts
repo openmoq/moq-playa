@@ -7,7 +7,6 @@ import { nativeTimeUs, nativeRangeMayReachBoundary } from './presentation-placem
 import { PlaybackPosition } from './playback-position.js';
 import { MseSeekPlayback, type SeekTrack, type SeekRoleCandidate, type SeekRoleCutHold, type MseSeekAdoption, type CmafAppendObservation } from './mse-seek-playback.js';
 import { selectSeekQualityCut, selectFrameQualityCut } from './seek-fetch-pages.js';
-import type { SeekFetchRequests } from './seek-fetch-requests.js';
 import type { SeekLiveBridge } from './seek-live-bridge.js';
 import type { SeekCmafTimingObservation } from './seek-cmaf-input.js';
 import { SeekRoleRetrieval, type SeekRoleBridgeOwner, type SeekRetrievalTrack } from './seek-role-retrieval.js';
@@ -12899,8 +12898,6 @@ export class MoqtPlayer {
           if (fills.size === 0) this.seekFillStreams.delete(conn);
           bridge.handleStreamClose(streamId, terminal); return;
         }
-        if (this.seekRequestsFor(conn).some(owner => owner.handleStreamClose(streamId))) return;
-        if (this.seekBridgesFor(conn).some(owner => owner.handleStreamClose(streamId, terminal))) return;
         const slots = this.slotsFor(conn);
         const warmFetch = this.warmMediaFetchForStream(conn, streamId);
         if (warmFetch && !warmFetch.streams.get(streamId)) {
@@ -13107,15 +13104,14 @@ export class MoqtPlayer {
 
       onDataStream: stageable((streamId, header) => {
         if (header.type === 'fetch') this.msfSource(conn).stream(streamId, BigInt(header.header.requestId));
-        if (this.seekRequestsFor(conn).some(owner => owner.handleStreamOpen(streamId, header))) return;
-        const bridge = this.seekBridgesFor(conn).find(owner => owner.handleStreamOpen(streamId, header));
-        if (bridge) {
-          if (header.type === 'fetch' && header.fill) {
+        if (header.type === 'fetch' && header.fill) {
+          const bridge = this.seekBridgesFor(conn).find(owner => owner.handleStreamOpen(streamId, header));
+          if (bridge) {
             let streams = this.seekFillStreams.get(conn);
             if (!streams) { streams = new Map(); this.seekFillStreams.set(conn, streams); }
             streams.set(streamId, bridge);
+            return;
           }
-          return;
         }
         const slots = this.slotsFor(conn);
         // Liveness: remember which track each SUBGROUP stream belongs to so
@@ -13735,8 +13731,7 @@ export class MoqtPlayer {
       const owner = this.slotsFor(conn);
       if (owner?.catalogRequestId === BigInt(msg.requestId) && this.msfQueue(owner).defer(() => this.handleControlMessage(msg, conn, receivedAtMs))) return;
     }
-    if (this.seekRequestsFor(conn).some(owner => owner.handleControl(msg))) return;
-    if (this.handleSeekBridgeControl(msg, conn)) return;
+    if (msg.type === 'PUBLISH_DONE' && this.handleSeekBridgeControl(msg, conn)) return;
     const slots = this.slotsFor(conn);
     if (this.handleMediaSelectionControl(msg, conn)) return;
     // Ignore control messages from a SUPERSEDED session. After a migration
@@ -18131,23 +18126,6 @@ export class MoqtPlayer {
     return this.ownsTimeline(context.record) && context.record.source === context.source && state
       ? { ...context.timeline, entries: state.entries, isLive: state.isLive, trackDuration: state.trackDuration } : null;
   }
-
-  private seekRequestsFor(conn: MoqtConnection): SeekFetchRequests[] {
-    const owners: SeekFetchRequests[] = [];
-    for (const attempt of [this.preparingMseSeek, this.activeMseSeek]) {
-      if (attempt?.connection === conn && !attempt.retired) {
-        for (const owner of attempt.retrievals.values()) owners.push(owner.requests);
-        for (const owner of attempt.preparingRetrievals) owners.push(owner.requests);
-      }
-    }
-    for (const attempt of [this.preparingLocSeek, this.activeLocSeek]) {
-      if (attempt?.connection === conn && !attempt.retired) {
-        for (const owner of [...attempt.retrievals.values(), ...attempt.preparingRetrievals]) owners.push(owner.requests);
-      }
-    }
-    return owners;
-  }
-
 
   /** Native positioning must settle before another operation changes its selected outputs. */
   private seekIsPreparing(): boolean {

@@ -24,9 +24,9 @@ async function fixture(draft: 18 | 22, live = false, observation?: NonNullable<C
   };
   server.onSubscribe = id => { subscriptions.push(id); };
   server.setLargestLocationProvider(() => ({ group: 3n, object: 2n }));
-  client.onMessage = message => { if (!bridges.some(owner => owner.bridge?.handleControl(message))) owners.some(owner => owner.requests.handleControl(message)); };
-  client.onDataStream = (id, header) => { if (!bridges.some(owner => owner.bridge?.handleStreamOpen(id, header))) owners.some(owner => owner.requests.handleStreamOpen(id, header)); };
-  client.onStreamClosed = (id, _code, terminal) => { if (!bridges.some(owner => owner.bridge?.handleStreamClose(id, terminal))) owners.some(owner => owner.requests.handleStreamClose(id)); };
+  client.onMessage = message => { bridges.some(owner => owner.bridge?.handleControl(message)); };
+  client.onDataStream = (id, header) => { bridges.some(owner => owner.bridge?.handleStreamOpen(id, header)); };
+  client.onStreamClosed = (id, _code, terminal) => { bridges.some(owner => owner.bridge?.handleStreamClose(id, terminal)); };
   client.onObject = (id, object) => { if (!bridges.some(owner => owner.bridge?.handleObject(id, object))) generic(id, object); };
   await Promise.all([client.connect(a), server.connect(b)]);
   const timeline: TimelineState = { trackName: 'timeline', trackDuration: undefined, isLive: live,

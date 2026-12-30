@@ -1,3 +1,4 @@
+import { observeSeekFetches } from './seek-fetch-observer.js';
 import { refuseTimelineJoin } from './timeline-join.js';
 import { expect, vi, type MockInstance } from 'vitest';
 import { decodeFetchLocationFilter, decodeSubscriptionFilter, decodeFillParameters, MessageParam, type ControlMessage, type DataStreamHeader } from '@openmoq/transport';
@@ -124,6 +125,9 @@ export async function fixture(draft: 18 | 22, live: boolean, indexed: Index = lo
   }
   try {
     await player.load(); await connected; await flush(256);
+    observeSeekFetches(client, { onClosed(terminal, { streamId }) {
+      if (streamId !== null) terminals.push({ id: streamId, terminal });
+    } });
     const onDataStream = client.onDataStream;
     client.onDataStream = (id, header) => {
       headers.push({ id, header });

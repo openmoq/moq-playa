@@ -94,9 +94,9 @@ async function fixture(draft: 18 | 22, settings: { preparing?: bigint | null; is
     onBridgeAdded: bridge => { bridges.push(bridge); }, onBridgeRemoved: vi.fn(), onEnded: ended, onProgress: vi.fn(), onFailure: failed,
   };
   const owner = new SeekRoleRetrieval(options);
-  client.onMessage = message => { owner.requests.handleControl(message) || bridges.some(item => item.bridge?.handleControl(message)); };
-  client.onDataStream = (id, header) => { owner.requests.handleStreamOpen(id, header) || bridges.some(item => item.bridge?.handleStreamOpen(id, header)); };
-  client.onStreamClosed = (id, _code, terminal) => { owner.requests.handleStreamClose(id) || bridges.some(item => item.bridge?.handleStreamClose(id, terminal)); };
+  client.onMessage = message => { bridges.some(item => item.bridge?.handleControl(message)); };
+  client.onDataStream = (id, header) => { bridges.some(item => item.bridge?.handleStreamOpen(id, header)); };
+  client.onStreamClosed = (id, _code, terminal) => { bridges.some(item => item.bridge?.handleStreamClose(id, terminal)); };
   client.onObject = generic;
   async function serve(index: number, actual?: { group: bigint; object: bigint }) {
     const request = requests[index]; if (!request) throw new Error('No real FETCH');

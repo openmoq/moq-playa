@@ -1,3 +1,4 @@
+import { observeSeekFetches } from '../test-support/seek-fetch-observer.js';
 import { refuseTimelineJoin } from '../test-support/timeline-join.js';
 import { describe, expect, it, vi, type MockInstance } from 'vitest';
 import { decodeFetchLocationFilter, createControlCodec, encodeFetchHeader, encodeFetchObject, FetchFlags, FetchSubgroupMode, varint, writeVarint, varintEncodingLength, MAX_VARINT, MAX_VI64 } from '@openmoq/transport';
@@ -121,13 +122,14 @@ async function fixture(draft: 14 | 16 | 18 | 22, live: boolean, indexed: readonl
   }
   try {
     await player.load(); await connected; await flush(256);
-    const onDataStream = client.onDataStream;
-    client.onDataStream = (id, header) => {
-      if (header.type === 'fetch') opened.set(header.header.requestId, id);
-      onDataStream?.(id, header);
+    const qlog = client.onQlogEvent;
+    client.onQlogEvent = event => {
+      if (event.type === 'fetch_header_parsed') opened.set(event.request_id, event.stream_id);
+      qlog?.(event);
     };
-    const onStreamClosed = client.onStreamClosed;
-    client.onStreamClosed = (id, error, terminal) => { terminals.push({ id, terminal }); onStreamClosed?.(id, error, terminal); };
+    observeSeekFetches(client, { onClosed(terminal, { streamId }) {
+      if (streamId !== null) terminals.push({ id: streamId, terminal });
+    } });
     await server.acceptSubscribe(subscriptions.find(sub => sub.name === 'catalog')!.id, 100n);
     await send(100n, enc.encode(JSON.stringify({ version: '1', initDataList: [{ id: 'video-init', type: 'inline', data: Buffer.from(init).toString('base64') }], tracks: [
       { name: 'video', packaging: 'locmaf', locmafVersion: '0.3', role: 'video', isLive: live, codec: 'avc1.640028', width: 640, height: 360, bitrate: 500000, initRef: 'video-init' },

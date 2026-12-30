@@ -1,3 +1,4 @@
+import { registrations, observeSeekFetches } from '../test-support/seek-fetch-observer.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createControlCodec, varint, type ControlMessage, type MoqtObject } from '@openmoq/transport';
 import { MoqtConnection, type FetchReceiveContext } from '@openmoq/webtransport';
@@ -35,9 +36,14 @@ async function fixture(draft: 18 | 22, gate?: ReturnType<typeof deferred>, regis
   armed = true;
   let current = true;
   const owner = new SeekFetchRequests(client, { isCurrent: () => current, onError: error => { errors.push(error); } });
-  client.onMessage = message => { controls.push(owner.handleControl(message)); };
-  client.onDataStream = (id, header) => { opened.push(owner.handleStreamOpen(id, header)); };
-  client.onStreamClosed = id => { closed.push(owner.handleStreamClose(id)); };
+  observeSeekFetches(client, {
+    onResponse(message) { if (!(message instanceof Error)) controls.push(true); },
+    onClosed(_, context) { if (context.streamId !== null) closed.push(true); },
+  });
+  client.onQlogEvent = event => { if (event.type === 'fetch_header_parsed') opened.push(true); };
+  client.onMessage = message => { if (message.type === 'FETCH_OK' || message.type === 'REQUEST_ERROR') controls.push(false); };
+  client.onDataStream = (_, header) => { if (header.type === 'fetch') opened.push(false); };
+  client.onStreamClosed = () => { closed.push(false); };
   client.onObject = generic;
   const requests: Array<{ id: bigint; namespace: Uint8Array[]; name: Uint8Array }> = [];
   server.onFetch = (id, message) => {
@@ -70,10 +76,10 @@ describe.each([18, 22] as const)('seek FETCH request ownership draft %i', draft 
       expect(response).toHaveBeenCalledExactlyOnceWith({ endOfTrack: true, endLocation: { group: 3n, object: 1n } });
       expect(receive).toHaveBeenCalledOnce(); expect(ended).toHaveBeenCalledOnce();
       expect(p.opened).toEqual([true]); expect(p.closed).toEqual([true]); expect(p.controls).toEqual([true]); expect(p.generic).not.toHaveBeenCalled();
-      const unrelated: ControlMessage = { type: 'REQUEST_ERROR', requestId: varint(999n), errorCode: 0n, errorReason: 'other', retryInterval: 0n };
-      expect(p.owner.handleControl(unrelated)).toBe(false); expect(p.owner.handleStreamOpen(999n, { type: 'fetch', header: { requestId: 999n } })).toBe(false);
-      expect(p.owner.handleStreamOpen(999n, { type: 'fetch', fill: true, header: { requestId: id } })).toBe(false);
-      expect(p.owner.handleControl({ ...unrelated, type: 'REQUEST_ERROR', requestId: varint(id) })).toBe(false);
+      const registered = registrations(p.client)!;
+      expect(registered.has(999n)).toBe(false);
+      expect(registered.has(id)).toBe(false);
+      expect([...registered.values()].some(entry => entry.context.streamId === 999n)).toBe(false);
       expect(p.errors).toEqual([]); expect(p.transportErrors).toEqual([]);
     } finally { await p.destroy(); }
   });
@@ -129,7 +135,6 @@ describe.each([18, 22] as const)('seek FETCH request ownership draft %i', draft 
       expect(p.requests).toHaveLength(1); const id = p.requests[0]!.id;
       const sid = await p.server.openFetchStream(id); await p.send(sid, 0n); await p.server.closeFetchStream(sid); await flush(200);
       expect(ended).toHaveBeenCalledOnce(); expect(p.closed).toEqual([true]); expect(response).not.toHaveBeenCalled();
-      p.client.onMessage = message => { const consumed = p.owner.handleControl(message); p.controls.push(consumed); };
       // The response callback may synchronously retire the actor that requested it.
       await p.server.acceptFetch(id, { endLocation: { group: 3n, object: 0n } }); await flush(200);
       expect(response).toHaveBeenCalledOnce(); expect(p.controls).toEqual([true]); expect(p.generic).not.toHaveBeenCalled();
@@ -182,7 +187,7 @@ describe.each([18, 22] as const)('seek FETCH request ownership draft %i', draft 
       p.owner.open(track, start, { onObject: () => {} }); await flush(200); expect(p.requests).toHaveLength(1);
       gate.reject(new Error('send failed')); await flush(300);
       expect(p.errors).toHaveLength(1);
-      expect(p.owner.handleControl({ type: 'REQUEST_ERROR', requestId: varint(p.requests[0]!.id), errorCode: 0n, errorReason: 'late', retryInterval: 0n })).toBe(false);
+      expect(registrations(p.client)!.has(p.requests[0]!.id)).toBe(false);
       expect(p.client.session.state).toBe('established');
     } finally { await p.destroy(); }
   });
@@ -204,7 +209,7 @@ describe.each([18, 22] as const)('seek FETCH request ownership draft %i', draft 
       p.owner.open(track, start, { onObject: () => {}, onClosed: terminal => { closed(terminal); p.owner.dispose(); } }); await flush(200);
       expect(p.requests).toHaveLength(1); await p.server.rejectFetch(p.requests[0]!.id, 0n, 'no historical data'); await flush(250);
       expect(p.controls).toEqual([true]); expect(closed).toHaveBeenCalledOnce();
-      expect(p.owner.handleControl({ type: 'REQUEST_ERROR', requestId: varint(p.requests[0]!.id), errorCode: 0n, errorReason: 'late', retryInterval: 0n })).toBe(false);
+      expect(registrations(p.client)!.has(p.requests[0]!.id)).toBe(false);
     } finally { await p.destroy(); }
   });
 });
@@ -226,16 +231,20 @@ describe('seek FETCH ownership controls', () => {
 
   it('owns synchronous send failure and an error observer that reenters disposal and throws', async () => {
     type Connection = ConstructorParameters<typeof SeekFetchRequests>[0];
+    let input: Parameters<Connection['fetch']>[2] | undefined;
     const cancel = vi.fn(async (_id: bigint) => {}), failed = vi.fn();
     const connection: Connection = { joiningFetch: async () => { throw new Error('Joining FETCH not configured in this fixture'); }, draftVersion: 18, fetch: (_namespace, _name, options) => {
-      options.onRequestId?.(4n); throw new Error('synchronous send failure');
+      input = options; options.onRequestId?.(4n); throw new Error('synchronous send failure');
     }, fetchCancel: cancel };
     const owner = new SeekFetchRequests(connection, { isCurrent: () => true, onError: error => {
       failed(error); owner.dispose(); throw new Error('observer failed');
     } });
     expect(() => owner.open(track, start, { onObject: () => {} })).not.toThrow(); await flush(100);
     expect(failed).toHaveBeenCalledOnce(); expect(cancel).toHaveBeenCalledExactlyOnceWith(4n);
-    expect(owner.handleControl({ type: 'REQUEST_ERROR', requestId: varint(4n), errorCode: 0n, errorReason: 'late', retryInterval: 0n })).toBe(false);
+    input!.receiver!.onResponse!({ type: 'REQUEST_ERROR', requestId: varint(4n), errorCode: 0n, errorReason: 'late', retryInterval: 0n },
+      { requestId: 4n, streamId: null, signal: new AbortController().signal });
+    await flush(100);
+    expect(failed).toHaveBeenCalledOnce(); expect(cancel).toHaveBeenCalledOnce();
   });
 
   it('old terminal/rejection cleanup cannot cancel or remove a successor reusing an unsent request ID', async () => {
@@ -244,13 +253,14 @@ describe('seek FETCH ownership controls', () => {
     const connection: Connection = { joiningFetch: async () => { throw new Error('Joining FETCH not configured in this fixture'); }, draftVersion: 18, fetch: (_namespace, _name, input) => {
       options.push(input); input.onRequestId?.(0n); return new Promise<bigint>((_resolve, reject) => { rejects.push(reject); });
     }, fetchCancel: cancel };
-    const failed = vi.fn(), fresh = vi.fn();
+    const failed = vi.fn(), fresh = vi.fn(), accepted = vi.fn();
     const owner = new SeekFetchRequests(connection, { isCurrent: () => true, onError: failed });
-    owner.open(track, start, { onObject: () => {}, onClosed: () => { owner.open(track, start, { onObject: fresh }); } });
+    owner.open(track, start, { onObject: () => {}, onClosed: () => { owner.open(track, start, { onObject: fresh }, accepted); } });
     const context: FetchReceiveContext = { requestId: 0n, streamId: null, signal: new AbortController().signal };
     options[0]!.receiver?.onClosed?.('error', context); rejects[0]!(new Error('old send failed')); await flush(150);
     expect(cancel).not.toHaveBeenCalled();
-    expect(owner.handleControl({ type: 'FETCH_OK', requestId: varint(0n), endOfTrack: 0, endLocation: { group: 3n, object: 1n }, parameters: new Map() })).toBe(true);
+    options[1]!.receiver!.onResponse!({ type: 'FETCH_OK', requestId: varint(0n), endOfTrack: 0, endLocation: { group: 3n, object: 1n }, parameters: new Map() }, context);
+    expect(accepted).toHaveBeenCalledOnce();
     owner.dispose(); rejects[1]!(new Error('cancelled successor')); await flush(100);
     expect(cancel).toHaveBeenCalledExactlyOnceWith(0n); expect(failed).toHaveBeenCalledOnce();
   });

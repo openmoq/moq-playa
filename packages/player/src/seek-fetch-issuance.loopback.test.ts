@@ -1,3 +1,4 @@
+import { registrations } from '../test-support/seek-fetch-observer.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { varint, writeLocation, locationEncodingLength } from '@openmoq/transport';
 import { MoqtConnection } from '@openmoq/webtransport';
@@ -49,10 +50,6 @@ async function fixture(draft: 16 | 18 | 22, options: {
     return [{ tokenType: 1n, value: Uint8Array.of(1) }];
   } } }), server.connect(b, draft === 16 ? { maxRequestId: varint(1000n) } : {})]);
   armed = true;
-  const requestOwners = () => [...helpers, ...roles.map(role => role.requests)];
-  client.onMessage = message => { requestOwners().some(owner => owner.handleControl(message)); };
-  client.onDataStream = (id, header) => { requestOwners().some(owner => owner.handleStreamOpen(id, header)); };
-  client.onStreamClosed = id => { requestOwners().some(owner => owner.handleStreamClose(id)); };
   server.onFetch = (id, message) => { requests.push({ id, name: message.fetch.fetchType === 1 ? dec.decode(message.fetch.trackName) : 'join' }); };
   const timeline: TimelineState = { trackName: 'timeline', trackDuration: undefined, isLive: options.liveIndex ?? false,
     depends: ['video', 'audio'], entries: options.noIndex ? [] : [4000, 6000, 8000, 10000].map((mediaPts, i) => ({ mediaPts, location: [3, i], wallclockTime: 0 })) };
@@ -116,8 +113,8 @@ describe.each([18, 22] as const)('issuance independent of page progress draft %i
     const write = deferred(), f = await fixture(draft, { write, liveIndex: true }), r = f.role();
     r.owner.pump(); const first = r.owner.firstIssued; let settled = false; void Promise.resolve(first).then(() => { settled = true; }, () => { settled = true; });
     await flush(256); const closed = await f.body(0, [0n, 1n], 0, 2n); await flush(512);
-    expect(r.owner.requests.handleStreamClose(closed)).toBe(false);
-    expect(r.owner.requests.handleControl({type:'FETCH_OK',requestId:varint(f.requests[0]!.id),endOfTrack:0,endLocation:{group:3n,object:draft===22?1n:2n},parameters:new Map()})).toBe(false);
+    expect([...registrations(f.client)!.values()].some(entry => entry.context.streamId === closed)).toBe(false);
+    expect(registrations(f.client)!.has(f.requests[0]!.id)).toBe(false);
     expect(r.received).toEqual([0n, 1n]); expect(f.requests).toHaveLength(2); expect(settled).toBe(false);
     expect(r.owner.firstIssued).toBe(first); expect(r.failed).not.toHaveBeenCalled();
     if (outcome === 'resolve') { write.resolve(); await expect(first).resolves.toBe(f.requests[0]!.id); }
@@ -221,7 +218,7 @@ it('dispose after healthy response/DATA/FIN still owns and rejects the unsettled
   const outcome: Array<{state:string;name?:string}> = [];
   void r.owner.firstIssued.then(()=>{outcome.push({state:'fulfilled'});},error=>{outcome.push({state:'rejected',name:error.name});});
   await flush(256);const closed=await f.body(0,[0n,1n],0,2n);await flush(512);
-  expect(r.owner.requests.handleStreamClose(closed)).toBe(false);expect(outcome).toEqual([]);
+  expect([...registrations(f.client)!.values()].some(entry => entry.context.streamId === closed)).toBe(false);expect(outcome).toEqual([]);
   r.owner.requests.dispose();await flush(512);
   expect(outcome).toEqual([{state:'rejected',name:'AbortError'}]);
   await expect(r.owner.firstIssued).rejects.toMatchObject({name:'AbortError'});expect(r.failed).not.toHaveBeenCalled();

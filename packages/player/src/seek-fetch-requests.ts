@@ -1,6 +1,6 @@
 import { failedConnections } from './connection-failure.js';
-import { MAX_VARINT, MAX_VI64, isDraft22, type ControlMessage, type DataStreamHeader, type FetchOk, type TrackPropertyValue } from '@openmoq/transport';
-import type { FetchReceiveContext, FetchReceiver, MoqtConnection } from '@openmoq/webtransport';
+import { MAX_VARINT, MAX_VI64, isDraft22, type FetchOk, type TrackPropertyValue } from '@openmoq/transport';
+import type { FetchReceiver, MoqtConnection } from '@openmoq/webtransport';
 
 export interface SeekFetchResponse {
   readonly endOfTrack: boolean;
@@ -20,20 +20,6 @@ interface Issuance {
   readonly reject: (error: Error) => void;
 }
 const aborted = () => Object.assign(new Error('Seek FETCH issuance retired'), { name: 'AbortError' });
-interface Owner {
-  readonly receiver: FetchReceiver;
-  readonly issuance: Issuance | null;
-  readonly onResponse: ((response: SeekFetchResponse) => void) | undefined;
-  requestId: bigint | null;
-  streamId: bigint | null;
-  response: boolean;
-  terminal: boolean;
-  cancelled: boolean;
-  cancelSent: boolean;
-  reported: boolean;
-  failureReserved: boolean;
-  cleanupQueued: boolean;
-}
 type ReceiverOptions = Required<Pick<Parameters<MoqtConnection['fetch']>[2], 'onRequestId' | 'receiver'>>;
 interface Options {
   readonly boundRange?: (start: { groupId: bigint; objectId: bigint }, end: Parameters<SeekFetchRequests['open']>[4]) => Parameters<SeekFetchRequests['open']>[4];
@@ -45,9 +31,7 @@ interface Options {
 
 /** One seek attempt's ordered historical requests; live continuation belongs to the engine. */
 export class SeekFetchRequests {
-  private readonly owners = new Set<Owner>();
-  private readonly requests = new Map<bigint, Owner>();
-  private readonly streams = new Map<bigint, Owner>();
+  private readonly cancellations = new Set<() => void>();
   private disposed = false;
 
   constructor(private readonly connection: Pick<MoqtConnection, 'fetch' | 'fetchCancel' | 'joiningFetch' | 'draftVersion'>, private readonly options: Options) {}
@@ -129,181 +113,114 @@ export class SeekFetchRequests {
 
   private issue(receiver: FetchReceiver, onResponse: ((response: SeekFetchResponse) => void) | undefined,
       send: (ownership: ReceiverOptions) => Promise<bigint>, issuance: Issuance | null): () => void {
-    const owner: Owner = { receiver, issuance, onResponse, requestId: null, streamId: null, response: false, terminal: false,
-      cancelled: false, cancelSent: false, reported: false, failureReserved: false, cleanupQueued: false };
-    if (!this.current(owner)) { issuance?.reject(aborted()); return () => {}; }
-    this.owners.add(owner);
-    const cancel = () => this.cancel(owner);
-    let registrationRejected = false;
+    let requestId: bigint | undefined;
+    let cancelled = false, failing = false, registrationRejected = false;
+    let accepted = false, finished = false;
+    const current = () => !cancelled && !this.disposed && this.options.isCurrent() && !cancelled && !this.disposed;
+    const cancel = () => {
+      if (!failing) issuance?.reject(aborted());
+      cancelled = true;
+      this.cancellations.delete(cancel);
+      if (requestId === undefined || failedConnections.has(this.connection)) return;
+      const id = requestId;
+      requestId = undefined;
+      try { void this.connection.fetchCancel(id).catch(() => {}); }
+      catch { /* the local consumer is already retired */ }
+    };
+    const release = () => {
+      if (!accepted || !finished) return;
+      requestId = undefined;
+      // The response and FIN can both precede the original SDK write.
+      if (!issuance || issuance.settled) this.cancellations.delete(cancel);
+    };
+    const fail = (cause: unknown) => {
+      if (failing) return;
+      if (!current()) { cancel(); return; }
+      // Error conversion can itself reenter disposal. Reserve this outcome first.
+      failing = true;
+      let error: Error;
+      try { error = cause instanceof Error ? cause : new Error(String(cause), { cause }); }
+      catch { error = new Error('Seek FETCH failed', { cause }); }
+      issuance?.reject(error);
+      cancel();
+      try { this.options.onError(error, receiver); }
+      catch { /* observer exceptions cannot strand cleanup */ }
+    };
+    if (!current()) { issuance?.reject(aborted()); return () => {}; }
+    this.cancellations.add(cancel);
+    let registeredId: bigint | undefined;
     try {
       const pending = send({
         onRequestId: id => {
-          const register = this.options.onRegister;
-          if (register) {
-            if (!this.current(owner)) throw aborted();
-            try { register(receiver); }
+          if (this.options.onRegister) {
+            if (!current()) throw aborted();
+            try { this.options.onRegister(receiver); }
             catch (error) { registrationRejected = true; throw error; }
-            if (!this.current(owner)) throw aborted();
+            if (!current()) throw aborted();
           }
-          owner.requestId = id;
-          this.requests.set(id, owner);
-          if (!this.current(owner)) { this.cancel(owner); return; }
+          registeredId = requestId = id;
+          if (!current()) cancel();
         },
         receiver: {
+          exclusive: true,
+          onResponse: message => {
+            if (registrationRejected) return;
+            if (message instanceof Error || message.type === 'REQUEST_ERROR') {
+              const error = message instanceof Error ? message
+                : new Error(`Historical FETCH ${message.errorCode}: ${message.errorReason}`);
+              // Let the consumer observe its terminal before reporting the refusal.
+              queueMicrotask(() => fail(error));
+              return;
+            }
+            if (!current()) { cancel(); return; }
+            accepted = true;
+            try {
+              const properties = message.trackProperties ?? message.trackExtensions;
+              const trackProperties = properties?.size ? new Map([...properties].map(([type, values]) =>
+                [type, values.map(value => typeof value === 'bigint' ? value : value.slice())])) : undefined;
+              onResponse?.({ endOfTrack: message.endOfTrack === 1, endLocation: { ...message.endLocation },
+                ...(trackProperties ? { trackProperties } : {}) });
+            } catch (error) { fail(error); }
+            release();
+          },
           onObject: async (object, context) => {
-            this.noteStream(owner, context);
-            if (!this.current(owner) || context.signal.aborted) { this.cancel(owner); return; }
+            if (!current() || context.signal.aborted) { cancel(); return; }
             try { await receiver.onObject(object, context); }
             catch (error) {
-              if (!context.signal.aborted) this.fail(owner, error);
-              throw error; // The SDK owns the rejection and cancels only this FETCH.
+              if (!context.signal.aborted) fail(error);
+              throw error;
             }
-            if (!this.current(owner) || context.signal.aborted) this.cancel(owner);
+            if (!current() || context.signal.aborted) cancel();
           },
           onClosed: (terminal, context) => {
-            // SDK rollback may close the receiver before its rejected FETCH
-            // promise delivers the actual local registration refusal.
-            if (registrationRejected) return;
-            this.noteStream(owner, context);
-            if (owner.terminal) return;
-            owner.terminal = true;
-            // REQUEST_ERROR calls this immediately before onMessage. Keep its
-            // current control-turn owner so that callback reentry cannot leak it.
-            if (terminal !== 'fin') queueMicrotask(() => {
-              if (!owner.cancelled) this.fail(owner, new Error(`Historical FETCH ended with ${terminal}`));
-            });
-            if (this.current(owner)) {
-              try {
-                void Promise.resolve(receiver.onClosed?.(terminal, context)).catch(error => this.fail(owner, error));
-              } catch (error) { this.fail(owner, error); }
-            }
-            this.maybeFinish(owner);
+            // An unsent ID can be reused synchronously by the next request.
+            if (terminal !== 'fin') requestId = undefined;
+            if (registrationRejected || !current()) return;
+            finished = true;
+            if (terminal !== 'fin') queueMicrotask(() => fail(new Error(`Historical FETCH ended with ${terminal}`)));
+            try { void Promise.resolve(receiver.onClosed?.(terminal, context)).catch(fail); }
+            catch (error) { fail(error); }
+            release();
           },
         },
       });
       void pending.then(id => {
-        if (owner.requestId === null) {
-          // Never claim a response from the outer promise: ownership is pre-send.
-          owner.requestId = id;
-          this.fail(owner, new Error('FETCH returned without onRequestId ownership'));
+        if (registeredId === undefined) {
+          requestId = id;
+          fail(new Error('FETCH returned without onRequestId ownership'));
           return;
         }
-        if (issuance && id !== owner.requestId) { this.fail(owner, new Error('FETCH returned a different request ID')); return; }
-        if (!this.current(owner)) this.cancel(owner);
+        if (issuance && id !== registeredId) { fail(new Error('FETCH returned a different request ID')); return; }
+        if (!current()) cancel();
         else issuance?.resolve(id);
-        this.maybeFinish(owner);
-      }, error => this.fail(owner, error));
-    } catch (error) { this.fail(owner, error); }
+        release();
+      }, fail);
+    } catch (error) { fail(error); }
     return cancel;
   }
 
-  handleControl(message: ControlMessage): boolean {
-    if (message.type !== 'FETCH_OK' && message.type !== 'REQUEST_ERROR') return false;
-    const owner = this.requests.get(message.requestId);
-    if (!owner) return false;
-    if (!owner.response) {
-      owner.response = true;
-      if (message.type === 'REQUEST_ERROR') {
-        this.fail(owner, new Error(`Historical FETCH ${message.errorCode}: ${message.errorReason}`));
-      } else if (this.current(owner)) {
-        try {
-          const properties = message.trackProperties ?? message.trackExtensions;
-          const trackProperties = properties?.size ? new Map([...properties].map(([type, values]) =>
-            [type, values.map(value => typeof value === 'bigint' ? value : value.slice())])) : undefined;
-          owner.onResponse?.({ endOfTrack: message.endOfTrack === 1, endLocation: { ...message.endLocation },
-            ...(trackProperties ? { trackProperties } : {}) });
-        }
-        catch (error) { this.fail(owner, error); }
-      } else this.cancel(owner);
-    }
-    this.maybeFinish(owner);
-    return true;
-  }
-
-  handleStreamOpen(streamId: bigint, header: DataStreamHeader): boolean {
-    if (header.type !== 'fetch' || header.fill) return false;
-    const owner = this.requests.get(header.header.requestId);
-    if (!owner) return false;
-    owner.streamId = streamId;
-    this.streams.set(streamId, owner);
-    return true;
-  }
-
-  handleStreamClose(streamId: bigint): boolean {
-    const owner = this.streams.get(streamId);
-    if (!owner) return false;
-    this.streams.delete(streamId);
-    if (owner.streamId === streamId) owner.streamId = null;
-    this.maybeFinish(owner);
-    return true;
-  }
-
   dispose(): void {
-    if (this.disposed) return;
     this.disposed = true;
-    for (const owner of this.owners) this.cancel(owner);
-  }
-
-  private current(owner: Owner): boolean {
-    return !this.disposed && !owner.cancelled && this.options.isCurrent() && !this.disposed && !owner.cancelled;
-  }
-
-  private noteStream(owner: Owner, context: FetchReceiveContext): void {
-    if (context.streamId !== null) {
-      owner.streamId = context.streamId;
-      this.streams.set(context.streamId, owner);
-    }
-  }
-
-  private fail(owner: Owner, cause: unknown): void {
-    if (owner.reported) return;
-    if (!this.current(owner)) { this.cancel(owner); return; }
-    // Unknown-value conversion may invoke user code. The observed failure
-    // owns the outcome before disposal/cancellation can reenter that conversion.
-    owner.reported = true; owner.failureReserved = true;
-    let error: Error;
-    try { error = cause instanceof Error ? cause : new Error(String(cause), { cause }); }
-    catch { error = new Error('Seek FETCH failed', { cause }); }
-    owner.issuance?.reject(error);
-    owner.failureReserved = false;
-    this.cancel(owner);
-    try { this.options.onError(error, owner.receiver); }
-    catch { /* observer exceptions cannot strand request cleanup */ }
-  }
-
-  private sendCancellation(owner: Owner): void {
-    if (owner.requestId === null || owner.cancelSent) return;
-    if (failedConnections.has(this.connection)) return;
-    owner.cancelSent = true;
-    if (this.requests.get(owner.requestId) !== owner) return;
-    try { void this.connection.fetchCancel(owner.requestId).catch(() => {}); }
-    catch { /* already terminated; no pending consumer is left waiting here */ }
-  }
-
-  private cancel(owner: Owner): void {
-    if (!owner.failureReserved) owner.issuance?.reject(aborted());
-    owner.cancelled = true;
-    this.owners.delete(owner);
-    this.sendCancellation(owner);
-    if (owner.cleanupQueued) return;
-    owner.cleanupQueued = true;
-    queueMicrotask(() => {
-      owner.cleanupQueued = false;
-      this.releaseRequest(owner);
-      // An announced stream remains owned until the global close callback,
-      // including when receiver/onResponse synchronously disposes its actor.
-    });
-  }
-
-  private maybeFinish(owner: Owner): void {
-    if (!owner.cancelled && owner.response && owner.terminal && owner.streamId === null) {
-      // Routing can retire while the original SDK emission attempt is pending.
-      if (!owner.issuance || owner.issuance.settled) this.owners.delete(owner);
-      this.releaseRequest(owner);
-    }
-  }
-
-  private releaseRequest(owner: Owner): void {
-    if (owner.requestId !== null && this.requests.get(owner.requestId) === owner) this.requests.delete(owner.requestId);
+    for (const cancel of this.cancellations) cancel();
   }
 }

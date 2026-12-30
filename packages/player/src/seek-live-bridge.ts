@@ -160,7 +160,6 @@ export class SeekLiveBridge {
   }
 
   handleControl(message: ControlMessage): boolean {
-    if (this.requests.handleControl(message)) return true;
     if (message.type !== 'PUBLISH_DONE' || message.requestId !== this.requestId) return false;
     if (this.current()) {
       if (message.statusCode !== 2n) this.fail(new Error(`Seek live subscription ended with status ${message.statusCode}`));
@@ -170,7 +169,6 @@ export class SeekLiveBridge {
   }
 
   handleStreamOpen(id: bigint, header: DataStreamHeader): boolean {
-    if (this.requests.handleStreamOpen(id, header)) return true;
     if (header.type !== 'fetch' || !header.fill || header.header.requestId !== this.requestId) return false;
     if (this.fillStream !== null && this.fillStream !== id) this.fail(new Error('A seek live initial fill opened more than once'));
     else this.fillStream = id;
@@ -201,7 +199,6 @@ export class SeekLiveBridge {
     return true;
   }
   handleStreamClose(id: bigint, terminal: DataStreamTerminal): boolean {
-    if (this.requests.handleStreamClose(id)) return true;
     if (id !== this.fillStream) return false;
     this.fillStream = null;
     if (this.current()) this.prefix.close(terminal);
