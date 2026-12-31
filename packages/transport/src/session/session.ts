@@ -4030,18 +4030,6 @@ export class Session {
       );
     }
 
-    const requestId = this.requestIdAllocator.allocate();
-
-    const fetchSm = FetchStateMachine.createAsFetcher(
-      requestId,
-      options.startGroup,
-      options.startObject,
-      options.endGroup,
-      options.endObject,
-      [...namespace, name].map(bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')).join('/'),
-    );
-    this.fetches.set(requestId as bigint, fetchSm);
-
     // Build StandaloneFetch with proper Location fields per §9.16.1
     const startLocation = {
       group: options.startGroup,
@@ -4064,6 +4052,18 @@ export class Session {
         'INVALID_RANGE',
       );
     }
+
+    const requestId = this.requestIdAllocator.allocate();
+
+    const fetchSm = FetchStateMachine.createAsFetcher(
+      requestId,
+      options.startGroup,
+      options.startObject,
+      options.endGroup,
+      options.endObject,
+      [...namespace, name].map(bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')).join('/'),
+    );
+    this.fetches.set(requestId as bigint, fetchSm);
 
     const standaloneFetch: StandaloneFetch = {
       fetchType: 0x1,

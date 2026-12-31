@@ -660,6 +660,26 @@ describe('Session', () => {
     });
   });
 
+  it.each([14, 16, 18, 22, 23] as const)('rejects a reversed FETCH without consuming a request ID on draft %i', draft => {
+    const client = new Session(EndpointRole.CLIENT, draft);
+    client.initiateSetup();
+    client.handleControlMessage(draft >= 18
+      ? { type: 'SETUP', setupOptions: new Map() }
+      : { type: 'SERVER_SETUP', parameters: new Map([[SetupParam.MAX_REQUEST_ID, [varint(100n)]]]) });
+
+    const fetch = (endGroup: bigint) => client.fetch([Uint8Array.of(1)], Uint8Array.of(2), {
+      startGroup: 5n, startObject: 1n, endGroup, endObject: 0n,
+    });
+    expect(() => fetch(4n)).toThrow(expect.objectContaining({ name: 'SessionError', code: 'INVALID_RANGE' }));
+    expect.soft(client.getFetch(0n)).toBeUndefined();
+
+    const { requestId, actions } = fetch(5n);
+    expect(requestId).toBe(0n);
+    expect(actions).toMatchObject([{ type: 'send_control', message: { type: 'FETCH', requestId: 0n } }]);
+    expect(client.getFetch(0n)).toBeDefined();
+    expect(fetch(6n).requestId).toBe(2n);
+  });
+
   describe('fetch management', () => {
     let session: Session;
 
