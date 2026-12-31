@@ -392,17 +392,16 @@ export class RequestIdAllocator {
   /**
    * Check if we should send a new MAX_REQUEST_ID to the peer.
    *
-   * Returns true when the peer has consumed past 50% of the current
-   * window (measured from the last replenish base to ourMaxRequestId).
+   * Replenish at half the advertised limit or after the last usable ID.
+   * With a limit of two, client ID zero is the only one below the limit.
    *
-   * @see draft-ietf-moq-transport-16 §9.5
+   * @see draft-ietf-moq-transport-14 and draft-ietf-moq-transport-16 §§9.1, 9.5
    */
   shouldReplenish(): boolean {
     if (this.ourMaxRequestId === 0n || this.ourMaxRequestId === MAX_VARINT) return false;
-    // The peer's usable window runs from 0 (or previous max) up to ourMaxRequestId.
-    // Trigger replenishment when they've consumed past the midpoint.
-    const threshold = this.ourMaxRequestId / 2n;
-    return this.highestIncomingId >= threshold;
+    if (this.highestIncomingId < 0n) return false;
+    return this.highestIncomingId >= this.ourMaxRequestId / 2n
+      || this.highestIncomingId + 2n >= this.ourMaxRequestId;
   }
 
   /**

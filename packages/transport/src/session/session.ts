@@ -1718,7 +1718,7 @@ export class Session {
   private handleRequestsBlocked(_msg: RequestsBlocked): SessionOutboundAction[] {
     // §9.6: Peer is blocked waiting to allocate request IDs.
     // Immediately replenish if we can — don't wait for the periodic check.
-    // §9.5: "An endpoint MAY send a MAX_REQUEST_ID upon receipt of REQUESTS_BLOCKED"
+    // Drafts 14 and 16 §9.6 allow a MAX_REQUEST_ID response to REQUESTS_BLOCKED.
     return this.maybeReplenishMaxRequestId(true);
   }
 

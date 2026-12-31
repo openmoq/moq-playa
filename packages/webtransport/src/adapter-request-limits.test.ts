@@ -6,6 +6,8 @@ import { createLoopback, flush } from './testkit/loopback.js';
 describe('request limits over loopback', () => {
   it.each([
     [14, 4n, [0n, 2n, 4n]],
+    [14, 2n, [0n, 2n]],
+    [16, 2n, [0n, 2n]],
   ] as const)('draft %i raises a limit of %s before the next client request', async (draft, limit, expected) => {
     const { a, b } = createLoopback();
     const client = new MoqtConnection(draft);

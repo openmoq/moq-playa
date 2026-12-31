@@ -2915,15 +2915,15 @@ describe('Session', () => {
         });
         s.completeSetup({ maxRequestId: varint(2n) }); // Only ID 0 allowed
 
-        // ID=0 OK
-        s.handleControlMessage(incomingSubscribe(0n));
+        const first = s.handleControlMessage(incomingSubscribe(0n));
         expect(s.getIncomingSubscription(varint(0n))).toBeDefined();
-
-        // ID=2 exceeds our MAX_REQUEST_ID (2)
-        const actions = s.handleControlMessage({
-          ...incomingSubscribe(2n),
-          requestId: varint(2n),
+        expect(first).toContainEqual({
+          type: 'send_control',
+          message: { type: 'MAX_REQUEST_ID', maxRequestId: 1002n },
         });
+
+        // The raised limit is still exclusive.
+        const actions = s.handleControlMessage(incomingSubscribe(1002n));
 
         expect(actions.length).toBe(1);
         const close = actions[0] as CloseConnectionAction;
