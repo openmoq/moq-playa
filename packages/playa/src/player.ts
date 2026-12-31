@@ -58,7 +58,7 @@ import { TimeController } from './time-controller.js';
 import { mapLevels, mapAudioTracks } from './level-mapper.js';
 import { selectionMenu } from './selection-menu.js';
 import { programMenu } from './program-menu.js';
-import type { PlayerOptions, Level, AudioTrack, PlayerStats, PlayerState, Program, View } from './types.js';
+import type { PlayerOptions, Level, AudioTrack, PlayerStats, PlayerState, Program, ProgramSelectionOptions, View } from './types.js';
 import type { PlayerEventMap } from './events.js';
 import type { AltGroup, CatalogState, CatalogTrack } from '@openmoq/msf';
 import { contextFields, identityKey, namespaceFieldsOf, sameNamespaceFields } from '@openmoq/msf';
@@ -555,11 +555,19 @@ export class Player {
   }
 
   /** Select a catalog program by stable id; resolves after all required outputs adopt. */
-  async selectProgram(id: string, options?: MediaSelectionOptions): Promise<void> {
+  async selectProgram(id: string, options?: ProgramSelectionOptions): Promise<void> {
     try {
       if (this.presentationRetired) throw new Error('Cannot select a program after player destruction');
-      const selection = this.programChoices().programSelectors.get(id);
+      const menu = this.programChoices();
+      let selection = menu.programSelectors.get(id);
       if (!selection) throw new RangeError('Unknown program identity');
+      if (options?.view !== undefined) {
+        const target = menu.viewSelectors.get(options.view);
+        if (!target) throw new RangeError('Unknown view identity');
+        if (target.programId !== id) throw new RangeError('View does not belong to the requested program');
+        if (this.selectionConfig.disableVideo) throw new RangeError('Cannot select a view with video disabled');
+        selection = target.selection;
+      }
       await this.engine.selectMedia(structuredClone(selection), options);
     } catch (error) {
       if (!this.presentationRetired) {

@@ -374,7 +374,10 @@ view. `videoGroups` (`availableVideoGroups` on `MoqtPlayer`) lists the catalog's
 supported video groups. Multiple players can select different groups independently.
 `selectView(id, options)` prepares another view on the existing session;
 `selectProgram(id, options)` prepares the program's required video and audio
-together. Readback and change events move only after adoption. A refusal
+together. Pass `{ view: view.id }` to start on a specific view of that program.
+An unknown id, a view from another program or an explicit view with video
+disabled rejects with `RangeError` and emits only `programchangefailed`.
+Readback and change events move only after adoption. A refusal
 before adoption leaves the old selection in place. Reconfiguration can discard
 queued audio or video and interrupt playback until a later random access point.
 Playback can fail if the source cannot be restored. `setQuality`/`selectVideoTrack`

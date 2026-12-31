@@ -24,9 +24,9 @@ const catalog: CatalogState = { version: 1, tracks: [
 const oldVideo = { name: 'main', namespaceFields: ['live/show'] };
 const selected: MediaSelectionSnapshot = { revision: 1, scope: { kind: 'render-group', renderGroup: 0 },
   video: oldVideo, audio: null, videoAlternatives: [oldVideo], audioChoices: [], autoQuality: true };
-function fixture() {
+function fixture(disableVideo = false) {
   const player = new Player(element() as unknown as HTMLElement, { url: 'https://relay.example/moq', namespace: 'live/show',
-    audioActivation: 'gesture', moqtPlayerConfig: { namespace: ['live/show'] } });
+    audioActivation: 'gesture', moqtPlayerConfig: { namespace: ['live/show'], disableVideo } });
   const engine = (player as unknown as { engine: Pick<MoqtPlayer, 'selectMedia' | 'selectVideoTrack' | 'mediaTimelineReference'>
     & { emitter: TypedEmitter<PlayerEventMap> } }).engine;
   engine.emitter.emit('catalog_received', { type: 'catalog_received', catalog });
@@ -130,6 +130,44 @@ describe('facade program and view selection', () => {
 describe('facade selection notification ownership', () => {
   const nextState = () => { const video = { name: 'main', namespaceFields: ['next', 'program'] };
     return { ...selected, revision: 2, scope: { kind: 'render-group' as const, renderGroup: 2 }, video, videoAlternatives: [video] }; };
+
+  it('adopts another program directly on its non-default view', async () => {
+    const f = fixture(), select = vi.spyOn(f.engine, 'selectMedia').mockResolvedValue();
+    try {
+      f.adopt(nextState());
+      const target = f.player.programs[0]!, view = target.views[1]!;
+      const programChanged = vi.fn(), viewChanged = vi.fn();
+      f.player.on('programchange', programChanged);
+      f.player.on('viewchange', viewChanged);
+      await f.player.selectProgram(target.id, { view: view.id });
+      expect(select).toHaveBeenCalledExactlyOnceWith({
+        renderGroup: 0, videoTrack: { name: 'other', namespace: ['other', 'view'] },
+      }, expect.anything());
+      expect(programChanged).not.toHaveBeenCalled();
+      const video = { name: 'other', namespaceFields: ['other', 'view'] };
+      f.adopt({ ...selected, revision: 3, video, videoAlternatives: [video] });
+      expect(programChanged).toHaveBeenCalledExactlyOnceWith({ program: target });
+      expect(viewChanged).toHaveBeenCalledExactlyOnceWith({ view });
+    } finally { await f.player.destroy(); }
+  });
+
+  it.each(['unknown', 'foreign', 'disabled'])('rejects a program with an %s view before selection', async reason => {
+    const f = fixture(reason === 'disabled'), select = vi.spyOn(f.engine, 'selectMedia').mockResolvedValue();
+    try {
+      const target = f.player.programs[1]!, before = [f.player.currentProgram, f.player.currentView];
+      const failed = vi.fn(), unexpected = vi.fn();
+      f.player.on('programchangefailed', failed);
+      f.player.on('viewchangefailed', unexpected);
+      f.player.on('programchange', unexpected);
+      f.player.on('viewchange', unexpected);
+      const view = reason === 'unknown' ? '?' : reason === 'foreign' ? f.player.views[0]!.id : target.views[0]!.id;
+      await expect(f.player.selectProgram(target.id, { view })).rejects.toBeInstanceOf(RangeError);
+      expect(select).not.toHaveBeenCalled();
+      expect(failed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ programId: target.id }));
+      expect(unexpected).not.toHaveBeenCalled();
+      expect([f.player.currentProgram, f.player.currentView]).toEqual(before);
+    } finally { await f.player.destroy(); }
+  });
 
   it('emits only the current view after a program callback reenters with a newer adoption', async () => {
     const f = fixture(), events: string[] = [], views = vi.fn();

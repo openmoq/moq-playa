@@ -8,7 +8,13 @@
  * @module
  */
 
-import type { MoqtPlayerConfig, VideoPlaybackQualityStats, VideoPresentationObservation } from '@openmoq/player';
+import type { MediaSelectionOptions, MoqtPlayerConfig, VideoPlaybackQualityStats, VideoPresentationObservation } from '@openmoq/player';
+
+/** Options for selecting a program and its initial view together. */
+export interface ProgramSelectionOptions extends MediaSelectionOptions {
+  /** Stable view id in the target program. Omit for normal video selection. */
+  readonly view?: string;
+}
 
 /** Player state machine values. */
 export type PlayerState = 'idle' | 'loading' | 'playing' | 'paused' | 'ended' | 'error';
