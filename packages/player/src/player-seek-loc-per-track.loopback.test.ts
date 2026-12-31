@@ -67,9 +67,12 @@ describe.each([18, 22] as const)('LOC seek with a media timeline per track, draf
       expect(f.player.seekable).toBe(true);
       await f.player.seek(30000); await flush(128);
       expect(starts(f)).toEqual([['video', 3n, 0n], ['audio', 7n, 0n]]); expect(f.update).not.toHaveBeenCalled();
+      const select = () => f.player.selectMedia({ renderGroup: null }).catch(error => error.code);
+      const preparing = await select();
       await respond(f, 'video', 3n, video); await respond(f, 'audio', 7n, [Sa, Sa + 20_000n, Sa + 40_000n]);
       expect(f.errors).toEqual([]); expect(f.seeking).toHaveBeenCalledOnce(); expect(f.player.playbackPositionMs).toBe(30000);
       expect(f.seeked.mock.calls).toEqual([[{ type: 'seeked', actualTimeMs: 30000, groupId: 3, objectId: 2 }]]);
+      expect([preparing, await select()]).not.toContain(0x1305);
     } finally { await f.destroy(); }
   });
 

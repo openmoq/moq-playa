@@ -420,7 +420,7 @@ describe.each(drafts)('audio candidate ownership draft %s', draft => {
     try {
       const selecting = f.player.selectAudioTrack(refs.spanish), settled = watch(selecting); await flush(512);
       const overlapping = f.player.selectAudioTrack(refs.french), overlap = watch(overlapping); await flush(512);
-      expect(overlap.status).toBe('rejected'); await expect(overlapping).rejects.toThrow();
+      expect(overlap.status).toBe('rejected'); await expect(overlapping).rejects.toMatchObject({ code: 0x1305, message: expect.stringContaining('busy') });
       expect(f.wire.requests.some(item => item.name === refs.french.name)).toBe(false); oldIsOwned(f);
       await f.wire.accept(refs.spanish, 301n); await targetMedia(f);
       expect(settled.status).toBe('fulfilled'); await selecting;
@@ -663,7 +663,7 @@ describe.each(drafts)('raw-domain audio mapping draft %s', draft => {
       const selecting = f.player.selectAudioTrack(refs.french, { timeline: { kind: 'reference-map',
         referenceToken: stale.token, sourceTimeUs: 5_000_000n, referenceTimeUs: 10_060_000n } });
       const settled = watch(selecting); await flush(512);
-      expect(settled.status).toBe('rejected'); await expect(selecting).rejects.toThrow();
+      expect(settled.status).toBe('rejected'); await expect(selecting).rejects.toMatchObject({ code: 0x1306 });
       expect(f.player.selection.audio).toEqual(identity(refs.spanish));
       expect(f.wire.stopped).not.toContain(f.wire.request(refs.spanish).id);
       const count = audioCount(f);

@@ -160,7 +160,7 @@ describe('facade adopted audio selection', () => {
       h.player.setAudioTrack(1);
       operation.reject(new Error('request refused'));
       await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(1));
-      expect(failed).toHaveBeenCalledExactlyOnceWith({ trackId: key(spanish), message: 'request refused' });
+      expect(failed).toHaveBeenCalledExactlyOnceWith({ trackId: key(spanish), code: 0x1304, message: 'request refused' });
       expect(changed).not.toHaveBeenCalled();
       expect(h.player.currentAudioTrack).toBe(0);
     } finally { await h.player.destroy(); }

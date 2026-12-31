@@ -1,5 +1,6 @@
 /** Real request streams and CMAF assembly; observable append calls are not native MSE playback. */
 import { expect, it, vi } from 'vitest';
+import { AuthorizationError } from '@openmoq/webtransport';
 import { MessageParam } from '@openmoq/transport';
 import { LocmafEncoder, LocmafGroupState, parseLocmafTrackContext, serializeLocmafObject } from '@openmoq/locmaf';
 import { inspectChunk } from '../../locmaf/test-support/inspect.js';
@@ -330,6 +331,29 @@ it('does not adopt accepted but incomplete target audio and retains both old out
     noTargetAppend(f); oldPhysicalStateRetained(f); expect(f.acceptedQueue).toEqual([]);
     await oldStillSubmits(f, 1_000_080_000n, 3n);
   } finally { await f?.destroy(); vi.useRealTimers(); }
+});
+
+it('reports a changed video offset so the caller can retry with fresh placement', async () => {
+  const f = await mediaSelectionMseFixture();
+  try {
+    const operation = await beginView(f);
+    await f.accept('viewVideo');
+    f.timestampOffsets.set('video', 0.01);
+    await f.send('viewVideo', 700_080_000n, 0n, 40_000n);
+    await expect(operation.selecting).rejects.toMatchObject({
+      code: 0x1306, message: 'MSE presentation placement changed during preparation',
+    });
+  } finally { await f.destroy(); }
+});
+
+it.each([new Error('hook'), new AuthorizationError('authorization')])('leaves a $message error untouched', async failure => {
+  const f = await mediaSelectionMseFixture();
+  try {
+    const current = await reference(f);
+    f.player.hooks.beforeSubscribe.add(() => { throw failure; });
+    const rejected = await f.player.selectMedia(nextProgram, maps(current.token)).catch(error => error);
+    expect({ original: rejected === failure, coded: 'code' in failure }).toEqual({ original: true, coded: false });
+  } finally { await f.destroy(); }
 });
 
 it.each(['native offset', 'assembler placement'] as const)('invalidates captured %s before held target media can adopt', async invalidation => {

@@ -63,6 +63,14 @@ import type { PlayerEventMap } from './events.js';
 import type { AltGroup, CatalogState, CatalogTrack } from '@openmoq/msf';
 import { contextFields, identityKey, namespaceFieldsOf, sameNamespaceFields } from '@openmoq/msf';
 
+function selectionCode(error: unknown) {
+  try {
+    const code = error instanceof Error && 'code' in error ? error.code : undefined;
+    if (code === PlayerErrorCode.SELECTION_BUSY || code === PlayerErrorCode.SELECTION_REFERENCE_UNAVAILABLE) return code;
+  } catch { /* A foreign code getter may throw. */ }
+  return PlayerErrorCode.SELECTION_FAILED;
+}
+
 /** Default player options, merged with user-provided options. */
 const DEFAULTS = {
   draftVersion: 16 as const,
@@ -544,9 +552,10 @@ export class Player {
       await this.engine.selectAudioTrack({ name: reference.name,
         namespace: [...reference.namespaceFields] }, options);
     } catch (error) {
+      const code = selectionCode(error);
       if (!this.presentationRetired) {
         try {
-          this.emitter.emit('audiochangefailed', { trackId: id,
+          this.emitter.emit('audiochangefailed', { trackId: id, code,
             message: error instanceof Error ? error.message : String(error) });
         } catch { /* Observer failure does not change the selection outcome. */ }
       }
@@ -570,8 +579,9 @@ export class Player {
       }
       await this.engine.selectMedia(structuredClone(selection), options);
     } catch (error) {
+      const code = selectionCode(error);
       if (!this.presentationRetired) {
-        try { this.emitter.emit('programchangefailed', { programId: id, message: error instanceof Error ? error.message : String(error) }); }
+        try { this.emitter.emit('programchangefailed', { programId: id, code, message: error instanceof Error ? error.message : String(error) }); }
         catch { /* An observer cannot change the operation's outcome. */ }
       }
       throw error;
@@ -587,8 +597,9 @@ export class Player {
       if (target.programId !== menu.currentProgram) throw new Error('View does not belong to the active program');
       await this.engine.selectMedia(structuredClone(target.selection), options);
     } catch (error) {
+      const code = selectionCode(error);
       if (!this.presentationRetired) {
-        try { this.emitter.emit('viewchangefailed', { viewId: id, message: error instanceof Error ? error.message : String(error) }); }
+        try { this.emitter.emit('viewchangefailed', { viewId: id, code, message: error instanceof Error ? error.message : String(error) }); }
         catch { /* An observer cannot change the operation's outcome. */ }
       }
       throw error;

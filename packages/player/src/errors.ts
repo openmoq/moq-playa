@@ -127,11 +127,20 @@ export const PlayerErrorCode = {
   ALL_TRACKS_REFUSED: 0x1303,
   /** An explicit application selection could not be adopted. */
   SELECTION_FAILED: 0x1304,
+  /** A competing transition must settle before another selection can start. */
+  SELECTION_BUSY: 0x1305,
+  /** Obtain a new timeline reference and rebuild the mapping. */
+  SELECTION_REFERENCE_UNAVAILABLE: 0x1306,
   // 0x1400 reserved: BUFFER_OVERFLOW (when pipeline backpressure lands)
 } as const;
 
 /** Type of a PlayerErrorCode value. */
 export type PlayerErrorCodeValue = typeof PlayerErrorCode[keyof typeof PlayerErrorCode];
+
+/** A selection rejection that calls for waiting or obtaining a fresh timeline reference. */
+export type SelectionError = Error & {
+  readonly code: typeof PlayerErrorCode.SELECTION_BUSY | typeof PlayerErrorCode.SELECTION_REFERENCE_UNAVAILABLE;
+};
 
 // ─── PlayerError ──────────────────────────────────────────────────────
 

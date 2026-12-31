@@ -465,6 +465,13 @@ situation and recoverable in another.
 `@openmoq/playa` exports `PlayerErrorCode`, to compare `code` by name, and its
 `PlayerErrorCodeValue` type.
 
+`selectMedia`, `selectProgram`, `selectView` and `selectAudioTrack` reject with
+a coded `SelectionError` only when waiting (`SELECTION_BUSY`) or obtaining a
+fresh reference (`SELECTION_REFERENCE_UNAVAILABLE`) can help. Without one
+of these codes, do not retry automatically. The `programchangefailed`,
+`viewchangefailed` and `audiochangefailed` events always include a code,
+using `SELECTION_FAILED` when neither recovery code applies.
+
 `MoqtPlayer` and facade integrators now receive `CATALOG_LOAD_FAILED` (0x1205) instead of `LOAD_FAILED` (0x1301) when the catalog subscription cannot be sent, ends before a catalog arrives, or catalog retrieval overflows.
 
 | Code | Value | Meaning |
@@ -492,6 +499,8 @@ situation and recoverable in another.
 | `SUBSCRIPTION_REFUSED` | `0x1302` | The relay refused a subscription |
 | `ALL_TRACKS_REFUSED` | `0x1303` | The relay refused every media track; nothing is playable |
 | `SELECTION_FAILED` | `0x1304` | An explicit selection, such as an audio track, could not be adopted |
+| `SELECTION_BUSY` | `0x1305` | Wait for the competing transition to settle before trying again |
+| `SELECTION_REFERENCE_UNAVAILABLE` | `0x1306` | Obtain a fresh timeline reference and rebuild the mapping |
 
 ---
 

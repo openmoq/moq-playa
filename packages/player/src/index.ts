@@ -69,6 +69,7 @@ export type {
   ErrorSource,
   PlayerError,
   PlayerErrorCodeValue,
+  SelectionError,
 } from './errors.js';
 
 // ─── Logger ──────────────────────────────────────────────────────────

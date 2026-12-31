@@ -9,6 +9,7 @@
  * @module
  */
 
+import type { PlayerErrorCodeValue } from '@openmoq/player';
 import type { Level, AudioTrack, PlayerStats, PlayerState, Program, View } from './types.js';
 
 /** Event map for Player.on() / Player.off(). */
@@ -54,10 +55,10 @@ export interface PlayerEventMap {
   'audiochangefailed': AudiochangefailedEvent;
   /** Program selection was adopted; no optimistic change is reported. */
   'programchange': { readonly program: Program | null };
-  'programchangefailed': { readonly programId: string; readonly message: string };
+  'programchangefailed': { readonly programId: string; readonly code: PlayerErrorCodeValue; readonly message: string };
   /** Video alternate-set selection was adopted. */
   'viewchange': { readonly view: View | null };
-  'viewchangefailed': { readonly viewId: string; readonly message: string };
+  'viewchangefailed': { readonly viewId: string; readonly code: PlayerErrorCodeValue; readonly message: string };
 
   /** Playback stalled (buffering). */
   'stall': StallEvent;
@@ -138,6 +139,7 @@ export interface AudiochangeEvent {
 }
 
 export interface AudiochangefailedEvent {
+  readonly code: PlayerErrorCodeValue;
   readonly trackId: string;
   readonly message: string;
 }

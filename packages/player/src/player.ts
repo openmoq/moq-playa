@@ -626,6 +626,8 @@ interface MediaSelectionTxn extends PreparedMediaAttempt {
   cancel(): void;
 }
 
+const referenceUnavailable = { code: PlayerErrorCode.SELECTION_REFERENCE_UNAVAILABLE } as const;
+
 function selectionLabel(txn: MediaSelectionTxn): 'Media' | 'Audio' {
   return txn.selection ? 'Media' : 'Audio';
 }
@@ -7044,15 +7046,22 @@ export class MoqtPlayer {
     };
   }
 
+  private checkSelectionBusy(role: 'audio' | 'media'): void {
+    if (this.catalogReselection || this.currentMigration || this.mediaSelection || this.pendingVideoSwitch || this.switchInProgress || this.pendingRetypes.size || this.seekIsPreparing()) {
+      const error = new Error(`Cannot select ${role}: media selection is busy`);
+      // A LOC seek retains playback ownership after positioning.
+      if (this.preparingLocSeek || this.activeLocSeek) throw error;
+      throw Object.assign(error, { code: PlayerErrorCode.SELECTION_BUSY });
+    }
+  }
+
   /** Prepare a presentation on this session and publish its outputs in one adoption. */
   async selectMedia(selection: SelectionConfig, options?: MediaSelectionOptions): Promise<void> {
     this.retireWarmVideoSwitch();
     if (this._destroyed || this.isTerminalState() || !this.connection || !this.subscriptionManager || !this._catalogState) {
       throw new Error('Cannot select media: playback is not accepting selections');
     }
-    if (this.catalogReselection || this.currentMigration || this.mediaSelection || this.pendingVideoSwitch || this.switchInProgress || this.pendingRetypes.size || this.seekIsPreparing()) {
-      throw new Error('Cannot select media: media selection is busy');
-    }
+    this.checkSelectionBusy('media');
     const seekOutput = this.ownedSeekOutput;
     const requested = structuredClone(selection);
     const validation = { ...this.config, selection: requested };
@@ -7098,7 +7107,7 @@ export class MoqtPlayer {
     let referenceToken: object | null = null;
     if (anchors) {
       const reference = this.mediaTimelineReference;
-      if (!reference || reference.token !== anchors.token) throw new Error('Media timeline reference is stale or unavailable');
+      if (!reference || reference.token !== anchors.token) throw Object.assign(new Error('Media timeline reference is stale or unavailable'), referenceUnavailable);
       referenceToken = reference.token;
     }
     for (const role of ['video', 'audio'] as const) {
@@ -7186,7 +7195,7 @@ export class MoqtPlayer {
         staged: [], serial: Promise.resolve(), checked: 0 };
       outputs.set(role, output); prep.awaiting.add(`usable-${role}`);
     }
-    if (referenceToken !== null && this.mediaTimelineReference?.token !== referenceToken) throw new Error('Media timeline reference changed during preparation');
+    if (referenceToken !== null && this.mediaTimelineReference?.token !== referenceToken) throw Object.assign(new Error('Media timeline reference changed during preparation'), referenceUnavailable);
     if (!live()) throw new Error('Playback ownership changed during media selection');
     const audioPin = requested.audioTrack !== undefined || !choice.scopeChanged && requested.audioAltGroup === undefined
       && (this.runtimeAudioIntent !== null || this.runtimeSelectionIntent === null && this.config.selection?.audioTrack !== undefined);
@@ -7227,9 +7236,7 @@ export class MoqtPlayer {
     if (this._destroyed || this.isTerminalState() || !this.connection || !this.subscriptionManager || !this._catalogState) {
       throw new Error('Cannot select audio: playback is not accepting selections');
     }
-    if (this.catalogReselection || this.currentMigration || this.mediaSelection || this.pendingVideoSwitch || this.switchInProgress || this.pendingRetypes.size || this.seekIsPreparing()) {
-      throw new Error('Cannot select audio: media selection is busy');
-    }
+    this.checkSelectionBusy('audio');
     const seekOutput = this.ownedSeekOutput;
     const namespace = namespaceFields(reference.namespace ?? this.config.namespace);
     const matches = this._catalogState.tracks.filter(track => track.role === 'audio' && track.name === reference.name
@@ -7286,7 +7293,7 @@ export class MoqtPlayer {
         throw new Error('Audio reference-map anchors must be bigint microseconds');
       }
       const current = this.audioTimelineReference;
-      if (!current || current.token !== timeline.referenceToken) throw new Error('Audio timeline reference is stale or unavailable');
+      if (!current || current.token !== timeline.referenceToken) throw Object.assign(new Error('Audio timeline reference is stale or unavailable'), referenceUnavailable);
       referenceToken = current.token;
       presentationOffsetUs += timeline.referenceTimeUs - timeline.sourceTimeUs;
     } else if (timeline?.kind === 'live-resync') {
@@ -7546,14 +7553,14 @@ export class MoqtPlayer {
   private assertMediaSelection(txn: MediaSelectionTxn): void {
     if (!this.mediaSelectionRouteCurrent(txn) || txn.committed) throw txn.failure ?? new Error(`${selectionLabel(txn)} selection is no longer current`);
     if (txn.referenceToken !== null && (txn.referenceRole === 'video' ? this.videoTimelineRecord : this.audioTimelineRecord)?.reference.token !== txn.referenceToken) {
-      throw new Error(`${selectionLabel(txn)} timeline reference was retired during preparation`);
+      throw Object.assign(new Error(`${selectionLabel(txn)} timeline reference was retired during preparation`), referenceUnavailable);
     }
   }
 
   private validatePreparedMediaOutputs(txn: MediaSelectionTxn): void {
     this.assertMediaSelection(txn);
     if (txn.referenceToken !== null && (txn.selection ? this.mediaTimelineReference : this.audioTimelineReference)?.token !== txn.referenceToken) {
-      throw new Error(`${selectionLabel(txn)} timeline reference changed during preparation`);
+      throw Object.assign(new Error(`${selectionLabel(txn)} timeline reference changed during preparation`), referenceUnavailable);
     }
     for (const output of txn.outputs.values()) {
       if (output.mse) {
@@ -7563,7 +7570,7 @@ export class MoqtPlayer {
             || !Object.is(source?.getTimestampOffset?.(output.role), geometry.targetOffset)
             || assembler.capturePresentationPlacement?.(geometry.referenceRole)?.token !== geometry.reference.token
             || assembler.capturePresentationPlacement?.(output.role)?.token !== geometry.oldPlacementToken) {
-          throw new Error('MSE presentation placement changed during preparation');
+          throw Object.assign(new Error('MSE presentation placement changed during preparation'), referenceUnavailable);
         }
         this.assertMediaSelection(txn);
       }

@@ -101,7 +101,7 @@ describe('facade program and view selection', () => {
     try {
       const target = f.player.views[1]!, previous = f.player.currentView, failed = vi.fn(); f.player.on('viewchangefailed', failed);
       await expect(f.player.selectView(target.id)).rejects.toThrow('no usable target');
-      expect(failed).toHaveBeenCalledExactlyOnceWith({ viewId: target.id, message: 'no usable target' });
+      expect(failed).toHaveBeenCalledExactlyOnceWith({ viewId: target.id, code: 0x1304, message: 'no usable target' });
       expect(f.player.currentView).toBe(previous);
     } finally { await f.player.destroy(); }
   });
@@ -161,9 +161,11 @@ describe('facade selection notification ownership', () => {
       f.player.on('programchange', unexpected);
       f.player.on('viewchange', unexpected);
       const view = reason === 'unknown' ? '?' : reason === 'foreign' ? f.player.views[0]!.id : target.views[0]!.id;
-      await expect(f.player.selectProgram(target.id, { view })).rejects.toBeInstanceOf(RangeError);
+      const operation = f.player.selectProgram(target.id, { view });
+      await expect(operation).rejects.toBeInstanceOf(RangeError);
+      await expect(operation).rejects.not.toHaveProperty('code');
       expect(select).not.toHaveBeenCalled();
-      expect(failed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ programId: target.id }));
+      expect(failed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ programId: target.id, code: 0x1304 }));
       expect(unexpected).not.toHaveBeenCalled();
       expect([f.player.currentProgram, f.player.currentView]).toEqual(before);
     } finally { await f.player.destroy(); }
@@ -230,7 +232,7 @@ describe('facade selection notification ownership', () => {
         f.player.on('viewchangefailed', failed);
         await expect(f.player.selectView(f.player.views[1]!.id)).rejects.toBe(original);
       }
-      expect(failed).toHaveBeenCalledOnce();
+      expect(failed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ code: 0x1304 }));
       expect({ program: f.player.currentProgram, view: f.player.currentView }).toEqual(before);
     } finally { await f.player.destroy(); }
   });
