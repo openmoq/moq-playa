@@ -13,6 +13,22 @@ import { MessageParam, decodeSubscriptionFilter, decodeFillParameters, varint } 
 beforeEach(() => vi.stubGlobal('document', { hidden: false, addEventListener() {}, removeEventListener() {} }));
 afterEach(() => vi.unstubAllGlobals());
 
+it.each([14, 16, 18, 22, 23] as const)('reports seek availability for an indexed stream on draft %i', async draft => {
+  const f = await fixture(draft);
+  try {
+    expect(f.player.duration).toBe(3000);
+    if (draft === 23) {
+      await expect(f.player.seek(1000)).rejects.toThrow('historical page semantics are unavailable for this draft');
+      expect(f.player.seekable).toBe(false);
+      expect(f.player.seekableStart).toBeUndefined();
+    } else {
+      expect(f.player.seekable).toBe(true);
+      expect(f.player.seekableStart).toBe(1000);
+      await f.player.seek(1000);
+    }
+  } finally { await f.destroy(); }
+});
+
 async function sendPreparedGroup(f: Awaited<ReturnType<typeof fixture>>, requestIndex: number, targetPoint: bigint, futurePoint?: bigint) {
   const id = f.fetchIds[requestIndex]!;
   const points = futurePoint === undefined ? [1000n, targetPoint] : [1000n, targetPoint, futurePoint];

@@ -337,11 +337,12 @@ export class Player {
    * Defined for live streams with timeline entries; undefined without either. */
   get duration(): number | undefined { return this._duration; }
 
-  /** Whether the current timeline covers the selected media identities. */
+  /** Whether the transport draft supports seeking and the timeline covers the selected tracks. */
   get seekable(): boolean { return this.engine.seekable; }
 
   /**
    * Earliest indexed media time (ms) with a floor entry for every selected track.
+   * Returns undefined on draft 23, where seeking is unavailable.
    * With accessibleWindowTime, each floor and its group's first indexed Object
    * must both be in the window. Without a common start this returns undefined,
    * even when seekable still reports coverage. The relay may have evicted older media.

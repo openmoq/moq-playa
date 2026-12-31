@@ -3176,15 +3176,16 @@ export class MoqtPlayer {
   }
 
   /**
-   * Whether seek() is available — true when timeline entries have been loaded.
+   * Whether the transport draft supports seeking and the timeline covers the selected tracks.
    * @see draft-ietf-moq-msf-00 §7 (Media Timeline track)
    */
   get seekable(): boolean {
-    return 'timeline' in this.getSeekContext();
+    return !isDraft23(this.connection?.draftVersion) && 'timeline' in this.getSeekContext();
   }
 
   /**
    * Earliest indexed media time (ms) with a floor entry for every selected track.
+   * Returns undefined on draft 23, where seeking is unavailable.
    * With accessibleWindowTime, each floor and its group's first indexed Object
    * must both be in the window. Without a common start this returns undefined,
    * even when seekable still reports coverage. The relay may have evicted older media.
@@ -3192,6 +3193,7 @@ export class MoqtPlayer {
    * @see draft-ietf-moq-msf-02 §5.2.45 and §7
    */
   get seekableStart(): number | undefined {
+    if (isDraft23(this.connection?.draftVersion)) return undefined;
     const context = this.getSeekContext();
     if ('error' in context) return undefined;
     const window = this.accessibleWindowMs();

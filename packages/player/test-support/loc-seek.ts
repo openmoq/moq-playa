@@ -11,7 +11,7 @@ import { videoInit, audioInit } from '../../locmaf/test-support/cmaf.js';
 
 const enc = new TextEncoder(), dec = new TextDecoder();
 
-export async function locSeekFixture(draft: 14 | 16 | 18 | 22, audio = false, coverAudio = true, options: {
+export async function locSeekFixture(draft: 14 | 16 | 18 | 22 | 23, audio = false, coverAudio = true, options: {
   createPlayer?: (config: MoqtPlayerConfig) => MoqtPlayer;
   reconnect?: () => MoqtConnection;
   playerConfig?: Partial<MoqtPlayerConfig>;

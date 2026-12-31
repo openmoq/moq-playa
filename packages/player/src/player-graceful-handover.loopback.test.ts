@@ -2170,7 +2170,8 @@ for (const manual of [true, false]) {
       await h.next.accept('timeline', 300n);
       if (draft >= 22) expect(req.parameters?.get(0x23n)?.[0]).toEqual(Uint8Array.of(1, 0x21, 1, 1));
       else expect(h.next.fetches.map(f => f.message.fetch)).toEqual([{ fetchType: 2, joiningRequestId: req.id, joiningStart: 0n }]);
-      expect(h.player.seekable).toBe(true);
+      expect(h.player.hasApplicableMediaTimeline).toBe(true);
+      expect(h.player.seekable).toBe(draft !== 23);
       await h.next.send('video', chunk('video', 2n), 2n);
       await h.next.send('audio', chunk('audio', 2n), 2n);
       expect(h.received.slice(-2)).toEqual([{ name: 'video', group: 2n }, { name: 'audio', group: 2n }]);
