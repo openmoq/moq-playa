@@ -201,6 +201,15 @@ describe('Draft14Codec', () => {
   // ─── Encoding (outbound — what subscriber sends) ──────────────────
 
   describe('encode', () => {
+    it.each([
+      [{ type: 'MAX_REQUEST_ID', maxRequestId: varint(1004n) }, [0x15, 0, 2, 0x43, 0xec]],
+      [{ type: 'REQUESTS_BLOCKED', maximumRequestId: varint(63n) }, [0x1a, 0, 1, 0x3f]],
+    ] as const)('encodes and round-trips %o', (message, expected) => {
+      const bytes = codec.encode(message);
+      expect(bytes).toEqual(new Uint8Array(expected));
+      expect(codec.decode(bytes, 0)).toEqual({ message, bytesRead: bytes.length });
+    });
+
     it('encodes CLIENT_SETUP with version list before params', () => {
       /**
        * Draft-14 §9.3:

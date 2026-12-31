@@ -117,6 +117,8 @@ export class Draft14Codec implements ControlCodec {
     switch (msg.type) {
       case 'CLIENT_SETUP': return this.encodeClientSetup(msg);
       case 'SERVER_SETUP': return this.encodeServerSetup(msg);
+      case 'MAX_REQUEST_ID': return this.encodeSimpleRequestId(D14.MAX_REQUEST_ID, msg.maxRequestId);
+      case 'REQUESTS_BLOCKED': return this.encodeSimpleRequestId(D14.REQUESTS_BLOCKED, msg.maximumRequestId);
       case 'SUBSCRIBE': return this.encodeSubscribe(msg);
       case 'REQUEST_UPDATE': return this.encodeSubscribeUpdate(msg);
       case 'SUBSCRIBE_NAMESPACE': return this.encodeSubscribeNamespace(msg);
