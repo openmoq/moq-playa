@@ -902,9 +902,26 @@ describe('ABR under source-paced live delivery', () => {
   });
 });
 
+describe('LOC congestion that stalls playback', () => {
+  // Each stall recovery resets the media clock. The lateness measured before
+  // it must survive, or the congested link becomes the baseline and the
+  // delivery trend reads as normal.
+  it.each([14, 16, 18, 22] as const)('draft %i: still downshifts to a rung the link carries', async draft => {
+    const run = await runScenario({ draft, packaging: 'loc', capacityBps: 700_000, durationUs: SECONDS(30) });
+    const first = run.switches[0];
+    expect(run.stallsAtUs.some(at => first !== undefined && at < first.atUs)).toBe(true);
+    expect(first?.atUs).toBeLessThan(SECONDS(6));
+    expect(run.switches.at(-1)?.to).toBe('v400');
+    expect(run.stallsAtUs.filter(at => at > SECONDS(20))).toEqual([]);
+    expect(run.errors.filter(error => error.severity === 'fatal')).toEqual([]);
+  });
+});
+
 describe('LOC latency give-back after real simulated congestion', () => {
   it.each([14, 16, 18, 22] as const)('recovers on draft %i, with disabled and ample controls', async draft => {
-    const scenario = { draft, packaging: 'loc' as const, capacityBps: 700_000,
+    // Slow enough that the backlog passes the live-jump threshold before the
+    // downshift takes effect.
+    const scenario = { draft, packaging: 'loc' as const, capacityBps: 500_000,
       congestedUntilUs: SECONDS(30), durationUs: SECONDS(70) };
     const enabled = await runScenario(scenario);
     const disabled = await runScenario({ ...scenario, playerConfig: { liveJumpThresholdMs: 0 } });
