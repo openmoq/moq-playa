@@ -467,6 +467,13 @@ function splitOwnership<T extends object>(
 /** draft-22 FILL_PARAMETERS message parameter (§9.20.15). */
 const FILL_PARAMETERS = 0x23n;
 
+/** A request we publish on whose Forward State a message may change. */
+interface ForwardTarget {
+  readonly kind: 'publish' | 'subscribe';
+  readonly requestId: bigint;
+  readonly before: boolean;
+}
+
 /**
  * Gap status for a FETCH End of Range marker. Every Object from the last one
  * serialized through the marker's Location, inclusive, either does not exist
@@ -701,6 +708,8 @@ export class MoqtConnection {
    * Keyed by the subscription's request ID; flushed FIFO on accept/reject.
    */
   private readonly deferredUpdateResponses = new Map<bigint, ControlMessage[]>();
+  /** Inbound SUBSCRIBEs whose resume is reported once those responses are written. */
+  private readonly deferredForwardResumes = new Set<bigint>();
   /** Bound for deferred update acks per pending subscription (§10.8 flood guard). */
   private static readonly MAX_DEFERRED_UPDATE_RESPONSES = 4;
   /** Outgoing FETCH response data streams, keyed by synthetic stream ID. */
@@ -781,6 +790,24 @@ export class MoqtConnection {
    * never interrupt protocol processing.
    */
   onPublishForwardStateChange?: (
+    requestId: bigint,
+    forward: boolean,
+  ) => void | Promise<void>;
+
+  /**
+   * Called after the subscriber changes the Forward State of a live inbound
+   * SUBSCRIBE with REQUEST_UPDATE (draft-14 SUBSCRIBE_UPDATE). It follows the
+   * rules of {@link onPublishForwardStateChange}: a pause is reported before any
+   * awaited response write, a resume only after any required acknowledgement is
+   * written. For a SUBSCRIBE not accepted yet, that is after its response.
+   *
+   * The initial state is not reported: read it with
+   * {@link getSubscribeForwardState}, from `onSubscribe` on.
+   *
+   * Exceptions from this observer are reported to `onError` and contained; they
+   * never interrupt protocol processing.
+   */
+  onSubscribeForwardStateChange?: (
     requestId: bigint,
     forward: boolean,
   ) => void | Promise<void>;
@@ -984,6 +1011,7 @@ export class MoqtConnection {
     this.failedUpdateTerminations.clear();
     this.incomingSubgroupAliases.clear();
     this.deferredUpdateResponses.clear();
+    this.deferredForwardResumes.clear();
     // Inbound request-stream contexts — abort each, then drop. abort() may
     // reject ASYNCHRONOUSLY, so swallow the promise (a sync try/catch would not
     // observe it, leaving an unhandled rejection during terminal teardown).
@@ -2706,52 +2734,64 @@ export class MoqtConnection {
   }
 
   /**
-   * The outbound PUBLISH whose Forward State `message` may change, or undefined:
-   * a PUBLISH_OK / REQUEST_OK names it by requestId, a REQUEST_UPDATE by
-   * existingRequestId (already stamped on draft-18 by the request stream).
+   * Current Forward State of an inbound SUBSCRIBE: `true` when the subscriber
+   * wants Objects, `false` when it set Forward State 0, `undefined` when
+   * `requestId` is not a live inbound SUBSCRIBE. Readable from `onSubscribe` on,
+   * before the SUBSCRIBE is accepted.
    */
-  private outboundPublishForwardTarget(message: {
+  getSubscribeForwardState(requestId: bigint): boolean | undefined {
+    const sub = this.session.getIncomingSubscription(requestId);
+    // An inbound PUBLISH is tracked here too, but there we are the subscriber.
+    return sub === undefined || sub.isPublishInitiated || sub.isTerminated
+      ? undefined : sub.forwardState === ForwardState.ACTIVE;
+  }
+
+  /**
+   * The outbound PUBLISH or inbound SUBSCRIBE whose Forward State `message` may
+   * change, with its state now, or undefined. A PUBLISH_OK / REQUEST_OK names a
+   * PUBLISH by requestId; a REQUEST_UPDATE names either by existingRequestId
+   * (already stamped by the request stream from draft-18 on).
+   */
+  private forwardTarget(message: {
     type: string;
     requestId?: bigint;
     existingRequestId?: bigint;
-  }): bigint | undefined {
-    const target = message.type === 'REQUEST_UPDATE'
-      ? message.existingRequestId
+  }): ForwardTarget | undefined {
+    const update = message.type === 'REQUEST_UPDATE';
+    const requestId = update ? message.existingRequestId
       : (message.type === 'PUBLISH_OK' || message.type === 'REQUEST_OK') ? message.requestId : undefined;
-    if (target === undefined || this.session.getOutgoingPublish(target) === undefined) {
-      return undefined;
-    }
-    return target;
+    if (requestId === undefined) return undefined;
+    const publish = this.getPublishForwardState(requestId);
+    if (publish !== undefined) return { kind: 'publish', requestId, before: publish };
+    const subscribe = update ? this.getSubscribeForwardState(requestId) : undefined;
+    return subscribe === undefined ? undefined : { kind: 'subscribe', requestId, before: subscribe };
   }
 
-  /** Return the new Forward State when it moved from `before`. */
-  private changedPublishForwardState(
-    requestId: bigint | undefined,
-    before: boolean | undefined,
-  ): boolean | undefined {
-    if (requestId === undefined || before === undefined) return;
-    const after = this.getPublishForwardState(requestId);
-    return after !== undefined && after !== before ? after : undefined;
-  }
-
-  /** Report a Forward-State observer failure without letting `onError` escape. */
-  private reportPublishForwardObserverError(err: unknown): void {
-    this.reportCallbackError('onPublishForwardStateChange', err);
+  /** Return the new Forward State when it moved from the target's earlier one. */
+  private changedForwardState(target: ForwardTarget | undefined): boolean | undefined {
+    if (target === undefined) return;
+    const after = target.kind === 'publish' ? this.getPublishForwardState(target.requestId)
+      : this.getSubscribeForwardState(target.requestId);
+    return after !== undefined && after !== target.before ? after : undefined;
   }
 
   /** Deliver a Forward-State transition without letting observers poison I/O. */
-  private notifyPublishForwardChange(requestId: bigint, forward: boolean): void {
-    const observer = this.onPublishForwardStateChange;
+  private notifyForwardChange(target: Pick<ForwardTarget, 'kind' | 'requestId'>, forward: boolean): void {
+    // The connection may have closed while a resume's acknowledgement was written.
+    if (this._terminated || this.session.state === SessionState.CLOSED) return;
+    const name = target.kind === 'publish' ? 'onPublishForwardStateChange' : 'onSubscribeForwardStateChange';
+    // A resume still waiting for its acknowledgement was never reported, so a
+    // pause that overtakes it leaves the observer's last value correct.
+    if (target.kind === 'subscribe' && !forward && this.deferredForwardResumes.delete(target.requestId)) return;
+    // The subscription may have ended while a resume's acknowledgement was written.
+    if (target.kind === 'subscribe' && this.getSubscribeForwardState(target.requestId) !== forward) return;
+    const observer = this[name];
     if (!observer) return;
     try {
-      const result = observer(requestId, forward);
-      if (result) {
-        void Promise.resolve(result).catch((err) => {
-          this.reportPublishForwardObserverError(err);
-        });
-      }
+      const result = observer(target.requestId, forward);
+      if (result) void Promise.resolve(result).catch((err) => { this.reportCallbackError(name, err); });
     } catch (err) {
-      this.reportPublishForwardObserverError(err);
+      this.reportCallbackError(name, err);
     }
   }
 
@@ -2814,17 +2854,16 @@ export class MoqtConnection {
     const suppress = this.handleRawSubControlMessage(stamped)
       || this.session.isCancelledRequest(requestId);
     if (!suppress) this.onMessage?.(stamped);
-    const fwdTarget = this.outboundPublishForwardTarget(stamped as { type: string; requestId?: bigint });
-    const fwdBefore = fwdTarget === undefined ? undefined : this.getPublishForwardState(fwdTarget);
+    const fwdTarget = this.forwardTarget(stamped as { type: string; requestId?: bigint });
     const refreshOrder = this.priorityChange(requestId);
     const actions = receiverErrorActions ?? this.session.handleControlMessage(message, { requestId });
     refreshOrder();
     this.settleUpdateResponse(stamped);
     this.settleFillHeaders();
     await this.executeActions(actions);
-    const fwdAfter = this.changedPublishForwardState(fwdTarget, fwdBefore);
+    const fwdAfter = this.changedForwardState(fwdTarget);
     if (fwdTarget !== undefined && fwdAfter !== undefined) {
-      this.notifyPublishForwardChange(fwdTarget, fwdAfter);
+      this.notifyForwardChange(fwdTarget, fwdAfter);
     }
   }
 
@@ -3118,7 +3157,7 @@ export class MoqtConnection {
     const updateId = (message as { requestId: bigint }).requestId;
     const stamped = { ...message, existingRequestId: originalRequestId } as ControlMessage;
     this.onMessage?.(stamped);
-    const fwdBefore = this.getPublishForwardState(originalRequestId);
+    const fwdTarget = this.forwardTarget(stamped as { type: string; existingRequestId?: bigint });
     const refreshOrder = this.priorityChange(originalRequestId);
     const actions = this.session.handleControlMessage(stamped, {
       requestId: updateId,
@@ -3126,7 +3165,7 @@ export class MoqtConnection {
     });
     refreshOrder();
     if (this._terminated) return;
-    const fwdAfter = this.changedPublishForwardState(originalRequestId, fwdBefore);
+    const fwdAfter = this.changedForwardState(fwdTarget);
     const closeAction = actions.find((a) => a.type === 'close_connection') as CloseConnectionAction | undefined;
     if (closeAction) {
       await this.executeActions(actions);
@@ -3145,13 +3184,13 @@ export class MoqtConnection {
     const responseWrite = send
       ? this.uniPair!.writeOnRequest(originalRequestId, send.message)
       : Promise.resolve();
-    if (fwdAfter === false) this.notifyPublishForwardChange(originalRequestId, false);
+    if (fwdTarget !== undefined && fwdAfter === false) this.notifyForwardChange(fwdTarget, false);
     await responseWrite;
     await this.executeActions(actions.filter((a) => a.type !== 'send_control'));
     // A resume is exposed only after REQUEST_OK is on the wire. A rejected
     // update leaves the Forward State unchanged and produces no transition.
-    if (send?.message.type !== 'REQUEST_ERROR' && fwdAfter === true) {
-      this.notifyPublishForwardChange(originalRequestId, true);
+    if (send?.message.type !== 'REQUEST_ERROR' && fwdTarget !== undefined && fwdAfter === true) {
+      this.notifyForwardChange(fwdTarget, true);
     }
     // d18 §10.11: a FAILED subscription update terminates the subscription —
     // the adapter-owned transaction sends PUBLISH_DONE(UPDATE_FAILED) on this
@@ -5764,10 +5803,12 @@ export class MoqtConnection {
     if (!queued) return;
     this.deferredUpdateResponses.delete(subRequestId);
     const ctx = this.inboundRequestContexts.get(subRequestId);
-    if (!ctx) return; // stream already gone — nothing to write to
+    if (!ctx) { this.deferredForwardResumes.delete(subRequestId); return; } // stream already gone — nothing to write to
     for (const msg of queued) {
-      try { await ctx.writeMessage(msg); } catch { break; /* stream torn down */ }
+      try { await ctx.writeMessage(msg); }
+      catch { this.deferredForwardResumes.delete(subRequestId); break; /* stream torn down */ }
     }
+    if (this.deferredForwardResumes.delete(subRequestId)) this.notifyForwardChange({ kind: 'subscribe', requestId: subRequestId }, true);
   }
 
   /**
@@ -7868,27 +7909,26 @@ export class MoqtConnection {
           const subBefore = message.type === 'SUBSCRIBE'
             ? this.session.getIncomingSubscription((message as Subscribe).requestId)
             : undefined;
-          // Forward State of our outbound PUBLISH before the subscriber's
-          // PUBLISH_OK / REQUEST_UPDATE is applied, so a change can be reported.
-          const fwdTarget = this.outboundPublishForwardTarget(message as {
+          // Forward State before the subscriber's PUBLISH_OK / REQUEST_UPDATE is
+          // applied, so a change can be reported.
+          const fwdTarget = this.forwardTarget(message as {
             type: string;
             requestId?: bigint;
             existingRequestId?: bigint;
           });
-          const fwdBefore = fwdTarget === undefined ? undefined : this.getPublishForwardState(fwdTarget);
           const refreshOrder = this.priorityChange(message.type === 'REQUEST_UPDATE' ? message.existingRequestId : (message as { requestId?: bigint }).requestId);
           const actions = terminalActions ?? receiverErrorActions ?? this.session.handleControlMessage(message);
           refreshOrder();
           if (this._terminated) return;
           this.settleUpdateResponse(message);
-          const fwdAfter = this.changedPublishForwardState(fwdTarget, fwdBefore);
+          const fwdAfter = this.changedForwardState(fwdTarget);
           // Start protocol output before invoking application code. A pause
-          // observer may terminalize the PUBLISH reentrantly; queuing the update
+          // observer may terminalize the request reentrantly; queuing the update
           // response first preserves control-message order while still exposing
           // Forward=0 before a blocked write settles.
           const actionExecution = this.executeActions(actions);
           if (fwdTarget !== undefined && fwdAfter === false) {
-            this.notifyPublishForwardChange(fwdTarget, false);
+            this.notifyForwardChange(fwdTarget, false);
           }
           await actionExecution;
           if (message.type === 'REQUEST_UPDATE') {
@@ -7901,7 +7941,7 @@ export class MoqtConnection {
           }
           await doneDiscard;
           if (fwdTarget !== undefined && fwdAfter === true) {
-            this.notifyPublishForwardChange(fwdTarget, true);
+            this.notifyForwardChange(fwdTarget, true);
           }
           // Fire AFTER session processing so incomingSubscriptions is populated
           // when acceptSubscribe is called (§5.1: admission = a NEW SM identity,
@@ -8402,6 +8442,7 @@ export class MoqtConnection {
       // them to the timeout.
       if (wasSubscribe) {
         this.deferredUpdateResponses.delete(requestId);
+        this.deferredForwardResumes.delete(requestId);
         await this.settleParkedJoins(requestId, false);
       }
       return;
@@ -8546,6 +8587,7 @@ export class MoqtConnection {
       }
       const stamped = { ...message, existingRequestId: originalId } as ControlMessage;
       this.onMessage?.(stamped);
+      const fwdTarget = this.forwardTarget(stamped as { type: string; existingRequestId?: bigint });
       const refreshOrder = this.priorityChange(originalId);
       const actions = this.session.handleControlMessage(stamped, {
         requestId: updateId,
@@ -8553,6 +8595,7 @@ export class MoqtConnection {
       });
       refreshOrder();
       if (this._terminated) return;
+      const fwdAfter = this.changedForwardState(fwdTarget);
       // §10.9: respond with exactly one REQUEST_OK / REQUEST_ERROR on THIS stream.
       // If handling produced a session close (e.g. unknown/invalid update), do
       // NOT also write a success response — close and stop.
@@ -8593,6 +8636,8 @@ export class MoqtConnection {
         }
         queued.push(send.message);
         this.deferredUpdateResponses.set(originalId, queued);
+        if (fwdTarget !== undefined && fwdAfter === false) this.notifyForwardChange(fwdTarget, false);
+        else if (fwdAfter === true) this.deferredForwardResumes.add(originalId);
         await this.executeActions(actions.filter((a) => a.type !== 'send_control'));
         return;
       }
@@ -8604,8 +8649,12 @@ export class MoqtConnection {
         if (!this._terminated) { this.inboundRequestContexts.delete(originalId); await ctx.terminate(); }
         return;
       }
-      if (send) await ctx.writeMessage(send.message);
+      // Queue the response before a pause observer runs, as on a PUBLISH stream.
+      const responseWrite = send ? ctx.writeMessage(send.message) : Promise.resolve();
+      if (fwdTarget !== undefined && fwdAfter === false) this.notifyForwardChange(fwdTarget, false);
+      await responseWrite;
       await this.executeActions(actions.filter((a) => a.type !== 'send_control'));
+      if (fwdTarget !== undefined && fwdAfter === true) this.notifyForwardChange(fwdTarget, true);
       // d18 §10.11: a FAILED subscription update terminates the subscription —
       // PUBLISH_DONE(UPDATE_FAILED) with a truthful Stream Count on the
       // subscription's own request stream, then sealed.
