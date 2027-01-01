@@ -189,7 +189,7 @@ export class QualityController {
     videoConstraints?: TrackConstraints,
     pin?: CatalogTrack,
   ): CatalogTrack | undefined {
-    // Filter after applying the resolution cap, before choosing a start level.
+    // Quality changes stay within the playable members of the capped ladder.
     const alts = preferPlayable(ladder, 'video', pin);
     let video: CatalogTrack | undefined;
     if (pin !== undefined) {
@@ -202,26 +202,20 @@ export class QualityController {
         return undefined;
       }
       video = pin;
-    } else if (this.startLevel === 'lowest') {
-      video = alts[alts.length - 1];
-    } else if (typeof this.startLevel === 'number') {
-      // Clamp to valid range
-      const idx = Math.min(this.startLevel, alts.length - 1);
-      video = alts[idx];
     } else {
-      // 'auto' — use constraints or pick middle of ladder. Starting at
-      // the highest bitrate is catastrophic on constrained networks
-      // (conference WiFi, cellular) — the player stalls before the
-      // recovery controller can downshift. Middle is safe: one
-      // downshift reaches low quality, one upshift reaches high.
-      const middle = alts[Math.floor(alts.length / 2)];
-      video = videoConstraints ? selectTrack(alts, videoConstraints) : middle;
-      // Relax only the startup codec, and only if the browser excluded all
-      // matching members. An absent request stays unsatisfied. The view and
-      // resolution cap already bound the ladder and every other limit stays.
-      if (!video && videoConstraints?.codec !== undefined && selectTrack(ladder, videoConstraints)) {
-        const { codec: _codec, ...other } = videoConstraints;
-        video = Object.keys(other).length === 0 ? middle : selectTrack(alts, other);
+      // Keep the usual start if the browser can play it. Removing rejected
+      // members first would move the middle of the ladder or a numeric level.
+      const usual = this.startMember(ladder, videoConstraints);
+      video = usual;
+      if (usual !== undefined && !alts.includes(usual)) {
+        video = this.startMember(alts, videoConstraints);
+        // Relax only the startup codec, and only if the browser excluded all
+        // matching members. An absent request stays unsatisfied. The view and
+        // resolution cap already bound the ladder and every other limit stays.
+        if (video === undefined && videoConstraints?.codec !== undefined) {
+          const { codec: _codec, ...other } = videoConstraints;
+          video = this.startMember(alts, Object.keys(other).length === 0 ? undefined : other);
+        }
       }
     }
 
@@ -253,6 +247,24 @@ export class QualityController {
     this.videoIndex = this.videoAlternatives.indexOf(video);
     if (this.videoIndex === -1) this.videoIndex = 0;
     return video;
+  }
+
+  /** The default member to start on: the configured start level, or the
+   * startup constraints when that level is automatic. */
+  private startMember(
+    ladder: readonly CatalogTrack[], videoConstraints?: TrackConstraints,
+  ): CatalogTrack | undefined {
+    if (this.startLevel === 'lowest') return ladder[ladder.length - 1];
+    if (typeof this.startLevel === 'number') {
+      // Clamp to valid range
+      return ladder[Math.min(this.startLevel, ladder.length - 1)];
+    }
+    // 'auto' — use constraints or pick middle of ladder. Starting at
+    // the highest bitrate is catastrophic on constrained networks
+    // (conference WiFi, cellular) — the player stalls before the
+    // recovery controller can downshift. Middle is safe: one
+    // downshift reaches low quality, one upshift reaches high.
+    return videoConstraints ? selectTrack(ladder, videoConstraints) : ladder[Math.floor(ladder.length / 2)];
   }
 
   /**

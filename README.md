@@ -355,9 +355,10 @@ the full audio and video codec strings before creating buffers. On browsers
 with both APIs, Playa uses the standard `MediaSource.isTypeSupported` check
 and attaches the managed source to the video element through `srcObject`.
 
-Automatic selection prefers a supported alternative within the chosen
-program and video view. For example, it can pick H.264 when the browser
-rejects an AV1 profile, or AAC when it rejects Opus in MP4. An explicit
+Playa chooses the starting quality from the full ladder, following `startLevel`
+and `videoConstraints`, and keeps it when the browser can play it. If the
+browser rejects that choice, automatic selection uses a supported alternative
+within the chosen program and video view. Audio follows the same rule. An explicit
 track choice remains binding. If the browser rejects every match for the
 requested startup video codec, Playa can use another codec in the same view
 within the other selection limits. A codec absent from the eligible tracks

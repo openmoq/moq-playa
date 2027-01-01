@@ -211,4 +211,44 @@ describe('CMAF codec selection', () => {
     expect(start(av1.codec!)).toBe('600000');
     expect(start(av1.codec!)).toBe(start());
   });
+
+  it('keeps the usual starting quality when the browser can play it', () => {
+    // Highest bitrate first: the two AV1 members are rejected, above or below the AVC members.
+    const member = (base: CatalogTrack, bitrate: number) => ({ ...base, name: String(bitrate), bitrate });
+    const ladders = {
+      above: [member(av1, 5_000_000), member(av1, 4_000_000), ...[3_000_000, 2_000_000, 1_000_000].map(b => member(avc, b))],
+      below: [...[5_000_000, 4_000_000, 3_000_000].map(b => member(avc, b)), member(av1, 2_000_000), member(av1, 1_000_000)],
+    };
+    const controller = (startLevel: number | 'lowest' | 'auto') => new QualityController({
+      startLevel, autoQuality: true, qualitySwitchCooldownMs: 0, clock: { now: () => 0 },
+    });
+    const starts = (tracks: CatalogTrack[]) => (['auto', 'lowest', 0, 1, 2, 3, 4, 9] as const).map(startLevel => {
+      const composed = composeSelection(catalog(tracks), { ...options, controller: controller(startLevel) });
+      const legacy = controller(startLevel).selectInitialTracks(catalog(tracks));
+      if (!composed.ok || composed.video.state !== 'selected') throw new Error('nothing selected');
+      expect(legacy.video?.name).toBe(composed.video.track.id.name);
+      return legacy.video!;
+    });
+    for (const tracks of Object.values(ladders)) {
+      vi.unstubAllGlobals();
+      const before = starts(tracks);
+      managedOnly();
+      const after = starts(tracks);
+      expect(after.every(track => track.codec === avc.codec)).toBe(true);
+      before.forEach((track, i) => { if (track.codec === avc.codec) expect(after[i]!.name).toBe(track.name); });
+      // Both kinds of start occur, so neither half of the rule passes unseen.
+      expect(new Set(before.map(track => track.codec)).size).toBe(2);
+    }
+  });
+
+  it('keeps quality changes among playable members after a constrained start', () => {
+    managedOnly();
+    const member = (base: CatalogTrack, bitrate: number) => ({ ...base, name: String(bitrate), bitrate });
+    const tracks = [member(av1, 5_000_000), member(avc, 4_000_000), member(avc, 3_000_000), member(av1, 2_000_000), member(avc, 1_000_000)];
+    const controller = new QualityController();
+    const start = controller.selectInitialTracks(catalog(tracks), { videoConstraints: { maxBitrate: 3_500_000 } });
+    expect(start.video?.name).toBe('3000000');
+    expect(controller.currentVideoTrack?.name).toBe('3000000');
+    expect(controller.alternatives.map(t => t.name)).toEqual(['4000000', '3000000', '1000000']);
+  });
 });
