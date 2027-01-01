@@ -10,6 +10,7 @@
  */
 
 import type { PlayerErrorCodeValue } from '@openmoq/player';
+import type { EventTimelineRecord } from '@openmoq/msf';
 import type { Level, AudioTrack, PlayerStats, PlayerState, Program, View } from './types.js';
 
 /** Event map for Player.on() / Player.off(). */
@@ -35,6 +36,9 @@ export interface PlayerEventMap {
   'seeking': SeekingEvent;
   /** Seek completed. */
   'seeked': SeekedEvent;
+
+  /** An event timeline object arrived, for timed data such as captions, cues or scores. */
+  'eventtimeline': EventtimelineEvent;
 
   /** Volume or mute state changed. */
   'volumechange': VolumechangeEvent;
@@ -105,6 +109,33 @@ export interface SeekingEvent {
 
 export interface SeekedEvent {
   readonly currentTime: number;
+}
+
+/**
+ * One object of an event timeline track (MSF §8) the selected media carries.
+ *
+ * Sent when the object arrives, not when its records are due: place each
+ * record by its `index`. CMSF SAP timelines are not reported.
+ *
+ * Objects can arrive out of order, and a late one is still reported. If each
+ * object replaces the one before it, ignore any whose location is not above
+ * the newest seen; if each is an event of its own, use them all. After the
+ * subscription is renewed, for example on a new connection, objects at or below
+ * the newest location already reported are left out as repeats, even one that
+ * is only late.
+ */
+export interface EventtimelineEvent {
+  readonly trackName: string;
+  /** Ordered namespace fields; never a flattened display string. */
+  readonly namespace: readonly string[];
+  /** The track's catalog `eventType`, which defines the records' data; empty when undeclared. */
+  readonly eventType: string;
+  readonly records: readonly EventTimelineRecord[];
+  /** The object's location: compare the group first, then the object. */
+  readonly groupId: bigint;
+  readonly objectId: bigint;
+  /** The track's header bytes, when it has any (MSF-02 §8.1). */
+  readonly header?: Uint8Array;
 }
 
 export interface VolumechangeEvent {

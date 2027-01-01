@@ -5774,6 +5774,8 @@ export class MoqtPlayer {
       const key = this.mediaKey(trackName, undefined, BigInt(obj.trackAlias));
       const catalogTrack = catalog?.tracks.find(track => this.initKey(track) === key);
       const eventType = catalogTrack?.eventType ?? '';
+      const namespace = [...this.activeSubscriptions.values()].find(sub => sub.trackName === trackName
+        && sub.trackAlias === BigInt(obj.trackAlias))?.namespace ?? trackNamespaceFields(catalogTrack, this.config.namespace);
       const progress = this.eventLocations.get(key);
       const group = BigInt(obj.groupId), object = BigInt(obj.objectId);
       const above = (loc?: WarmStartLocation) => !loc || group > loc.group || (group === loc.group && object > loc.object);
@@ -5800,13 +5802,10 @@ export class MoqtPlayer {
           // @see draft-ietf-moq-msf-00 §8.1
           const records = parseEventTimeline(obj.payload, catalog?.msfDraft);
           markEmitted();
-          this.emitter.emit('event_timeline', {
-            type: 'event_timeline',
-            ...(header === undefined ? {} : { header }),
-            trackName,
-            eventType,
-            records,
-          });
+          const received = { ...(header === undefined ? {} : { header }), trackName, eventType, records };
+          this.emitter.emitReported('event_timeline_object', { type: 'event_timeline_object', ...received,
+            namespace: [...namespace], groupId: group, objectId: object });
+          this.emitter.emit('event_timeline', { type: 'event_timeline', ...received });
         }
       } catch (err) {
         this.log.warn('Failed to parse eventtimeline object for track "%s": %s',

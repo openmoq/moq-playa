@@ -236,6 +236,7 @@ player.on('qualitychangefailed', ({ level, auto, message }) => console.warn(leve
 player.on('audiochangefailed', ({ trackId, message }) => console.warn(trackId, message));
 player.on('programchange',  ({ program }) => console.log(program));
 player.on('viewchange',     ({ view }) => console.log(view));
+player.on('eventtimeline',  ({ trackName, eventType, records, groupId, objectId }) => console.log(trackName, eventType, records, groupId, objectId)); // Timed data, on arrival. Objects can come late: compare groupId, then objectId, if only the newest matters.
 player.on('stall',          ({ durationMs }) => console.log(durationMs));
 player.on('unstall',        ({ durationMs }) => console.log(durationMs)); // Full outage from stall onset to recovery.
 player.on('error',          ({ severity, code, message }) => console.error(severity, code, message));
@@ -539,6 +540,7 @@ player.on('media_object', ({ mediaType, groupId, objectId, payload }) => console
 player.on('decoder_command', ({ command }) => console.log(command));
 player.on('namespace_discovered', ({ namespaceSuffix }) => console.log(namespaceSuffix));
 player.on('sap_event', ({ entries }) => console.log(entries));
+player.on('event_timeline_object', ({ records, groupId, objectId }) => console.log(records, groupId, objectId)); // event_timeline is the same without the location
 player.on('catch_up_changed', ({ active, rate, latencyMs }) => console.log(active, rate, latencyMs));
 ```
 

@@ -654,6 +654,24 @@ export interface EventTimelineReceivedEvent {
 }
 
 /**
+ * The same object as {@link EventTimelineReceivedEvent}, with the track's
+ * namespace and the object's location. A separate event because the location is
+ * a bigint, which JSON.stringify refuses. A listener that throws is reported as
+ * an uncaught error and does not keep the event from the others.
+ */
+export interface EventTimelineObjectEvent extends Omit<EventTimelineReceivedEvent, 'type'> {
+  readonly type: 'event_timeline_object';
+  /** Ordered namespace fields of the track. */
+  readonly namespace: readonly string[];
+  /**
+   * The object's location. Objects can arrive out of order, and late ones are
+   * still reported: compare group, then object, when only the newest matters.
+   */
+  readonly groupId: bigint;
+  readonly objectId: bigint;
+}
+
+/**
  * Timed events carried by a LOCMAF event-only track: the `emsg` boxes that
  * rode as genBox elements ahead of one chunk's header, parsed. A version-0
  * emsg's presentation time is a delta from this chunk's
@@ -785,6 +803,7 @@ export interface PlayerEventMap {
   // SAP / Event Timeline
   sap_event: SapEventReceivedEvent;
   event_timeline: EventTimelineReceivedEvent;
+  event_timeline_object: EventTimelineObjectEvent;
   locmaf_event: LocmafEventReceivedEvent;
 
   // Seek

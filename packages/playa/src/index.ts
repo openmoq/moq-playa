@@ -23,6 +23,7 @@ export type {
   LivechangeEvent,
   SeekingEvent,
   SeekedEvent,
+  EventtimelineEvent,
   VolumechangeEvent,
   LevelsloadedEvent,
   LevelschangeEvent,
@@ -36,5 +37,6 @@ export type {
   ErrorEvent,
   StatechangeEvent,
 } from './events.js';
+export type { EventIndex, EventTimelineRecord } from '@openmoq/msf';
 export { detectStrategy } from './auto-detect.js';
 export type { DecoderStrategy } from './auto-detect.js';
