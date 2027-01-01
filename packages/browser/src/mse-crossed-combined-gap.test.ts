@@ -877,25 +877,43 @@ it('media arriving ahead of a stranded playhead does not restart its wait', asyn
   } finally { await f.close(); }
 });
 
-// Without a live edge no player can permit a wide jump. Skipping a short range
-// must not turn a jumpable hole into one over the bound there.
-it.each([
-  ['a finite stream keeps the nearer landing', 30, 11.51, 0.5],
-  ['CONTROL: a live stream still aims past the short range', Infinity, null, null],
-] as const)('a narrow hole followed by a short range: %s', async (_label, duration, landing, holeSec) => {
+// Short and long ranges alternate, so the chosen landing moves back and forth
+// while every earlier one stays buffered.
+it('a landing that moves back does not restart a stranded playhead\'s wait', async () => {
+  const f = await fixture(11.6);
+  try {
+    let shared: [number, number][] = [[1.5, 11]];
+    const publish = () => {
+      const ranges = makeTimeRanges(shared);
+      native.videoBuffer.buffered = ranges; native.audioBuffer.buffered = ranges; f.video.buffered = ranges;
+    };
+    publish();
+    f.adapter.onError = e => { f.errors.push(e.name); f.adapter.tryRecoverBufferedGap(e); };
+    for (let second = 0; second < 20 && f.jumps.length === 0; second++) {
+      shared = [...shared, [12 + second, 12 + second + (second % 2 ? 0.25 : 0.75)]];
+      publish();
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    expect(f.jumps).toHaveLength(1);
+    expect(f.jumps[0].waitedMs).toBeLessThan(13000);
+  } finally { await f.close(); }
+});
+
+// A wide jump needs the player's permission. Skipping a short range must not
+// turn a hole the adapter can jump into one that ends playback without it.
+it.each([['a finite stream', 30], ['a stream of undeclared duration', Infinity]] as const)(
+  'a narrow hole followed by a short range takes the nearer landing, then the next: %s', async (_label, duration) => {
   const f = await fixture(10.99);
   try {
     (f.video as any).duration = duration;
-    const ranges = makeTimeRanges([[1, 11], [11.5, 11.95], [14, 30]]);
+    const ranges = makeTimeRanges([[1, 11], [11.5, 11.95], [13.8, 30]]);
     f.video.buffered = ranges; native.videoBuffer.buffered = ranges; native.audioBuffer.buffered = ranges;
     await vi.advanceTimersByTimeAsync(4000);
-    if (landing === null) {
-      // 3 s is over the bound: no jump on the adapter's own authority.
-      expect(f.jumps).toHaveLength(0);
-    } else {
-      expect(f.errors).toEqual([]);
-      expect(f.jumps).toHaveLength(1); expect(f.video.currentTime).toBeCloseTo(landing, 5);
-      expect(f.jumps[0].holeSec).toBeCloseTo(holeSec!, 5);
-    }
+    expect(f.jumps).toHaveLength(1); expect(f.video.currentTime).toBeCloseTo(11.51, 5);
+    expect(f.jumps[0].holeSec).toBeCloseTo(0.5, 5);
+    f.video.advancePlayback(11.94);
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(f.errors).toEqual([]);
+    expect(f.jumps).toHaveLength(2); expect(f.video.currentTime).toBeCloseTo(13.81, 5);
   } finally { await f.close(); }
 });

@@ -4042,9 +4042,10 @@ export class MseMediaSource implements MediaSourceLike {
     // A landing range too short to play only strands the playhead again, and a
     // landing that cannot progress ends in a fatal. Aim past it, at the first
     // later range both tracks play from; the hole's width includes the skip.
-    // Without a live edge no player can permit a wide jump, so a skip there
-    // must not widen a hole the adapter could jump past the bound: it keeps
-    // the nearer landing, and the landing watch moves on from it.
+    // The skip must not widen a hole the adapter could jump past the bound: a
+    // wide jump needs the player's permission, which a recording or a filtered
+    // subscription never gives. It keeps the nearer landing, and the landing
+    // watch moves on from it.
     const bound = MseMediaSource.GAP_JUMP_MAX_HOLE_SEC + 1e-9;
     const pastShort = (from: number, start: number, end: number): [number, number] => {
       if (end - start >= MseMediaSource.GAP_EDGE_WINDOW_SEC) return [start, end];
@@ -4053,7 +4054,7 @@ export class MseMediaSource implements MediaSourceLike {
         for (let i = 0; i < ranges.length; i++) {
           const s = ranges.start(i), e = ranges.end(i);
           if (s >= end && e - s >= MseMediaSource.GAP_EDGE_WINDOW_SEC && this.buffersPlayFrom(s)) {
-            if (v.duration !== Infinity && start - from <= bound && s - from > bound) break;
+            if (start - from <= bound && s - from > bound) break;
             return [s, e];
           }
         }
@@ -4081,12 +4082,11 @@ export class MseMediaSource implements MediaSourceLike {
 
     // Candidate identity: {curEnd, nextStart} only — a growing next-range
     // tail must not restart the wait; any real drift must. A playhead stopped
-    // inside a hole owns its deadline: media arriving beyond the old landing,
-    // which moves only the chosen landing ahead (a newer live edge), must not
-    // restart the wait. A changed old landing range is drift.
+    // inside a hole owns its deadline: arriving media can move the chosen
+    // landing either way while the old one is still buffered, and must not
+    // restart the wait. A lost old landing is drift.
     const c = this.gapCandidate;
-    const landingAdvanced = (prior: number) => {
-      if (nextStart! <= prior + tol) return false;
+    const landingMoved = (prior: number) => {
       try {
         const ranges = v.buffered;
         for (let i = 0; i < ranges.length; i++) if (Math.abs(ranges.start(i) - prior) <= tol) return true;
@@ -4094,7 +4094,7 @@ export class MseMediaSource implements MediaSourceLike {
       return false;
     };
     if (c === null || c.kind !== kind || Math.abs(c.curEnd - curEnd!) > tol
-        || (Math.abs(c.nextStart - nextStart!) > tol && !(entered && c.entered && landingAdvanced(c.nextStart)))) {
+        || (Math.abs(c.nextStart - nextStart!) > tol && !(entered && c.entered && landingMoved(c.nextStart)))) {
       this.gapCandidate = {
         curEnd: curEnd!, nextStart: nextStart!, armedAtMs: nowMs, kind, entered,
         wideWarned: false, spent: false, floors: new Map(this.committedGroupFloor),
