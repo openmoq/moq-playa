@@ -2872,6 +2872,7 @@ export class MoqtPlayer {
     const bridges = (changed || running) && connection ? this.seekBridgesFor(connection) : [];
     this.refusedVideoTargets.clear();
     this._catalogState = state;
+    if (!changed && !running && previous) this.carrySwitchCatalog(previous, state, replaced);
     const currentCatalog = () => !this._destroyed && this.connection === connection && this._catalogState === state;
     for (const attempt of mse) {
       this.retireMseSeek(attempt);
@@ -2921,6 +2922,27 @@ export class MoqtPlayer {
       });
     }
     this.refreshMediaSelection();
+  }
+
+  /**
+   * A live publisher may send a new catalog object with every group. When the
+   * update leaves the switch target's declaration as it was, a pending or held
+   * switch stays valid under the new object; one that replaced it is refused at
+   * adoption.
+   */
+  private carrySwitchCatalog(previous: CatalogState, state: CatalogState, replaced: ReadonlySet<string>): void {
+    if (previous.msfDraft !== state.msfDraft) return;
+    for (const sw of [this.pendingVideoSwitch, this.warmVideoSwitch]) {
+      if (!sw || sw.catalog !== previous) continue;
+      const key = this.initKey(sw.targetTrack);
+      const before = previous.tracks.find(track => this.initKey(track) === key);
+      const after = state.tracks.find(track => this.initKey(track) === key);
+      if (!before || !after || replaced.has(key) || !this.catalogTrackAllowed(after, state)
+          || (['codec', 'packaging', 'initData', 'initRef', 'initTrack', 'role', 'altGroup', 'renderGroup', 'keyframeSpacing', 'samplerate', 'channelConfig'] as const)
+            .some(field => before[field] !== after[field])
+          || this.resolveInlineInitData(before, previous) !== this.resolveInlineInitData(after, state)) continue;
+      sw.catalog = state;
+    }
   }
 
   /** Remove the old presentation before adding a new one, retaining the session and user intent. */
@@ -4517,9 +4539,25 @@ export class MoqtPlayer {
     const superseded = this.starvedDuringSwitch !== null || this.pendingGoaway !== null;
     this.discardPendingVideoSwitch(sw, new Error('Video switch yielded its subscription'), true);
     this.warmVideoSwitch = held;
-    if (!superseded) this.checkBandwidthAdaptation();
+    if (!superseded) this.checkBandwidthAdaptation(true);
+    // An evaluation that holds still leaves the downshift wanted while video
+    // coverage is below the low threshold: a stall a few milliseconds short of
+    // the buffered end reads as thin, not empty, and must not cost the target.
+    if (!superseded && this.warmVideoSwitch === held && this.videoCoverageThin()
+        && this.adoptWarmVideoSwitch(held.reason, held.abrAction)) return true;
     this.retireWarmVideoSwitch();
     return true;
+  }
+
+  /** Video buffered ahead of the playhead is known and below the ABR's low threshold. */
+  private videoCoverageThin(): boolean {
+    const abr = this.bufferAbrController;
+    let ahead: number | null | undefined;
+    try { ahead = this.mediaSource?.getBufferAheadUs?.(); } catch { return false; }
+    // The same session and control state the bandwidth evaluation requires to act.
+    return abr !== null && this.qualityController?.isAutoQuality === true && this.playbackIntent === true
+      && this.state === PlayerState.PLAYING && this.connection?.session?.state === SessionState.ESTABLISHED
+      && typeof ahead === 'number' && Number.isFinite(ahead) && ahead >= 0 && ahead < abr.lowThresholdUs;
   }
 
   private adoptWarmVideoSwitch(reason: string, abrAction?: 'downshift' | 'upshift'): boolean {
@@ -11666,14 +11704,15 @@ export class MoqtPlayer {
     }
   }
 
-  private checkBandwidthAdaptation(): void {
+  /** keepWarm: a held target the evaluation did not adopt stays held for the caller to settle. */
+  private checkBandwidthAdaptation(keepWarm = false): void {
     if (this.evaluatingBandwidth) return;
     this.evaluatingBandwidth = true;
     const warm = this.warmVideoSwitch;
     try { this.evaluateBandwidthAdaptation(); }
     finally {
       this.evaluatingBandwidth = false;
-      if (warm && this.warmVideoSwitch === warm) this.retireWarmVideoSwitch();
+      if (!keepWarm && warm && this.warmVideoSwitch === warm) this.retireWarmVideoSwitch();
     }
   }
 
