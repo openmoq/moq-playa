@@ -39,6 +39,11 @@ const LATE_THRESHOLD_US = 500_000;
 /** Fallback interval when page is hidden (~60fps). */
 const FALLBACK_INTERVAL_MS = 16;
 
+/** A canvas with no size set (HTML, the canvas element). */
+const HTML_DEFAULT_SIZE = { width: 300, height: 150 } as const;
+/** The size each canvas was last given here, kept for the renderer that replaces this one. */
+const givenSizes = new WeakMap<object, { readonly width: number; readonly height: number }>();
+
 /**
  * Canvas2D video renderer behind VideoRendererLike.
  *
@@ -115,7 +120,8 @@ export class CanvasRenderer implements VideoRendererLike {
 
   /**
    * @param options.sizeToFrame Give the canvas each frame's display size before
-   *   drawing it. Off by default: frames are scaled to the canvas as it is.
+   *   drawing it, until something else resizes it. Off by default: frames are
+   *   scaled to the canvas as it is.
    */
   constructor(
     canvas: HTMLCanvasElement,
@@ -327,12 +333,16 @@ export class CanvasRenderer implements VideoRendererLike {
   /**
    * Setting either dimension clears the canvas, so it is done only on a change
    * and in the task that draws: the browser never paints the cleared canvas.
+   * A size that was not given here is the application's choice, and stays.
    */
   private matchFrameSize({ displayWidth, displayHeight }: VideoFrame): void {
     const { canvas } = this.ctx;
     if (!(displayWidth > 0 && displayHeight > 0)) return;
-    if (canvas.width !== displayWidth) canvas.width = displayWidth;
-    if (canvas.height !== displayHeight) canvas.height = displayHeight;
+    const { width, height } = givenSizes.get(canvas) ?? HTML_DEFAULT_SIZE;
+    if (canvas.width !== width || canvas.height !== height) return;
+    if (width !== displayWidth) canvas.width = displayWidth;
+    if (height !== displayHeight) canvas.height = displayHeight;
+    givenSizes.set(canvas, { width: canvas.width, height: canvas.height });
   }
 
   /**

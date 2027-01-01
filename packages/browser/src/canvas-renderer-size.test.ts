@@ -42,4 +42,21 @@ describe('CanvasRenderer canvas size', () => {
     show(renderer, frame(0)); show(renderer, frame(1, 0, 0));
     expect(log).toEqual(['draw 300x150', 'draw 300x150']);
   });
+
+  it('with sizeToFrame, leaves a canvas the application has resized', () => {
+    const { canvas, log } = canvasFake(), renderer = new CanvasRenderer(canvas, { sizeToFrame: true });
+    canvas.width = 640; canvas.height = 360;
+    show(renderer, frame(0, 1280, 720));
+    expect(log).toEqual(['width 640', 'height 360', 'draw 640x360']);
+  });
+
+  it('with sizeToFrame, stops following once the application resizes the canvas, in a later renderer too', () => {
+    const { canvas, log } = canvasFake(), renderer = new CanvasRenderer(canvas, { sizeToFrame: true });
+    show(renderer, frame(0, 1280, 720));
+    const next = new CanvasRenderer(canvas, { sizeToFrame: true });
+    show(next, frame(1, 854, 480));
+    canvas.width = 1920; log.length = 0;
+    show(next, frame(2, 1280, 720)); show(new CanvasRenderer(canvas, { sizeToFrame: true }), frame(3, 1280, 720));
+    expect(log).toEqual(['draw 1920x480', 'draw 1920x480']);
+  });
 });

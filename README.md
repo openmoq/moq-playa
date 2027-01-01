@@ -348,7 +348,7 @@ automatic recovery.
 | `selection` | catalog selectors | — | Initial render group, alternate sets or exact namespace/name identities |
 | `audioLanguages` | readonly string[] | catalog order | Ordered language preferences within the selected program |
 | `maxResolution` | `{width, height}` | — | Cap video quality |
-| `canvas` | HTMLCanvasElement | — | Caller-owned canvas (framework mode). Frames are scaled to its `width` and `height`, which stay yours to set; a canvas the Player creates follows the video's size |
+| `canvas` | HTMLCanvasElement | — | Caller-owned canvas (framework mode). Frames are scaled to its `width` and `height`, which stay yours to set; a canvas the Player creates follows the video's size until you resize it |
 | `video` | HTMLVideoElement | — | Caller-owned video element (framework mode) |
 | `moqtPlayerConfig` | `Partial<MoqtPlayerConfig>` | — | Advanced overrides, including `locmafDecoding` and `catalogBootstrap` |
 
