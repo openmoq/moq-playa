@@ -17,6 +17,7 @@
 import type { CatalogTrack, CatalogState, TrackConstraints } from '@openmoq/msf';
 import { selectVideoAltGroup, selectTrack, isTrackPackagingSupported } from '@openmoq/msf';
 import type { ClockSource } from '@openmoq/playback';
+import { eligibleAudio, preferPlayable } from './mse-codec.js';
 
 // Internal catalog context; deliberately absent from the package exports.
 const restrictedSpacing = new WeakSet<QualityController>();
@@ -119,7 +120,7 @@ export class QualityController {
 
     // Split tracks by role
     const videoTracks = usable.filter(t => t.role === 'video');
-    const audioTracks = usable.filter(t => t.role === 'audio');
+    const audioTracks = eligibleAudio(usable.filter(t => t.role === 'audio'), constraints?.audioConstraints);
 
     // Build video alternatives from altGroup, then prepare them exactly as the
     // composed path does — one definition of cap and quality order.
@@ -188,7 +189,8 @@ export class QualityController {
     videoConstraints?: TrackConstraints,
     pin?: CatalogTrack,
   ): CatalogTrack | undefined {
-    const alts = [...ladder];
+    // Quality changes stay within the playable members of the capped ladder.
+    const alts = preferPlayable(ladder, 'video', pin);
     let video: CatalogTrack | undefined;
     if (pin !== undefined) {
       // A pin that is not eligible selects NOTHING. Falling through to a
@@ -200,19 +202,21 @@ export class QualityController {
         return undefined;
       }
       video = pin;
-    } else if (this.startLevel === 'lowest') {
-      video = alts[alts.length - 1];
-    } else if (typeof this.startLevel === 'number') {
-      // Clamp to valid range
-      const idx = Math.min(this.startLevel, alts.length - 1);
-      video = alts[idx];
     } else {
-      // 'auto' — use constraints or pick middle of ladder. Starting at
-      // the highest bitrate is catastrophic on constrained networks
-      // (conference WiFi, cellular) — the player stalls before the
-      // recovery controller can downshift. Middle is safe: one
-      // downshift reaches low quality, one upshift reaches high.
-      video = videoConstraints ? selectTrack(alts, videoConstraints) : alts[Math.floor(alts.length / 2)];
+      // Keep the usual start if the browser can play it. Removing rejected
+      // members first would move the middle of the ladder or a numeric level.
+      const usual = this.startMember(ladder, videoConstraints);
+      video = usual;
+      if (usual !== undefined && !alts.includes(usual)) {
+        video = this.startMember(alts, videoConstraints);
+        // Relax only the startup codec, and only if the browser excluded all
+        // matching members. An absent request stays unsatisfied. The view and
+        // resolution cap already bound the ladder and every other limit stays.
+        if (video === undefined && videoConstraints?.codec !== undefined) {
+          const { codec: _codec, ...other } = videoConstraints;
+          video = this.startMember(alts, Object.keys(other).length === 0 ? undefined : other);
+        }
+      }
     }
 
     if (video === undefined) {
@@ -243,6 +247,24 @@ export class QualityController {
     this.videoIndex = this.videoAlternatives.indexOf(video);
     if (this.videoIndex === -1) this.videoIndex = 0;
     return video;
+  }
+
+  /** The default member to start on: the configured start level, or the
+   * startup constraints when that level is automatic. */
+  private startMember(
+    ladder: readonly CatalogTrack[], videoConstraints?: TrackConstraints,
+  ): CatalogTrack | undefined {
+    if (this.startLevel === 'lowest') return ladder[ladder.length - 1];
+    if (typeof this.startLevel === 'number') {
+      // Clamp to valid range
+      return ladder[Math.min(this.startLevel, ladder.length - 1)];
+    }
+    // 'auto' — use constraints or pick middle of ladder. Starting at
+    // the highest bitrate is catastrophic on constrained networks
+    // (conference WiFi, cellular) — the player stalls before the
+    // recovery controller can downshift. Middle is safe: one
+    // downshift reaches low quality, one upshift reaches high.
+    return videoConstraints ? selectTrack(ladder, videoConstraints) : ladder[Math.floor(ladder.length / 2)];
   }
 
   /**
@@ -280,13 +302,9 @@ export class QualityController {
       // As for video: a pin outside the candidates selects nothing rather
       // than quietly becoming a default.
       audio = candidates.audioCandidates.includes(options.audioPin) ? options.audioPin : undefined;
-    } else if (options.audioConstraints !== undefined) {
-      // Exact constraints filter the whole scope's audio, in catalog order,
-      // so a language declared on a later set is still found — without
-      // escaping the scope, because the candidates ARE the scope.
-      audio = selectTrack(candidates.audioCandidates, options.audioConstraints);
     } else {
-      audio = candidates.audioCandidates[0];
+      const tracks = eligibleAudio(candidates.audioCandidates, options.audioConstraints);
+      audio = options.audioConstraints ? selectTrack(tracks, options.audioConstraints) : tracks[0];
     }
     this._audioTrack = audio;
     return { video, audio };
@@ -309,8 +327,9 @@ export class QualityController {
    *  start the switch cooldown. */
   private adoptCommittedTrack(track: CatalogTrack): void {
     const family = track.codec?.split('.')[0];
-    this.videoAlternatives = family === undefined ? [...this.allVideoAlternatives]
+    const members = family === undefined ? this.allVideoAlternatives
       : this.allVideoAlternatives.filter(t => t.codec?.split('.')[0] === family);
+    this.videoAlternatives = preferPlayable(members, 'video', track);
     if (restrictedSpacing.has(this)) this.videoAlternatives = this.videoAlternatives.filter(t => t.keyframeSpacing === track.keyframeSpacing);
     this.videoIndex = this.videoAlternatives.indexOf(track);
     this.lastSwitchTimeUs = this.clock.now();

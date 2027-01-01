@@ -352,6 +352,32 @@ automatic recovery.
 | `video` | HTMLVideoElement | — | Caller-owned video element (framework mode) |
 | `moqtPlayerConfig` | `Partial<MoqtPlayerConfig>` | — | Advanced overrides, including `locmafDecoding` and `catalogBootstrap` |
 
+### CMAF codec support
+
+On iPhones that expose only `ManagedMediaSource`, Playa uses it to check
+the full audio and video codec strings before creating buffers. On browsers
+with both APIs, Playa uses the standard `MediaSource.isTypeSupported` check
+and attaches the managed source to the video element through `srcObject`.
+
+Playa chooses the starting quality from the full ladder, following `startLevel`
+and `videoConstraints`, and keeps it when the browser can play it. If the
+browser rejects that choice, automatic selection uses a supported alternative
+within the chosen program and video view. Audio follows the same rule. An explicit
+track choice remains binding. If the browser rejects every match for the
+requested startup video codec, Playa can use another codec in the same view
+within the other selection limits. A codec absent from the eligible tracks
+still leaves that request unsatisfied.
+
+Without an exact language requirement, automatic audio selection may change
+languages. For example, an English AAC track can replace Dutch Opus even
+when Dutch is listed in `audioLanguages`. Use `audioConstraints.lang` to
+require Dutch at startup. If all matching tracks are rejected, the adapter
+reports the unsupported codec at initialization.
+
+If no check is available, the usual selection rules apply. This check during
+selection covers CMAF only. LOCMAF can also use MSE, where the adapter
+checks the chosen codec at initialization, or use the frame decoder.
+
 ### Video Views
 
 Read `player.programs` at `ready`, and listen for `programschange` with

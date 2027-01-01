@@ -305,6 +305,7 @@
     "packages/player/src/player-locmaf-namespace.loopback.test.ts",
     "packages/player/src/catalog-selection.test.ts",
     "packages/player/src/selection-composition.test.ts",
+    "packages/player/src/mse-codec-selection.test.ts",
     "packages/player/src/configured-selection.test.ts",
     "packages/playa/src/quality.test.ts",
     "packages/player/src/catalog-namespace-provenance.test.ts",

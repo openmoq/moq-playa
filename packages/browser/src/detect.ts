@@ -13,8 +13,8 @@ export type DecoderStrategy = 'webcodecs' | 'mse';
 /**
  * Detect the best available decode strategy for the current browser.
  *
- * Checks for WebCodecs (VideoDecoder + OffscreenCanvas) first,
- * falls back to MSE (MediaSource).
+ * Prefer a complete WebCodecs pair. On iPhone the only available
+ * MSE implementation may be ManagedMediaSource.
  */
 export function detectStrategy(): DecoderStrategy {
   if (
@@ -23,7 +23,8 @@ export function detectStrategy(): DecoderStrategy {
   ) {
     return 'webcodecs';
   }
-  if (typeof globalThis.MediaSource === 'function') {
+  const { ManagedMediaSource } = globalThis as { ManagedMediaSource?: typeof MediaSource };
+  if (typeof globalThis.MediaSource === 'function' || typeof ManagedMediaSource === 'function') {
     return 'mse';
   }
   // Default to WebCodecs — will fail gracefully at decode time.
