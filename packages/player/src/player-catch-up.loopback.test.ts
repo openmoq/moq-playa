@@ -180,3 +180,19 @@ it.each([undefined, { target: 1250 }, { min: 1500, target: 1250 }])('shares the 
     } finally { await f.destroy(); }
   }
 });
+
+it.each([
+  ['live', true, undefined, true],
+  ['finite', false, undefined, false],
+  ['live with a subscription filter', true, { type: 'LargestObject' } as const, false],
+] as const)('enables the MSE live wide-hole wait for %s media', async (_label, live, subscriptionFilter, expected) => {
+  const waits: boolean[] = [];
+  const output = { getBufferAheadUs: () => null, setLiveHoleWait: (enabled: boolean) => { waits.push(enabled); } };
+  const f = await fixture(18, live, locations, { startPaused: false, rateOutput: output, ...(subscriptionFilter ? { playerConfig: { subscriptionFilter } } : {}) });
+  try {
+    const stream = await f.server.openSubgroup(200n, 3n, 0n, { publisherPriority: 128 });
+    await f.server.sendObject(stream, 0n, payloads[0]!); await flush(256);
+    expect(waits.length).toBeGreaterThan(0);
+    expect(waits.at(-1)).toBe(expected);
+  } finally { await f.destroy(); }
+});

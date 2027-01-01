@@ -704,6 +704,13 @@ export interface MediaSourceLike extends VideoPlayoutCounters {
    * their existing startup behavior. This is the player's shared buffer target. */
   setLiveStartupCushion?(cushionUs: number | null): void;
 
+  /** Live playback without a caller range or subscription filter: a wide hole that
+   * reaches its escalation bound waits while video media is still arriving, and
+   * lands on the first range both tracks can play once one appears. Bounded; the
+   * hole escalates as before once media stops arriving or the bound passes.
+   * Adapters omitting this hook keep their existing escalation. */
+  setLiveHoleWait?(enabled: boolean): void;
+
   /** Native element-load-scoped video counters, or null without owned video,
    * support, or valid measurements. A supported all-zero snapshot is observed
    * zero, not unavailable. Optional for existing/custom media adapters.
