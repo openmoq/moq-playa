@@ -39,6 +39,11 @@ const LATE_THRESHOLD_US = 500_000;
 /** Fallback interval when page is hidden (~60fps). */
 const FALLBACK_INTERVAL_MS = 16;
 
+/** A canvas with no size set (HTML, the canvas element). */
+const HTML_DEFAULT_SIZE = { width: 300, height: 150 } as const;
+/** The size each canvas was last given here, kept for the renderer that replaces this one. */
+const givenSizes = new WeakMap<object, { readonly width: number; readonly height: number }>();
+
 /**
  * Canvas2D video renderer behind VideoRendererLike.
  *
@@ -64,6 +69,7 @@ export class CanvasRenderer implements VideoRendererLike {
   private readonly queue: QueuedFrame[] = [];
   private readonly stallThresholdMs: number;
   private readonly clock: ClockSource;
+  private readonly sizeToFrame: boolean;
   private playbackRate = 1;
   private firstFrameRendered = false;
   private lastRenderTimeMs = 0;
@@ -112,9 +118,14 @@ export class CanvasRenderer implements VideoRendererLike {
    */
   onStallRecovered: ((durationMs: number) => void) | null = null;
 
+  /**
+   * @param options.sizeToFrame Give the canvas each frame's display size before
+   *   drawing it, until something else resizes it. Off by default: frames are
+   *   scaled to the canvas as it is.
+   */
   constructor(
     canvas: HTMLCanvasElement,
-    options?: { stallThresholdMs?: number; clock?: ClockSource },
+    options?: { stallThresholdMs?: number; clock?: ClockSource; sizeToFrame?: boolean },
   ) {
     // Validate before acquiring any browser state, so an invalid option
     // cannot leave a half-constructed renderer holding a 2d context.
@@ -122,6 +133,7 @@ export class CanvasRenderer implements VideoRendererLike {
       ? DEFAULT_STALL_THRESHOLD_MS
       : validateStallThresholdMs(options.stallThresholdMs);
     this.ctx = canvas.getContext('2d')!;
+    this.sizeToFrame = options?.sizeToFrame === true;
     this.clock = options?.clock ?? { now: () => performance.now() * 1000 };
     globalThis.document?.addEventListener('visibilitychange', this.onVisibilityChange);
   }
@@ -229,6 +241,7 @@ export class CanvasRenderer implements VideoRendererLike {
         try {
           this.drawDepth++;
           try {
+            if (this.sizeToFrame) this.matchFrameSize(entry.frame);
             this.ctx.drawImage(entry.frame, 0, 0, this.ctx.canvas.width, this.ctx.canvas.height);
           } finally {
             this.drawDepth--;
@@ -315,6 +328,21 @@ export class CanvasRenderer implements VideoRendererLike {
         }
       }
     }
+  }
+
+  /**
+   * Setting either dimension clears the canvas, so it is done only on a change
+   * and in the task that draws: the browser never paints the cleared canvas.
+   * A size that was not given here is the application's choice, and stays.
+   */
+  private matchFrameSize({ displayWidth, displayHeight }: VideoFrame): void {
+    const { canvas } = this.ctx;
+    if (!(displayWidth > 0 && displayHeight > 0)) return;
+    const { width, height } = givenSizes.get(canvas) ?? HTML_DEFAULT_SIZE;
+    if (canvas.width !== width || canvas.height !== height) return;
+    if (width !== displayWidth) canvas.width = displayWidth;
+    if (height !== displayHeight) canvas.height = displayHeight;
+    givenSizes.set(canvas, { width: canvas.width, height: canvas.height });
   }
 
   /**

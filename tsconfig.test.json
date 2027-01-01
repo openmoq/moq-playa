@@ -425,6 +425,8 @@
     "packages/player/src/frame-quality-cut.test.ts",
     "packages/player/src/player-playing-frame-quality.loopback.test.ts",
     "packages/browser/src/webaudio-start-clamp.test.ts",
+    "packages/browser/src/canvas-renderer-size.test.ts",
+    "packages/playa/src/player-canvas-size.test.ts",
     "packages/browser/src/cmaf-source-decode-receipt.test.ts",
     "packages/player/src/player-cmaf-delivery-lag.loopback.test.ts",
     "packages/player/src/player-cmaf-seek-live-trend.loopback.test.ts",

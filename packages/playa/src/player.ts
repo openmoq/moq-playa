@@ -806,7 +806,7 @@ export class Player {
       throw new Error('Video-only frame output scope requires only video');
     }
     const previousRenderer = this.renderer, previousAudio = this.deferredAudio;
-    const renderer = video ? new CanvasRenderer(this.canvas!, { clock }) : undefined;
+    const renderer = video ? new CanvasRenderer(this.canvas!, { clock, sizeToFrame: this.ownsCanvas }) : undefined;
     const audioOutput = audio ? new DeferredAudioOutput() : undefined;
     let adopted = false, retired = false;
     return {
@@ -889,7 +889,7 @@ export class Player {
         createVideoDecoder: () => new WebCodecsVideoDecoder(),
         createAudioDecoder: () => new WebCodecsAudioDecoder(),
         createRenderer: () => {
-          this.renderer = new CanvasRenderer(this.canvas!, { clock: this.audioClock });
+          this.renderer = new CanvasRenderer(this.canvas!, { clock: this.audioClock, sizeToFrame: this.ownsCanvas });
           // Catalog discovery can create the pipeline after play() has returned.
           if (this._state === 'playing') this.renderer.start();
           return this.renderer;
