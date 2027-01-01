@@ -3156,10 +3156,17 @@ export class MoqtPlayer {
 
   /** Elapsed time of the counted stall still in progress, at read time; 0 when none. */
   private readCurrentStallDurationMs(): number {
+    // Playback that failed or finished is not waiting for anything.
+    if (this._destroyed || this.isTerminalState()) return 0;
     let elapsedMs: number | null = null;
     try {
-      elapsedMs = this.mseStallCounted ? this.mediaSource?.getDetectedStallElapsedMs?.() ?? null : null;
-      elapsedMs ??= this.videoCommandDispatcher()?.getDetectedStallElapsedMs() ?? null;
+      const seek = this.activeLocSeek;
+      if (seek && !seek.retired && seek.output && this.commandDispatcher === seek.output.pipelines.commandDispatcher) {
+        elapsedMs = seek.playback.stallElapsedMs;
+      } else {
+        elapsedMs = this.mseStallCounted ? this.mediaSource?.getDetectedStallElapsedMs?.() ?? null : null;
+        elapsedMs ??= this.commandDispatcher?.getDetectedStallElapsedMs() ?? null;
+      }
     } catch { /* Optional adapter measurements cannot break the stats getter. */ }
     return elapsedMs !== null && Number.isFinite(elapsedMs) && elapsedMs > 0 ? elapsedMs : 0;
   }

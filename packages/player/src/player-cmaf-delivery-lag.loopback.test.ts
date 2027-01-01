@@ -370,6 +370,19 @@ describe('a counted stall still in progress', () => {
     } finally { await f.destroy(); }
   });
 
+  it.each(['error', 'ended', 'destroyed'] as const)('reads 0 once playback has %s', async outcome => {
+    const f = await fixture({ bufferUs: 0 });
+    try {
+      await f.feed(40);
+      f.source.getDetectedStallElapsedMs = () => 5_000;
+      f.source.onStall!(250); await flush(128);
+      expect(f.player.stats.currentStallDurationMs).toBe(5_000);
+      if (outcome === 'destroyed') await f.player.destroy();
+      else (f.player as unknown as { transitionState(to: string): void }).transitionState(outcome);
+      expect(f.player.stats.currentStallDurationMs).toBe(0);
+    } finally { await f.destroy(); }
+  });
+
   it('reports nothing for a stall the player did not count', async () => {
     const f = await fixture({ bufferUs: 0 });
     try {
