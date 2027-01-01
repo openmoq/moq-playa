@@ -120,6 +120,25 @@ describe.each(DRAFTS)('draft %i inbound SUBSCRIBE Forward State', draft => {
   });
 });
 
+it.each(([16, 18, 22, 23] as const).flatMap(draft => (['locally', 'by the peer'] as const).map(how => [draft, how] as const)))(
+  'draft %i reports no resume when the connection closes %s as its acknowledgement goes out', async (draft, how) => {
+    const f = await served(draft);
+    await f.update(0);
+    // Hold what follows the acknowledgement's write, and close in between.
+    const inner = f.server as unknown as { executeActions(actions: unknown[]): Promise<void> };
+    const execute = inner.executeActions.bind(f.server);
+    let release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; });
+    inner.executeActions = async actions => { await execute(actions); await gate; };
+    const before = f.answered();
+    await f.update(1);
+    expect(f.answered()).toBeGreaterThan(before);
+    if (how === 'locally') void f.server.close(); else f.b.close({ closeCode: 0, reason: '' });
+    await flush(128);
+    release(); await flush(128);
+    expect(f.changes).toEqual([[f.id, false]]);
+    await f.close();
+  });
+
 it.each([16, 18, 22, 23] as const)('draft %i reports nothing for a refused update', async draft => {
   const f = await served(draft, { initial: 0 });
   f.server.setLargestLocationProvider(() => { throw new Error('unavailable'); });

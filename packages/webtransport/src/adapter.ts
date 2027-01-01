@@ -2772,6 +2772,8 @@ export class MoqtConnection {
 
   /** Deliver a Forward-State transition without letting observers poison I/O. */
   private notifyForwardChange(target: Pick<ForwardTarget, 'kind' | 'requestId'>, forward: boolean): void {
+    // The connection may have closed while a resume's acknowledgement was written.
+    if (this._terminated || this.session.state === SessionState.CLOSED) return;
     const name = target.kind === 'publish' ? 'onPublishForwardStateChange' : 'onSubscribeForwardStateChange';
     // A resume still waiting for its acknowledgement was never reported, so a
     // pause that overtakes it leaves the observer's last value correct.
