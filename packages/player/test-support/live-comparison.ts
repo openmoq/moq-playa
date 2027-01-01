@@ -221,7 +221,10 @@ export function stream(draft: Draft, format: Format, shape: Shape, initial = 'vi
     payload.set([0x65, 0x88], 4);
     return { payload: sound ? Uint8Array.of(0xf8, 0xff, 0xfe) : payload, extensions };
   }
-  function viewer({ pinned = true, measureSkew = false } = {}) {
+  function viewer({ pinned = true, measureSkew = false, ...priorities }:
+    Pick<MoqtPlayerConfig, 'subscriberPriority' | 'audioSubscriberPriority'> & {
+      pinned?: boolean; measureSkew?: boolean;
+    } = {}) {
     const element = { currentTime: 0, playbackRate: 1 } as HTMLVideoElement;
     const output = outputs(video, audio, element, measureSkew);
     const errors: string[] = [], wire: unknown[][] = [], events: { type: string }[] = [];
@@ -309,7 +312,7 @@ export function stream(draft: Draft, format: Format, shape: Shape, initial = 'vi
         } };
     }
     const peers: ReturnType<typeof peer>[] = [];
-    const config: MoqtPlayerConfig = { ...output.factories, url: 'https://old.example/moq', namespace: 'live',
+    const config: MoqtPlayerConfig = { ...output.factories, ...priorities, url: 'https://old.example/moq', namespace: 'live',
       draftVersion: draft, catalogBootstrap: 'subscribe', disableVideo: !video, disableAudio: !audio,
       clock: { now }, maxCatchUpRate: 1.05, targetLatencyMs: 500, cmafBootstrapTimeoutMs: 0,
       autoQuality: false, logLevel: 'none',

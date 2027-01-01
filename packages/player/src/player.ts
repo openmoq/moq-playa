@@ -2407,6 +2407,12 @@ export class MoqtPlayer {
     return { subscriberPriority: varint(BigInt(this.config.audioSubscriberPriority ?? Math.max(0, base - 2))) };
   }
 
+  private seekPriorityFor(role: 'audio' | 'video') {
+    if (role === 'audio') return this.subscriberPriorityFor(role);
+    const priority = this.config.subscriberPriority;
+    return priority === undefined ? {} : { subscriberPriority: varint(BigInt(priority)) };
+  }
+
   /** Retain normal completion data, not errors or stale live-edge recovery (§9.15 / §10.11 / §9.9). */
   private mediaTerminalOptions(conn: MoqtConnection) {
     return {
@@ -17655,6 +17661,7 @@ export class MoqtPlayer {
           });
           const retained = candidate;
           retrieval = new SeekRoleRetrieval({ connection, track: targetTrack, location: plan.location,
+            ...this.seekPriorityFor('video'),
             timeoutMs: this.config.connectionTimeoutMs!, maxObjects: 512, maxBytes: 8 * 1024 * 1024,
             isCurrent: () => current() && (phase !== 'adopted' || retained.current),
             getTimeline: () => this.seekTimeline(index),
@@ -18664,6 +18671,7 @@ export class MoqtPlayer {
       const alias = context.mediaSubscriptions.find(([, sub]) => sub.mediaType === track.role && sub.trackName === track.name
         && sub.namespace !== undefined && sameNamespaceFields(sub.namespace, track.namespace))?.[1].trackAlias;
       const retrieval = new SeekRoleRetrieval({ connection, track, location: index.location, timeoutMs: this.config.connectionTimeoutMs!,
+        ...this.seekPriorityFor(track.role),
       maxObjects: 512, maxBytes: 8 * 1024 * 1024, isCurrent: live,
       getTimeline: () => this.seekTimeline(index),
       validateLocation: location => this.assertTimelineWindow(location, this.catalogTrackFor(track.name, track.namespace), index.record.state),
@@ -18900,6 +18908,7 @@ export class MoqtPlayer {
       const role = track.role, index = indexes.get(role)!;
       const current = () => live() && admitted();
       const retrieval = new SeekRoleRetrieval({ connection, track, location,
+        ...this.seekPriorityFor(role),
         timeoutMs: this.config.connectionTimeoutMs!, maxObjects: 512, maxBytes: 8 * 1024 * 1024,
         isCurrent: current,
         getTimeline: () => this.seekTimeline(index),

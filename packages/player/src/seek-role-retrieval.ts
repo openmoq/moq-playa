@@ -1,5 +1,5 @@
 import type { MoqtObject, ObjectDatagram, TrackPropertyValue } from '@openmoq/transport';
-import type { FetchReceiver, MoqtConnection } from '@openmoq/webtransport';
+import type { FetchReceiver, MoqtConnection, TrackSubscribeOptions } from '@openmoq/webtransport';
 import type { TimelineState } from './timeline-manager.js';
 import type { SeekGroupPageAcceptance, SeekInputReceiver, SeekLiveInput } from './seek-retrieval-contracts.js';
 import { SeekFetchRequests, type SeekFetchResponse } from './seek-fetch-requests.js';
@@ -34,7 +34,7 @@ export interface SeekRoleBridgeOwner {
   readonly cancel: () => void;
 }
 
-interface Options {
+interface Options extends Pick<TrackSubscribeOptions, 'subscriberPriority'> {
   readonly connection: MoqtConnection;
   readonly track: SeekRetrievalTrack;
   readonly location: { readonly groupId: bigint; readonly objectId: bigint };
@@ -310,6 +310,7 @@ export class SeekRoleRetrieval {
       if (!this.options.beforeSubscribe()) { refused(newest ? new Error('Live return declined by beforeSubscribe') : undefined); return; }
       if (!current()) { cancel(); return; }
       const bridge = new SeekLiveBridge(this.options.connection, {
+        ...(this.options.subscriberPriority === undefined ? {} : { subscriberPriority: this.options.subscriberPriority }),
         track, start, newest, validateStart: () => this.options.validateLocation?.(start),
         maxObjects: this.options.maxObjects, maxBytes: this.options.maxBytes, isCurrent: current, signal: abort.signal,
         admitHead: async () => {

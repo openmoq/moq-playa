@@ -17,6 +17,7 @@ const connections: MoqtConnection[] = [];
 afterEach(async () => { for (const c of connections.splice(0)) await c.close(); vi.useRealTimers(); });
 
 async function fixture(draft: 14 | 16 | 18 | 22, options: {
+  subscriberPriority?: bigint;
   observation?: NonNullable<ConstructorParameters<typeof SeekLiveBridge>[1]['liveObservation']>;
   early?: boolean; head?: { groupId: bigint; objectId: bigint } | null;
   admit?: ReturnType<typeof deferred<boolean>>; work?: ReturnType<typeof deferred<void>>;
@@ -47,6 +48,7 @@ async function fixture(draft: 14 | 16 | 18 | 22, options: {
   const generic: MoqtObject[] = [], datagrams: ObjectDatagram[] = [], livePayloads: number[][] = [];
   let subId = -1n, prefixStream = -1n;
   const bridge = new SeekLiveBridge(client, {
+    ...(options.subscriberPriority === undefined ? {} : { subscriberPriority: varint(options.subscriberPriority) }),
     track: { namespace: ['a/b', '雪'], name: 'v/one' }, start: { groupId: 3n, objectId: 1n },
     maxObjects: options.maxObjects ?? 20, maxBytes: 1024, isCurrent: () => current, signal: abort.signal,
     admitHead: async () => options.admit ? options.admit.promise : true,

@@ -147,6 +147,11 @@ function terminalKind(terminal: DataStreamReadTerminal): DataStreamTerminal {
 
 /** Options for connection.subscribeTrack(). */
 export interface TrackSubscribeOptions extends AuthorizationOptions, RequestOwnershipOptions, TerminalDeliveryOptions {
+  /**
+   * Scheduling preference from 0 to 255. Lower values are more urgent.
+   * Omit to send no preference. Delivery order is not guaranteed.
+   */
+  readonly subscriberPriority?: SubscribeOptions['subscriberPriority'];
   readonly groupOrder?: SubscribeOptions['groupOrder'];
   /** Subscription filter (LargestObject, NextGroupStart, AbsoluteStart, etc.). */
   readonly filter?: SubscribeOptions['subscriptionFilter'];
@@ -3381,6 +3386,7 @@ export class MoqtConnection {
     if (options?.filter) {
       subscribeOpts.subscriptionFilter = options.filter;
     }
+    if (options?.subscriberPriority !== undefined) subscribeOpts.subscriberPriority = options.subscriberPriority;
     if (options?.groupOrder !== undefined) subscribeOpts.groupOrder = options.groupOrder;
     if (options?.deliveryTimeout !== undefined) {
       subscribeOpts.deliveryTimeout = options.deliveryTimeout;

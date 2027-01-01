@@ -350,6 +350,37 @@ export function matrix(draft: Draft, format: Format) {
       expect(v.player.playbackPositionMs).toBe(paused);
     } finally { await v.close(); }
   });
+  it('keeps configured subscriber priorities on live media after a seek', async () => {
+    const t = stream(draft, format, 'both'), v = t.viewer({ subscriberPriority: 64, audioSubscriberPriority: 0 });
+    const priorities = () => v.held().filter(s => s.name === 'video' || s.name === 'audio')
+      .map(s => [s.name, s.priority]);
+    try {
+      await v.join(); await t.advance([v], 4);
+      expect(priorities()).toEqual([['audio', 0], ['video', 64]]);
+      await v.seek(1500); await t.advance([v], 12);
+      expect(v.events.filter(e => e.type === 'seeked')).toHaveLength(1);
+      expect(v.errors).toEqual([]);
+      expect(priorities()).toEqual([['audio', 0], ['video', 64]]);
+    } finally { await v.close(); }
+  });
+  it('returns to live when a custom connection ignores subscriber priority', async () => {
+    const t = stream(draft, format, 'audio'), v = t.viewer();
+    try {
+      await v.join(); await t.advance([v], 4);
+      const client = v.peers[0]!.client, subscribe = client.subscribeTrack.bind(client);
+      const priorities: unknown[] = [];
+      vi.spyOn(client, 'subscribeTrack').mockImplementation((ns, name, options) => {
+        const { subscriberPriority, ...rest } = options ?? {};
+        priorities.push(subscriberPriority);
+        return subscribe(ns, name, rest);
+      });
+      await v.seek(1500); await t.advance([v], 12);
+      expect(priorities).toEqual([126n]);
+      expect(v.held().find(s => s.name === 'audio')?.priority).toBe(128);
+      expect(v.player.state).toBe('playing');
+      expect(v.errors).toEqual([]);
+    } finally { await v.close(); }
+  });
   describe.each(['video', 'audio', 'both'] as const)(format + ' %s', shape => {
     for (const action of actions) {
       if ((shape === 'audio' && ['view', 'manual', 'up', 'auto', 'autoUp'].includes(action)) || (shape === 'video' && action === 'sound')) continue;
@@ -361,7 +392,7 @@ export function matrix(draft: Draft, format: Format) {
         for (const returned of [edge, continuation]) {
           if (action === 'idle' && shape !== 'video') {
             const audio = (trace: Frame[]) => trace[0]!.held.find(sub => sub.name === 'audio')!.priority;
-            expect([audio(fresh), audio(returned)]).toEqual([126, 128]);
+            expect([audio(fresh), audio(returned)]).toEqual([126, 126]);
           }
           if (action === 'move' && format === 'loc') {
             expect(returned.flatMap(frame => frame.errors)).toEqual([]);

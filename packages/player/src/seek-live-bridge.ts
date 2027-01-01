@@ -1,6 +1,6 @@
 import { failedConnections } from './connection-failure.js';
 import { MAX_VARINT, MAX_VI64, varint, type ControlMessage, type DataStreamHeader, type MoqtObject, type ObjectDatagram, type TrackPropertyValue } from '@openmoq/transport';
-import type { DataStreamTerminal, MoqtConnection, ObjectReceipt, ObjectReceiptObservation, TrackSubscription } from '@openmoq/webtransport';
+import type { DataStreamTerminal, MoqtConnection, ObjectReceipt, ObjectReceiptObservation, TrackSubscription, TrackSubscribeOptions } from '@openmoq/webtransport';
 import { SeekFetchRequests, type SeekFetchResponse } from './seek-fetch-requests.js';
 import { SeekLiveQueue } from './seek-live-queue.js';
 
@@ -29,7 +29,7 @@ function copyBoundary(boundary: Boundary): SeekLiveBoundary {
   return Object.freeze({ ...boundary, head: Object.freeze({ ...boundary.head }),
     prefixTrackProperties: copyProperties(boundary.prefixTrackProperties), liveTrackProperties: copyProperties(boundary.liveTrackProperties) });
 }
-interface Options {
+interface Options extends Pick<TrackSubscribeOptions, 'subscriberPriority'> {
   readonly track: { readonly namespace: readonly string[]; readonly name: string };
   readonly start: Location;
   /** Restart at the current group of the fresh subscription. */
@@ -227,6 +227,7 @@ export class SeekLiveBridge {
     // stream, so a relay dropping late data here would fail the seek.
     const sub = await this.connection.subscribeTrack(this.options.track.namespace.map(field => encoder.encode(field)),
       encoder.encode(this.options.track.name), {
+        ...(this.options.subscriberPriority === undefined ? {} : { subscriberPriority: this.options.subscriberPriority }),
         filter: { type: 'LargestObject' }, groupOrder: varint(1n),
         ...(this.connection.draftVersion === 22 ? { fill: { filter: this.options.newest
           ? { type: 'RelativeStart' as const, groups: 1n }

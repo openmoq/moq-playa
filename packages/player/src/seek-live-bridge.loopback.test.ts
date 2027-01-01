@@ -1,8 +1,22 @@
 import { describe, expect, it, vi } from 'vitest';
-import { MAX_VARINT, MAX_VI64, MessageParam, encodeSubgroupObject18, varint, type TrackProperties } from '@openmoq/transport';
+import { decodeFillParameters, MAX_VARINT, MAX_VI64, MessageParam, encodeSubgroupObject18, varint, type TrackProperties } from '@openmoq/transport';
 import { MoqtConnection } from '@openmoq/webtransport';
 import { SeekLiveBridge } from './seek-live-bridge.js';
 import { fixture, deferred, turn, connections } from '../test-support/seek-live-bridge.js';
+
+it.each([14, 16, 18, 22] as const)('draft %i carries live priority through a seek, including inherited fills', async draft => {
+  const p = await fixture(draft, { subscriberPriority: 126n });
+  try {
+    const message = p.requests[0]!.message;
+    if (message.type !== 'SUBSCRIBE') throw new Error('Expected SUBSCRIBE');
+    expect(message.parameters.get(MessageParam.SUBSCRIBER_PRIORITY)).toEqual([126n]);
+    if (draft === 22) {
+      const fill = message.parameters.get(0x23n)?.[0];
+      if (!(fill instanceof Uint8Array)) throw new Error('Expected fill parameters');
+      expect(decodeFillParameters(fill).subscriberPriority).toBeUndefined();
+    }
+  } finally { await p.close(); }
+});
 
 describe.each([18, 22] as const)('seek live boundary draft %i', draft => {
   it('uses the exact track tuple and an ascending next-object subscription with the version-specific prefix', async () => {
