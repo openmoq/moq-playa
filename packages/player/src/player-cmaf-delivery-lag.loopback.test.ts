@@ -14,7 +14,7 @@ const namespace = ['live', 'cmaf-trend'];
 const refs = { catalog: {namespace, name:'catalog'}, high: {namespace, name:'video-high'}, low: {namespace, name:'video-low'} };
 const scale = 90_000n, origin = 9_000_000n, step = 40_000;
 
-async function fixture(options: { startupPending?: boolean; bufferUs?: number; manual?: boolean; finite?: boolean; unknownTiming?: boolean; draft?:16|18|22; originTicks?:bigint } = {}) {
+async function fixture(options: { startupPending?: boolean; bufferUs?: number; hole?: () => 'audio' | 'video' | null; manual?: boolean; finite?: boolean; unknownTiming?: boolean; draft?:16|18|22; originTicks?:bigint } = {}) {
   const wire = audioPeer(options.draft ?? 18), errors: PlayerError[] = [], appends: Array<{name:string|undefined; dts:bigint}> = [];
   const published = new Map<string,{group:bigint;object:bigint}>();
   wire.server.setLargestLocationProvider(id => {
@@ -39,6 +39,7 @@ async function fixture(options: { startupPending?: boolean; bufferUs?: number; m
     onFirstFrame:null,onError:null,onStall:null,
   };
   if (options.startupPending !== undefined) source.isStartupPending = () => startupPending;
+  if (options.hole) source.getHoleAtPlayhead = options.hole;
   const catalog = new TextEncoder().encode(JSON.stringify({version:'1',
     initDataList:[{id:'header',type:'inline',data:Buffer.from(init).toString('base64')}],
     tracks:[{name:refs.high.name,bitrate:600_000},{name:refs.low.name,bitrate:150_000}].map(track=>({
@@ -337,6 +338,70 @@ describe('startup adaptation with a modeled media source', () => {
       expect(f.lowerRequests()).toHaveLength(1);
       await f.commitLower();
       await selected;
+      expect(f.errors).toEqual([]);
+    } finally { await f.destroy(); }
+  });
+});
+
+describe('MSE stall emergency downshift at a hole', () => {
+  type Hole = 'audio' | 'video' | null;
+  async function stalled(hole: () => Hole, landed = false) {
+    let current: () => Hole = () => null;
+    const f = await fixture({ bufferUs: 2_000_000, hole: () => current() });
+    await f.feed(40);
+    // As a landed switch leaves it, without the new rendition's own fixture.
+    if (landed) Reflect.set(f.player, 'switchLandedAtUs', (f.player as unknown as { clock: { now(): number } }).clock.now());
+    const stalls: number[] = [];
+    f.player.on('stall', event => stalls.push(event.durationMs));
+    current = hole;
+    const stall = async () => { f.source.onStall!(1000); await flush(128); };
+    await stall();
+    return { f, stalls, stall };
+  }
+
+  it('skips it, every time, when only audio has a hole', async () => {
+    const { f, stalls, stall } = await stalled(() => 'audio');
+    try {
+      await stall();
+      expect(f.lowerRequests()).toEqual([]);
+      expect(stalls).toEqual([1000, 1000]);
+      expect(f.errors).toEqual([]);
+    } finally { await f.destroy(); }
+  });
+
+  it('skips it once at the hole a quality switch just left', async () => {
+    const { f, stalls, stall } = await stalled(() => 'video', true);
+    try {
+      expect(f.lowerRequests()).toEqual([]);
+      expect(stalls).toEqual([1000]);
+      await stall();
+      expect(f.lowerRequests()).toHaveLength(1);
+    } finally { await f.destroy(); }
+  });
+
+  it('keeps it at a video hole long after the last switch', async () => {
+    const late = await fixture({ bufferUs: 2_000_000, hole: () => 'video' });
+    try {
+      await late.feed(40);
+      Reflect.set(late.player, 'switchLandedAtUs', (late.player as unknown as { clock: { now(): number } }).clock.now() - 10_000_001);
+      late.source.onStall!(1000); await flush(128);
+      expect(late.lowerRequests()).toHaveLength(1);
+    } finally { await late.destroy(); }
+  });
+
+  const readings: ReadonlyArray<readonly [string, () => Hole]> = [
+    ['a video hole no switch left, as a slow link leaves', () => 'video'],
+    ['media that has run out, or an unknown reading', () => null],
+    ['a throwing reading', () => { throw new Error('detached'); }],
+  ];
+  it.each(readings)('keeps it for %s', async (_name, reading) => {
+    const { f, stalls } = await stalled(reading);
+    try {
+      expect(f.lowerRequests()).toHaveLength(1);
+      expect(stalls).toEqual([1000]);
+      await f.commitLower();
+      // A landed switch is what the next stall can be excused for.
+      expect(Reflect.get(f.player, 'switchLandedAtUs')).not.toBeNull();
       expect(f.errors).toEqual([]);
     } finally { await f.destroy(); }
   });

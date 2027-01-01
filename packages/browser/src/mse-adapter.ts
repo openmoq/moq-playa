@@ -481,6 +481,15 @@ function fmtRanges(ranges: TimeRanges | undefined | null): string {
   }
 }
 
+/**
+ * Media past a hole (s) that tells it from starvation. Starved media stops at
+ * the end of its buffer; a switch's hole can have as little as about 0.6 s of
+ * the new rendition behind it.
+ */
+const HOLE_SUPPLIED_S = 0.5;
+/** A range starting, or a remainder ending, this close to the playhead (s) is at it. */
+const HOLE_TOLERANCE_S = 0.1;
+
 /** `buffer.buffered` without letting a transient accessor failure throw. */
 function safeBuffered(buffer: SourceBuffer): TimeRanges | null {
   try {
@@ -2380,6 +2389,35 @@ export class MseMediaSource implements MediaSourceLike {
     }
 
     return this.playTriggered ? 0 : null;
+  }
+
+  /**
+   * Which track's hole the playhead is at, or null. Audio: video runs on at the
+   * playhead and audio resumes later. Video: video resumes later. A track with
+   * too little media left is starved, not at a hole.
+   */
+  getHoleAtPlayhead(): 'audio' | 'video' | null {
+    try {
+      const at = this.video.currentTime, video = this.videoBuffer && safeBuffered(this.videoBuffer);
+      if (!video || !Number.isFinite(at)) return null;
+      const runs = (ranges: TimeRanges) => {
+        let here = 0, later = 0;
+        for (let i = 0; i < ranges.length; i++) {
+          const left = ranges.end(i) - Math.max(ranges.start(i), at);
+          if (left <= 0) continue;
+          if (ranges.start(i) <= at + HOLE_TOLERANCE_S) here = left; else later += left;
+        }
+        return { here, later };
+      };
+      const videoRuns = runs(video);
+      if (videoRuns.here >= HOLE_SUPPLIED_S) {
+        const audio = this.audioBuffer && safeBuffered(this.audioBuffer);
+        if (!audio) return null;
+        const audioRuns = runs(audio);
+        return audioRuns.here < HOLE_TOLERANCE_S && audioRuns.later >= HOLE_SUPPLIED_S ? 'audio' : null;
+      }
+      return videoRuns.here + videoRuns.later >= HOLE_SUPPLIED_S && videoRuns.later > 0 ? 'video' : null;
+    } catch { return null; /* detached element or ranges */ }
   }
 
   /**

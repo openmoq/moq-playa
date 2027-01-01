@@ -1415,6 +1415,42 @@ describe('MseMediaSource — autoplay startup seek', () => {
     });
 });
 
+// ─── getHoleAtPlayhead ───────────────────────────────────────────────
+
+describe('getHoleAtPlayhead', () => {
+    type Ranges = [number, number][];
+    async function at(ct: number, videoRanges: Ranges, audioRanges?: Ranges) {
+        const { adapter, video, vsb } = await makeReadyAdapter();
+        vsb.buffered = makeTimeRanges(videoRanges);
+        if (audioRanges) Reflect.set(adapter, 'audioBuffer', { buffered: makeTimeRanges(audioRanges) });
+        video.currentTime = ct;
+        return { adapter, vsb };
+    }
+
+    it('returns null without a video SourceBuffer', () => {
+        expect(new MseMediaSource(new MockVideoElement() as unknown as HTMLVideoElement).getHoleAtPlayhead()).toBeNull();
+    });
+
+    it.each<[string, number, Ranges, Ranges | undefined, 'audio' | 'video' | null]>([
+        ['a video hole with media beyond it', 3, [[0, 3], [3.5, 5]], [[0, 5]], 'video'],
+        ['a video hole without audio', 3, [[0, 3], [3.5, 5]], undefined, 'video'],
+        ['a video hole with too little beyond it', 3, [[0, 3], [3.5, 3.9]], [[0, 5]], null],
+        ['starved video', 3, [[0, 3]], [[0, 3]], null],
+        ['an audio hole under running video', 3, [[0, 5]], [[0, 3], [3.4, 5]], 'audio'],
+        ['starved audio under running video', 3, [[0, 5]], [[0, 3]], null],
+        ['both buffered', 3, [[0, 5]], [[0, 5]], null],
+        ['a hole both tracks share', 3, [[0, 3], [4, 6]], [[0, 3], [4, 6]], 'video'],
+    ])('%s', async (_name, ct, videoRanges, audioRanges, expected) => {
+        expect((await at(ct, videoRanges, audioRanges)).adapter.getHoleAtPlayhead()).toBe(expected);
+    });
+
+    it('returns null when the ranges cannot be read', async () => {
+        const { adapter, vsb } = await at(3, [[0, 3], [4, 6]]);
+        Object.defineProperty(vsb, 'buffered', { get() { throw new Error('removed'); } });
+        expect(adapter.getHoleAtPlayhead()).toBeNull();
+    });
+});
+
 // ─── getBufferAheadUs ────────────────────────────────────────────────
 
 describe('getBufferAheadUs', () => {

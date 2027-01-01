@@ -694,6 +694,13 @@ export interface MediaSourceLike extends VideoPlayoutCounters {
    */
   getBufferAheadUs?(): number | null;
 
+  /**
+   * The track whose hole the playhead is at, with that track's media buffered
+   * beyond it and, for an audio hole, video running on. Null when media has run
+   * out or this is unknown.
+   */
+  getHoleAtPlayhead?(): 'audio' | 'video' | null;
+
   /** Set the shared media-element A/V rate, preserving pitch. Optional: outputs
    * require this capability and getBufferAheadUs to catch up. Called only when
    * maxCatchUpRate > 1; the player restores 1 on retirement. */

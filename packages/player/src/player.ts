@@ -1364,6 +1364,10 @@ export class MoqtPlayer {
   private readonly pendingObjectsByAlias = new Map<bigint, { streamId: bigint; obj: MoqtObject; sourceDraft: DraftVersion | undefined; sourceConnection: MoqtConnection; locmafResetOrdinal?: number; locmafResetBeforeOrdinal?: number; owners?: bigint[] }[]>();
   /** Reset order shared by the bounded parked records; no separate reset queue. */
   private pendingResetOrdinal = 0;
+  /** How long after a video switch lands a stall at a video hole is taken for the switch's own. */
+  private static readonly SWITCH_HOLE_STALL_US = 10_000_000;
+  /** When the last video switch landed, until a stall at its hole has been excused. */
+  private switchLandedAtUs: number | null = null;
   private static readonly MAX_PENDING_PER_ALIAS = 256;
   private static readonly MAX_PENDING_ALIASES = 1024;
 
@@ -14884,6 +14888,19 @@ export class MoqtPlayer {
         if (this.mediaSource?.isStartupPending?.()) return;
         if (this.pendingVideoSwitch || this.switchInProgress || this.mediaSelection || this.seekIsPreparing()) return;
 
+        // A lower rung cannot fill an audio hole, nor the hole a switch left
+        // just now, and its own landing would add a second freeze. Any other
+        // video hole can be media a slow link lost, so it still steps down.
+        let hole: 'audio' | 'video' | null = null;
+        try { hole = this.mediaSource?.getHoleAtPlayhead?.() ?? null; } catch { /* unknown: keep the downshift */ }
+        const landedAtUs = this.switchLandedAtUs;
+        const ofSwitch = hole === 'video' && landedAtUs !== null && this.clock.now() - landedAtUs <= MoqtPlayer.SWITCH_HOLE_STALL_US;
+        if (ofSwitch) this.switchLandedAtUs = null; // Once: a second stall is not the switch's.
+        if (hole === 'audio' || ofSwitch) {
+          this.log.info('MSE stall %dms at %s hole; no emergency downshift', durationMs, hole === 'audio' ? 'an audio' : "the last switch's");
+          return;
+        }
+
         // Emergency downshift: non-mutating peek, deferred commit.
         if (this.qualityController && this.bufferAbrController) {
           const newTrack = this.qualityController.peekLowerVideoQuality(true);
@@ -19077,6 +19094,7 @@ export class MoqtPlayer {
 
   private commitVideoQuality(newTrack: CatalogTrack | undefined, fromBitrate: number | undefined, reason: string): void {
     if (newTrack) {
+      this.switchLandedAtUs = this.clock.now();
       this._stats.recordCommittedQualitySwitch(defined({
         codec: newTrack.codec,
         bitrate: newTrack.bitrate,
