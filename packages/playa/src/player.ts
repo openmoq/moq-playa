@@ -1334,6 +1334,10 @@ export class Player {
       this.emitter.emit('durationchange', { duration: e.durationMs });
     });
 
+    this.engine.on('event_timeline_object', ({ type: _type, ...event }) => {
+      if (!this.presentationRetired) this.emitter.emitReported('eventtimeline', event);
+    });
+
     this.engine.on('seeking', (e) => {
       if (this.presentationRetired) return;
       this.sampleClock(); this.clockAt = null;

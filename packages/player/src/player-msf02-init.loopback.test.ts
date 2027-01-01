@@ -69,7 +69,9 @@ it.each(['example.event', 'org.ietf.moq.cmsf.sap'])('delivers uppercase MSF-02 r
     const player = new MoqtPlayer({ url: 'https://relay.example/moq', namespace: ['live'], draftVersion: 23,
         catalog, disableAudio: true, autoQuality: false,
         createConnection: () => client, createTransport: async () => { serving = server.connect(b); return a; } });
-    const events = vi.fn(), sap = vi.fn();
+    const events = vi.fn(), sap = vi.fn(), located = vi.fn();
+    player.on('event_timeline_object', () => { throw new Error('listener'); }); player.on('event_timeline_object', located);
+    const reported = vi.fn(); vi.stubGlobal('reportError', reported);
     player.on('event_timeline', events); player.on('sap_event', sap);
     try {
         await player.load(); await flush(128);
@@ -80,9 +82,20 @@ it.each(['example.event', 'org.ietf.moq.cmsf.sap'])('delivers uppercase MSF-02 r
         const stream = await server.openSubgroup(78n, 0n, 0n, { publisherPriority: 128 });
         await server.sendObject(stream, 0n, new TextEncoder().encode(JSON.stringify(payload)));
         await server.closeSubgroup(stream); await flush(128);
-        if (eventType === 'example.event') expect(events.mock.calls[0]?.[0]).toMatchObject({ eventType, records: [{ index: { t: 123 }, data: null }] });
-        else expect(sap.mock.calls[0]?.[0].entries).toEqual([{ location: [3, 0], sapType: 1, earliestPresentationTimeMs: 25 }]);
-    } finally { await player.destroy(); await server.close(); await serving; }
+        const location = { trackName: 'events', namespace: ['live'], groupId: 0n, objectId: 0n };
+        if (eventType === 'example.event') {
+            const received = { eventType, records: [{ index: { t: 123 }, data: null }] };
+            expect(events.mock.calls[0]?.[0]).toMatchObject(received);
+            // Existing events stay serializable: no bigint in them.
+            expect(JSON.parse(JSON.stringify(events.mock.calls[0]?.[0]))).toMatchObject({ trackName: 'events', ...received });
+            expect(located.mock.calls[0]?.[0]).toMatchObject({ ...received, ...location });
+            expect(reported).toHaveBeenCalledOnce();
+        } else {
+            expect(sap.mock.calls[0]?.[0].entries).toEqual([{ location: [3, 0], sapType: 1, earliestPresentationTimeMs: 25 }]);
+            expect(() => JSON.stringify(sap.mock.calls[0]?.[0])).not.toThrow();
+            expect(located).not.toHaveBeenCalled();
+        }
+    } finally { vi.unstubAllGlobals(); await player.destroy(); await server.close(); await serving; }
 });
 
 it('a configured delivery timeout keeps the LargestObject default on an event timeline track', async () => {
