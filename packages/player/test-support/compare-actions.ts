@@ -240,6 +240,85 @@ export function matrix(draft: Draft, format: Format) {
     for (const key of ['VideoDecoder', 'AudioDecoder', 'MediaSource']) vi.stubGlobal(key, class {});
   });
   afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); });
+  if (format === 'loc') it.each(['goaway', 'manual', 'repackage'])('moves unpinned LOC playback after seeking (%s)', async mode => {
+    const t = stream(draft, format, 'both');
+    const timeline = t.catalog.tracks.pop()!;
+    if (!('depends' in timeline)) throw new Error('Missing timeline');
+    t.catalog.tracks.push({ ...timeline, depends: ['video', 'low'] },
+      { ...timeline, name: 'timeline-audio', depends: ['audio', 'audio2'] });
+    const v = t.viewer({ pinned: false, measureSkew: true });
+    try {
+      await v.join(); await t.advance([v], 4);
+      await v.seek(1500); await t.advance([v], 4);
+      expect(v.events.some(e => e.type === 'seeked'), v.errors.join(' ')).toBe(true);
+      const { video, audio } = v.player.selection;
+      expect(video).toBeTruthy(); expect(audio).toBeTruthy();
+      if (mode === 'repackage') {
+        for (const track of t.catalog.tracks) if ('role' in track) track.packaging = 'cmaf';
+      }
+      v.events.length = 0;
+      const result = mode === 'manual' ? v.migrate().catch(String) :
+        v.peers[0]!.server.sendGoaway({ newSessionUri: 'https://new.example/moq',
+          ...(draft === 18 ? { requestId: 1000n, timeout: 0n } : {}) });
+      await t.advance([v], 6);
+      expect(await result).toBeUndefined();
+      if (mode === 'repackage') {
+        expect(v.errors.join(' ')).toContain('packaging changes');
+        expect(v.peers[0]!.active().length).toBeGreaterThan(0);
+      } else {
+        expect(v.errors).toEqual([]);
+        expect(v.events.filter(e => e.type === 'session_migrated')).toHaveLength(1);
+        expect(v.player.selection).toMatchObject({ video, audio });
+        expect(v.player.stats.avSkewMs).not.toBeNull();
+        const moved = v.events.findIndex(e => e.type === 'session_migrated');
+        expect(v.events.slice(moved + 1).some(e => e.type === 'sync_skew')).toBe(true);
+      }
+      expect(v.player.state).toBe('playing');
+    } finally { await v.close(); }
+  });
+  it.each(['land', 'refusal', 'close', 'history', 'history-close'] as const)('follows a relay move after seek settlement (%s)', async outcome => {
+    const t = stream(draft, format, 'video'), v = t.viewer();
+    try {
+      await v.join();
+      await t.advance([v], outcome === 'refusal' ? 74 : 4);
+      const old = v.peers[0]!;
+      if (outcome.startsWith('history')) {
+        await v.seek(5000);
+        await t.advance([v], 2);
+        expect(v.events.some(e => e.type === 'seeked')).toBe(true);
+        expect(v.player.playbackPositionMs).toBeLessThan(t.edge() - 3000);
+      } else {
+        // Leave the FETCH unanswered until the control stream has drained.
+        await v.player.seek(v.player.duration! - (outcome === 'refusal' ? 35000 : 1500));
+      }
+      await old.server.sendGoaway({ newSessionUri: 'https://new.example/moq',
+        ...(draft === 18 ? { requestId: 1000n, timeout: 0n } : {}) });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(v.events.some(e => e.type === 'session_goaway')).toBe(true);
+      if (!outcome.startsWith('history')) {
+        expect(v.peers).toHaveLength(1);
+        expect(v.events.some(e => e.type === 'seeked')).toBe(false);
+      }
+      if (outcome === 'close' || outcome === 'history-close') {
+        old.pending.length = 0;
+        old.a.close({ closeCode: 0, reason: 'disconnected' });
+      }
+      await t.advance([v], 8);
+      if (outcome === 'land') expect(v.events.filter(e => e.type === 'seeked')).toHaveLength(1);
+      if (outcome === 'refusal') expect(v.errors.join(' ')).toMatch(/seek media preparation failed/i);
+      expect(v.events.filter(e => e.type === 'session_migrated')).toHaveLength(1);
+      expect(v.player.state).toBe('playing');
+      expect(v.errors.join(' ')).not.toMatch(/fatal|Cannot migrate/);
+      if (outcome.startsWith('history')) {
+        if (format === 'loc') {
+          expect(v.player.playbackPositionMs).toBeGreaterThan(t.edge() - 2000);
+        } else {
+          expect(v.player.playbackPositionMs).toBeLessThan(t.edge() - 3000);
+          expect(v.output.samples.at(-1)).toBe('video ' + t.edge() / 500);
+        }
+      }
+    } finally { await v.close(); }
+  });
   if (format === 'loc') it.each([
     { code: 0x11n, interval: 0n }, { code: 3n, interval: 0n }, { code: 9n, interval: 5000n },
     { code: 0x11n, interval: 5000n }, { code: 0x10n, interval: 1n },
@@ -285,8 +364,10 @@ export function matrix(draft: Draft, format: Format) {
             expect([audio(fresh), audio(returned)]).toEqual([126, 128]);
           }
           if (action === 'move' && format === 'loc') {
-            expect([fresh.at(-1)!.state[0], returned.at(-1)!.state[0]]).toEqual(['playing', 'error']);
-            expect(returned.flatMap(frame => frame.errors).join(' ')).toMatch(/Cannot migrate.*busy/);
+            expect(returned.flatMap(frame => frame.errors)).toEqual([]);
+            expect(returned.flatMap(frame => frame.events).filter(event => event.type === 'session_migrated')).toHaveLength(1);
+            expect(returned.at(-1)!.state[0]).toBe('playing');
+            expect(returned.slice(-4).map(frame => frame.media)).toEqual(fresh.slice(-4).map(frame => frame.media));
           }
           if (action === 'expired' && format === 'loc') {
             expect(returned.flatMap(frame => frame.errors)).toEqual([expect.stringMatching(/^degraded 4864 .*history unavailable/)]);

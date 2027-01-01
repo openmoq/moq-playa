@@ -897,7 +897,11 @@ export class Player {
         createAudioOutput: () => {
           this.webAudioRequired = true;
           if (this.options.audioActivation === 'gesture') {
-            // Deferred: drops audio until prepareAudio()/unmute() from user gesture
+            // Retiring a seek replaces the deferred sink, but the gesture
+            // already unlocked the context for this player.
+            if (!this.deferredAudio.isActive && this.audioCtx && this.audioCtx.state !== 'closed') {
+              this.deferredAudio.activate(new WebAudioOutput(this.audioCtx, this.volumeCtrl?.destinationNode, 0, this.audioClock));
+            }
             return this.deferredAudio;
           }
           // Eager: create AudioContext immediately (backward compat)

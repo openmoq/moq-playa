@@ -24,9 +24,9 @@ const now = () => Math.round(performance.now() * 1000);
 const json = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
 const decode = (value: Uint8Array) => new TextDecoder().decode(value);
 const isAudio = (name: string) => name.startsWith('audio');
-const media = (name: string) => name !== 'catalog' && name !== 'timeline';
+const media = (name: string) => name !== 'catalog' && !name.startsWith('timeline');
 
-function outputs(video: boolean, audio: boolean, element: HTMLVideoElement) {
+function outputs(video: boolean, audio: boolean, element: HTMLVideoElement, measureSkew: boolean) {
   const samples: string[] = [], rates: number[] = [];
   const audioSinks = new Set<AudioOutputLike>();
   const renderers = new Set<CanvasRenderer>();
@@ -53,12 +53,15 @@ function outputs(video: boolean, audio: boolean, element: HTMLVideoElement) {
   }
   function createAudioOutput(): AudioOutputLike {
     const listeners = new Set<AudioScheduleObserver>();
-    let speed = 1;
+    let speed = 1, playhead: number | null = null;
     const queue: { at: number; epoch: object; sourceTimestampUs: bigint }[] = [];
     const sink: AudioOutputLike = { supportsOutputTiming: true, get currentPlayoutTimeUs() { return now(); },
+      ...(measureSkew ? { playheadCaptureUs: () => playhead } : {}),
       observeSchedules(fn) { listeners.add(fn); return () => { listeners.delete(fn); }; },
       schedule(data, at, token, timing) {
-        samples.push('pcm ' + (data as { timestamp: number }).timestamp);
+        // Model immediate playout for skew observations.
+        playhead = (data as { timestamp: number }).timestamp;
+        samples.push('pcm ' + playhead);
         if (timing) queue.push({ at: now() + (at - now()) / speed, epoch: timing.context.epoch, sourceTimestampUs: timing.context.sourceTimestampUs });
         if (token) for (const fn of listeners) fn({ state: 'scheduled', token, reason: null });
       },
@@ -201,7 +204,7 @@ export function stream(draft: Draft, format: Format, shape: Shape, initial = 'vi
   const groupOf = (i: number) => BigInt(Math.floor(i / 2));
   function object(name: string, group: number) {
     if (name === 'catalog') return { payload: json(catalog) };
-    if (name === 'timeline') return { payload: json(Array.from({ length: group - 1 }, (_, i) => [(i+2)*step, [Math.floor((i+2)/2), i%2], 0])) };
+    if (name.startsWith('timeline')) return { payload: json(Array.from({ length: group - 1 }, (_, i) => [(i+2)*step, [Math.floor((i+2)/2), i%2], 0])) };
     const timestamp = BigInt(group * step), sound = isAudio(name);
     const size = ample && !sound ? 64000 : 4;
     if (cmaf) {
@@ -218,9 +221,9 @@ export function stream(draft: Draft, format: Format, shape: Shape, initial = 'vi
     payload.set([0x65, 0x88], 4);
     return { payload: sound ? Uint8Array.of(0xf8, 0xff, 0xfe) : payload, extensions };
   }
-  function viewer() {
+  function viewer({ pinned = true, measureSkew = false } = {}) {
     const element = { currentTime: 0, playbackRate: 1 } as HTMLVideoElement;
-    const output = outputs(video, audio, element);
+    const output = outputs(video, audio, element, measureSkew);
     const errors: string[] = [], wire: unknown[][] = [], events: { type: string }[] = [];
     function peer() {
       const { a, b } = createLoopback();
@@ -309,8 +312,9 @@ export function stream(draft: Draft, format: Format, shape: Shape, initial = 'vi
     const config: MoqtPlayerConfig = { ...output.factories, url: 'https://old.example/moq', namespace: 'live',
       draftVersion: draft, catalogBootstrap: 'subscribe', disableVideo: !video, disableAudio: !audio,
       clock: { now }, maxCatchUpRate: 1.05, targetLatencyMs: 500, cmafBootstrapTimeoutMs: 0,
-      autoQuality: false, logLevel: 'none', selection: { renderGroup: 1, ...(video ? { videoTrack: { name: initial } } : {}),
-        ...(audio ? { audioTrack: { name: 'audio' } } : {}) },
+      autoQuality: false, logLevel: 'none',
+      ...(pinned ? { selection: { renderGroup: 1, ...(video ? { videoTrack: { name: initial } } : {}),
+        ...(audio ? { audioTrack: { name: 'audio' } } : {}) } } : {}),
       createConnection() { const p = peer(); peers.push(p); return p.client; },
       createTransport: async () => peers.at(-1)!.start() };
     const facade = new Player(null, { url: config.url, namespace: 'live', autoQuality: false, audioActivation: 'gesture',
@@ -343,12 +347,12 @@ export function stream(draft: Draft, format: Format, shape: Shape, initial = 'vi
     }
     async function publish() {
       for (const p of peers) for (const [id, sub] of p.active()) {
-        if (sub.name === 'timeline' && head % 2 === 0) continue;
+        if (sub.name.startsWith('timeline') && head % 2 === 0) continue;
         if (sub.name !== 'catalog' && p.server.session.getIncomingSubscription(id)?.forwardState === 1) await p.send(sub.alias, sub.name);
       }
       await drain();
     }
-    return { player, facade, element, peers, output, errors, events, wire, publish, drain,
+    return { player, facade, migrate: () => player.migrate(config.createConnection!()), element, peers, output, errors, events, wire, publish, drain,
       held: () => peers.flatMap(p => p.active().map(([id, s]) => {
         const sub = p.server.session.getIncomingSubscription(id)!;
         return { name: s.name, priority: Number(sub.currentPriority ?? s.params.get(MessageParam.SUBSCRIBER_PRIORITY)?.[0] ?? 128),

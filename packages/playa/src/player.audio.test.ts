@@ -386,6 +386,17 @@ describe('Player fresh frame output ownership', () => {
     expect((output.audioOutput as DeferredAudioOutput).isActive).toBe(true);
     retire(output); await player.destroy();
   });
+  it('reuses gesture activation when live audio replaces a retired seek output', async () => {
+    const player = createPlayer();
+    await player.prepareAudio();
+    const output = acquire();
+    output.onAdopt?.({ playing: true });
+    retire(output);
+    const live = capturedAudioOutputFactory!() as DeferredAudioOutput;
+    expect(live.isActive).toBe(true);
+    live.destroy();
+    await player.destroy();
+  });
   it('does not let retiring a displaced graph clear its adopted successor', async () => {
     const player = createPlayer(), first = acquire(), next = acquire();
     first.onAdopt?.({ playing: false }); next.onAdopt?.({ playing: false }); retire(first);

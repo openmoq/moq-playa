@@ -4617,7 +4617,7 @@ export class MoqtPlayer {
     if (!this.connection || !this.subscriptionManager) {
       this.pendingVideoSwitch = null;
       this.switchInProgress = false;
-      this.videoSwitchSettled();
+      this.schedulePendingGoaway();
       this.discardLocStaging('decoder reset');
       this.discardCmafStaging('decoder reset');
       return;
@@ -4865,7 +4865,7 @@ export class MoqtPlayer {
       } else if (this.pendingVideoSwitch === sw) {
         this.pendingVideoSwitch = null;
         this.switchInProgress = false;
-        this.videoSwitchSettled();
+        this.schedulePendingGoaway();
         this.discardLocStaging('decoder reset');
         this.discardCmafStaging('decoder reset');
       }
@@ -4947,7 +4947,7 @@ export class MoqtPlayer {
     }
     this.pendingVideoSwitch = null;
     this.switchInProgress = false;
-    this.videoSwitchSettled();
+    this.schedulePendingGoaway();
     this.lastAbrDownshiftCommitUs = sw.abrAction === 'downshift' ? this.clock.now() : Number.NEGATIVE_INFINITY;
 
     // Switch is now committed — commit controllers, record stat, fire event.
@@ -4996,7 +4996,7 @@ export class MoqtPlayer {
     if (this.pendingVideoSwitch !== sw) return false;
     this.pendingVideoSwitch = null;
     this.switchInProgress = false;
-    this.videoSwitchSettled();
+    this.schedulePendingGoaway();
     if (this.switchStagingTimeout !== null) {
       clearTimeout(this.switchStagingTimeout);
       this.switchStagingTimeout = null;
@@ -6617,7 +6617,7 @@ export class MoqtPlayer {
     if (this._destroyed) throw new Error('Cannot migrate: player is destroyed');
     if (this.isTerminalState()) throw new Error('Cannot migrate: playback has terminated');
     if (this.currentMigration) throw new Error('Cannot migrate: a migration is already in progress');
-    if (this.mediaSelection || this.pendingVideoSwitch || this.switchInProgress || this.seekIsPreparing()) {
+    if (this.mediaSelection || this.pendingVideoSwitch || this.switchInProgress || this.seekBlocksGoaway()) {
       throw new Error('Cannot migrate: media selection is busy');
     }
     // A previous attempt's `changeType` has not settled, so the media source
@@ -6973,6 +6973,10 @@ export class MoqtPlayer {
       if (sub.mediaType === 'video' && activeVideoTrack === null) activeVideoTrack = identity;
       if (sub.mediaType === 'audio' && activeAudioTrack === null) activeAudioTrack = identity;
     }
+    if (this.seekOwnsPlayback()) {
+      activeVideoTrack ??= this._selection.video;
+      activeAudioTrack ??= this._selection.audio;
+    }
     const establishedVideo = activeVideoTrack !== null;
     const configured = this.selectionIntent();
     activeVideoTrack ??= configured?.videoTrack ?? null;
@@ -6981,19 +6985,16 @@ export class MoqtPlayer {
     // catalog no longer carries the active track, selection must fail rather
     // than quietly switch the viewer to another angle. The live catalog is the
     // authority for which altGroup the active track belongs to.
-    const activeVideo = activeVideoTrack !== null
-      ? this._catalogState?.tracks.find(t => t.role === 'video'
-        && t.name === activeVideoTrack!.name
-        && sameNamespaceFields(trackNamespaceFields(t, this.config.namespace),
-          activeVideoTrack!.namespaceFields))
-      : undefined;
+    const activeVideo = activeVideoTrack
+      ? this.catalogTrackFor(activeVideoTrack.name, activeVideoTrack.namespaceFields, 'video') : undefined;
+    const activeAudio = activeAudioTrack
+      ? this.catalogTrackFor(activeAudioTrack.name, activeAudioTrack.namespaceFields, 'audio') : undefined;
     // `null` and `undefined` are DIFFERENT intents: null means the established
     // view is ungrouped, undefined means there is no established view at all.
     // Collapsing them would let an ungrouped active view be replaced by some
     // grouped view once its own track disappears.
     const altGroup = activeVideo ? activeVideo.altGroup ?? null
       : this.config.videoAltGroup ?? this.config.selection?.videoAltGroup;
-    const activeAudio = this.subscribedTrack('audio');
     const alternates = (track: CatalogTrack | undefined): readonly TrackIdentity[] => {
       if (track === undefined) return [];
       return (this._catalogState?.tracks.filter(other => other.role === track.role
@@ -7003,6 +7004,11 @@ export class MoqtPlayer {
     };
     const activeScope = activeVideo ?? activeAudio;
     const audioLanguages = this.effectiveAudioLanguages();
+    // currentIndex is local to the codec family, not the full ladder.
+    const manualLevel = this.qualityController && !this.qualityController.isAutoQuality && activeVideoTrack
+      ? this.qualityController.allAlternatives.findIndex(t =>
+        this.initKey(t) === identityKey(activeVideoTrack.namespaceFields, activeVideoTrack.name))
+      : -1;
     return {
       // The LIVE mode, not the configured one: selectVideoTrack() and
       // unlockAuto() change auto quality at runtime.
@@ -7011,12 +7017,7 @@ export class MoqtPlayer {
       ...(this.config.capLevelToResolution !== undefined
         ? { capLevelToResolution: this.config.capLevelToResolution } : {}),
       qualitySwitchCooldownMs: this.config.qualitySwitchCooldownMs ?? 0,
-      // Indexes allAlternatives: currentIndex is local to the codec family's
-      // ladder, so it does not identify a level across catalogs.
-      manualLevel: this.qualityController && !this.qualityController.isAutoQuality
-        ? this.qualityController.allAlternatives.findIndex(t => activeVideoTrack !== null
-          && this.initKey(t) === identityKey(activeVideoTrack.namespaceFields, activeVideoTrack.name))
-        : null,
+      manualLevel: manualLevel >= 0 ? manualLevel : null,
       catalogNamespace: this.config.namespace,
       // The scope this presentation belongs to: configured, else the one the
       // established video was declared in.
@@ -8605,6 +8606,10 @@ export class MoqtPlayer {
    */
   private unadoptableTransition(track: CatalogTrack, mediaType: 'video' | 'audio', running = this.subscribedTrack(mediaType)): string | null {
     if (!this.pipelinesCreated) return null; // nothing configured yet
+    if (!running && this.seekOwnsPlayback()) {
+      const selected = this._selection[mediaType];
+      if (selected) running = this.catalogTrackFor(selected.name, selected.namespaceFields, mediaType);
+    }
     if (running === undefined) return null; // nothing to compare against
     if (mediaTrackPackaging(running.packaging) !== mediaTrackPackaging(track.packaging)) {
       return `packaging changes from "${running.packaging ?? ''}" to "${track.packaging ?? ''}"`;
@@ -9045,6 +9050,25 @@ export class MoqtPlayer {
       // second `catalog_received` — the session changed, the broadcast did not.
       const replaced = prep.state ? this.invalidateLocmafDeclarations(prep.state, prep) : new Set<string>();
       if (prep.state !== null) this._catalogState = prep.state;
+      if (this.activeLocSeek?.connection === retiring) {
+        this.retireLocSeek(this.activeLocSeek);
+        if (this._destroyed || this.connection !== newConnection || this.isTerminalState()) {
+          txn.terminated = true;
+          return;
+        }
+      }
+      // The old session may already have closed and retired the frame graph.
+      // Hold its last position until adoption. MSE keeps its buffered output.
+      if (!this.mediaSource && this.seekPosition) {
+        this.seekPosition.retire();
+        if (!this.commandDispatcher) {
+          this.pipelinesCreated = false;
+          this.mappedClockOwner = null;
+          this.videoTimingMapped = this.audioTimingMapped = false;
+          this.videoPresentationOffsetUs = this.audioPresentationOffsetUs = 0n;
+          this.videoTimingSource = this.audioTimingSource = undefined;
+        }
+      }
       const seek = this.activeMseSeek;
       if (seek && (seek.connection === retiring || [...seek.tracks.values()].some(track => replaced.has(track.sourceKey)))) {
         this.retireMseSeek(seek);
@@ -9411,7 +9435,7 @@ export class MoqtPlayer {
   /** Media state a handover cannot start under: it would capture a selection about to change. */
   private handoverBlocked(): boolean {
     return this.currentMigration !== null || this.mediaSelection !== null || this.pendingRetypes.size > 0
-      || this.pendingVideoSwitch !== null || this.switchInProgress;
+      || this.pendingVideoSwitch !== null || this.switchInProgress || this.seekBlocksGoaway();
   }
 
   /**
@@ -9430,8 +9454,8 @@ export class MoqtPlayer {
     });
   }
 
-  /** A video switch released its slot; act on a GOAWAY it deferred once its settlement finishes. */
-  private videoSwitchSettled(): void {
+  /** Recheck all guards after synchronous settlement, including any superseding seek. */
+  private schedulePendingGoaway(): void {
     if (this.pendingGoaway !== null) queueMicrotask(() => this.processPendingGoaway());
   }
 
@@ -17472,7 +17496,7 @@ export class MoqtPlayer {
       sw.phase = status; sw.settle();
       if (this.switchStagingTimeout !== null) { clearTimeout(this.switchStagingTimeout); this.switchStagingTimeout = null; }
       this.pendingVideoSwitch = null; this.switchInProgress = false;
-      this.videoSwitchSettled();
+      this.schedulePendingGoaway();
     };
     const suspendPublished = () => {
       if (!published || !promoted() || !baseCurrent() || this.pendingVideoSwitch !== sw) return;
@@ -18137,10 +18161,22 @@ export class MoqtPlayer {
       ? { ...context.timeline, entries: state.entries, isLive: state.isLive, trackDuration: state.trackDuration } : null;
   }
 
-  /** Native positioning must settle before another operation changes its selected outputs. */
+  // Seek retrievals own their subscriptions outside activeSubscriptions.
+  // A closed session can leave just the last position until adoption.
+  private seekOwnsPlayback(): boolean {
+    return !!(this.activeLocSeek || this.activeMseSeek || this.ownedSeekOutput)
+      || this.seekPosition !== null && this.seekPosition.read(false) !== null;
+  }
+
+  // A landed frame seek still owns selection. Only a session move can
+  // replace that graph with ordinary live pipelines at adoption.
   private seekIsPreparing(): boolean {
+    return this.activeLocSeek !== null || this.seekBlocksGoaway();
+  }
+
+  private seekBlocksGoaway(): boolean {
     return this.preparingMseSeek !== null || this.activeMseSeek !== null && !this.activeMseSeek.positioned
-      || this.preparingLocSeek !== null || this.activeLocSeek !== null;
+      || this.preparingLocSeek !== null || this.activeLocSeek !== null && !this.activeLocSeek.positioned;
   }
 
 
@@ -18177,6 +18213,7 @@ export class MoqtPlayer {
     if (this.pendingFailedSeekReturn?.attempt === attempt) this.pendingFailedSeekReturn = null;
     if (this.preparingMseSeek === attempt) this.preparingMseSeek = null;
     if (this.activeMseSeek === attempt) this.activeMseSeek = null;
+    this.schedulePendingGoaway();
     const failures: unknown[] = [];
     const retire = (run: () => void) => { try { run(); } catch (error) { failures.push(error); } };
     for (const owner of [...attempt.retrievals.values(), ...attempt.preparingRetrievals]) retire(() => owner.cancel());
@@ -18326,6 +18363,7 @@ export class MoqtPlayer {
     attempt.initialDispatcher = null;
     if (this.preparingLocSeek === attempt) this.preparingLocSeek = null;
     if (this.activeLocSeek === attempt) this.activeLocSeek = null;
+    this.schedulePendingGoaway();
     if (attempt.output && this.commandDispatcher === attempt.output.pipelines.commandDispatcher) {
       this.commandDispatcher = null; this.statsRenderer = null; this.videoPipeline = null; this.audioPipeline = null;
       this.audioOutput = null;
@@ -18586,6 +18624,7 @@ export class MoqtPlayer {
         if (!live() || this.activeLocSeek !== attempt || !this.seekPosition?.owns(epoch)) return;
         if (!this.seekPosition.activate(epoch, () => playback.readPositionMs())) return;
         attempt.positioned = true;
+        this.schedulePendingGoaway();
         if (quality && quality.settle()) {
           quality.preparation = null;
           this.emitQualityEvent('quality_switched', { type: 'quality_switched',
@@ -18973,6 +19012,7 @@ export class MoqtPlayer {
         if (!this.seekPosition.activate(epoch, this.seekPositionReader(resource))) return;
         if (!live()) return;
         attempt.positioned = true;
+        this.schedulePendingGoaway();
         this._stats.recordSeek('landed', epoch);
         this.emitter.emit('seeked', { type: 'seeked', actualTimeMs: sample.currentTime * 1000, ...target });
         this.finishMseSeekInput(attempt);
