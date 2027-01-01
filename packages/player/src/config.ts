@@ -382,6 +382,14 @@ export interface LatencyConfig {
   readonly maxCatchUpRate?: number;
 
   /**
+   * In live MSE playback, cross the buffered hole a video switch leaves as soon
+   * as the new rendition can play on, instead of waiting for the periodic
+   * stall checks. A playhead short of the new video skips to it; one already
+   * past the hole seeks in place. Default: false.
+   */
+  readonly switchHoleSeek?: boolean;
+
+  /**
    * Excess-buffer threshold in ms before catch-up activates. Default: 500.
    * Uses the least buffer ahead over 2 seconds, less catalog buffers min/target (500 ms if absent).
    */

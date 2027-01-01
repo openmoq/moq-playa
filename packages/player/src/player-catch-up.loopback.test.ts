@@ -180,3 +180,15 @@ it.each([undefined, { target: 1250 }, { min: 1500, target: 1250 }])('shares the 
     } finally { await f.destroy(); }
   }
 });
+
+it.each([[true, true, true], [true, false, false], [undefined, true, false]] as const)('switchHoleSeek %j with live %j enables the seek past a switch hole: %j', async (option, live, expected) => {
+  const seen: boolean[] = [];
+  const output = { getBufferAheadUs: () => null, setSwitchHoleSeek: (enabled: boolean) => { seen.push(enabled); } };
+  const f = await fixture(18, live, locations, { startPaused: false, rateOutput: output,
+    playerConfig: option === undefined ? {} : { switchHoleSeek: option } });
+  try {
+    const stream = await f.server.openSubgroup(200n, 3n, 0n, { publisherPriority: 128 });
+    await f.server.sendObject(stream, 0n, payloads[0]!); await flush(256);
+    expect(seen.at(-1)).toBe(expected);
+  } finally { await f.destroy(); }
+});
