@@ -442,3 +442,52 @@ describe('agreement within the retained evidence epoch', () => {
         expect(d.excessLagUs(10)).toBe(5);
     });
 });
+
+describe('DeliveryLagDetector after a silence', () => {
+    const MS = 1000;
+    /** 30 fps captured from 0 with no lag, until `silentFromMs`. */
+    const steady = (silentFromMs: number) => {
+        const d = new DeliveryLagDetector();
+        for (let ms = 0; ms < silentFromMs; ms += 33) d.record(ms * MS, ms * MS);
+        return d;
+    };
+    /** First time (ms) in the span the detector reports congestion, asked every 5 ms. */
+    const firstReport = (d: DeliveryLagDetector, arrivals: readonly (readonly [captureMs: number, atMs: number])[], untilMs: number) => {
+        let i = 0;
+        for (let now = arrivals[0]![1]; now <= untilMs; now += 5) {
+            while (i < arrivals.length && arrivals[i]![1] <= now) { d.record(arrivals[i]![0] * MS, arrivals[i]![1] * MS); i++; }
+            if (d.isCongested(now * MS)) return now;
+        }
+        return null;
+    };
+    /** Frames captured from 5000 ms, each taking `each` ms on the link once it is back. */
+    const backlog = (resumeMs: number, each: number, count: number) => Array.from({ length: count }, (_, i) => {
+        const capture = 5_000 + i * 33;
+        return [capture, Math.max(capture, resumeMs + i * each)] as const;
+    });
+
+    it.each([600, 750, 950])('a fast link catching up after %i ms is not congestion', ms => {
+        expect(firstReport(steady(5_000), backlog(5_000 + ms, 2, 100), 8_000)).toBeNull();
+    });
+
+    it('a link that stays slow is reported within 150 ms of resuming', () => {
+        expect(firstReport(steady(5_000), backlog(5_750, 45, 100), 8_000)).toBeLessThanOrEqual(5_900);
+    });
+
+    it('a single late arrival is enough when nothing follows it', () => {
+        expect(firstReport(steady(5_000), [[5_000, 5_750]], 6_200)).toBe(5_900);
+    });
+
+    it('a catch-up that stays late is reported after half a second', () => {
+        const at = firstReport(steady(5_000), backlog(5_950, 15, 200), 8_000);
+        expect(at).toBeGreaterThanOrEqual(6_400); expect(at).toBeLessThanOrEqual(6_500);
+    });
+
+    it('waits once per episode, however often delivery pauses', () => {
+        const d = steady(5_000), late = Array.from({ length: 8 }, (_, i) => [5_000 + i * 300, 5_750 + i * 350] as const);
+        const first = firstReport(d, late.slice(0, 2), 6_050)!;
+        expect(first).toBe(5_900);
+        d.record(late[2]![0] * MS, late[2]![1] * MS);
+        expect(d.isCongested(late[2]![1] * MS)).toBe(true);
+    });
+});
