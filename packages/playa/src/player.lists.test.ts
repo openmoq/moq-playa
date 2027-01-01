@@ -30,6 +30,34 @@ function fixture() {
   return { player, internal, adopt, received, updated, seen };
 }
 
+it('reports changed view metadata after ready even before adoption', async () => {
+  const h = fixture(), changed = vi.fn();
+  h.player.on('programschange', changed);
+  const offered = (other?: string) => parseCatalog(JSON.stringify({ version: 1, tracks: [
+    { ...video, lang: 'en' }, { ...video, name: 'high', label: 'View 1', lang: other }, audio,
+  ] }));
+  try {
+    h.updated(expanded());
+    h.received(catalog());
+    expect(changed).not.toHaveBeenCalled();
+    h.updated(offered('en'));
+    const programs = h.player.programs;
+    expect(changed).toHaveBeenCalledExactlyOnceWith({ programs });
+    expect(programs[0]!.views[0]).toMatchObject({ label: 'View 1', labelSource: 'catalog', language: 'en' });
+    h.updated(offered('en')); h.adopt(offered('en'));
+    expect(changed).toHaveBeenCalledOnce();
+    h.updated(offered('fr'));
+    expect(h.player.views[0]).not.toHaveProperty('language');
+    h.updated(offered());
+    expect(h.player.views[0]).not.toHaveProperty('language');
+    expect(changed).toHaveBeenCalledTimes(2);
+    await h.player.destroy();
+    h.updated(catalog());
+    expect(changed).toHaveBeenCalledTimes(2);
+    expect(h.player.programs).toEqual([]);
+  } finally { await h.player.destroy(); }
+});
+
 it('ignores quality and audio switches after reporting a changed list', async () => {
   const h = fixture();
   try {
@@ -60,10 +88,11 @@ it('defers reentrant changes until all ready listeners finish', async () => {
   const h = fixture();
   try {
     h.adopt(catalog());
+    h.player.on('programschange', () => h.seen.push('programs'));
     h.player.on('ready', () => { h.adopt(expanded()); expect(h.seen).toEqual([]); });
     h.player.on('ready', () => { expect(h.seen).toEqual([]); h.seen.push('ready'); });
-    h.received(catalog()); expect(h.seen).toEqual(['ready', 'levels', 'audio']);
-    h.updated(expanded()); expect(h.seen).toEqual(['ready', 'levels', 'audio']);
+    h.received(catalog()); expect(h.seen).toEqual(['ready', 'levels', 'audio', 'programs']);
+    h.updated(expanded()); expect(h.seen).toEqual(['ready', 'levels', 'audio', 'programs']);
   } finally { await h.player.destroy(); }
 });
 

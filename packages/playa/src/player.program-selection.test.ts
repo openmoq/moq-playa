@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CatalogState } from '@openmoq/msf';
 import type { MediaSelectionOptions, MediaSelectionSnapshot, MoqtPlayer, PlayerEventMap, TypedEmitter } from '@openmoq/player';
 import { Player } from './player.js';
+import type { Program, View } from './types.js';
 
 function element() {
   return { style: {}, hidden: false, muted: false, volume: 1, playsInline: false,
@@ -131,6 +132,21 @@ describe('facade selection notification ownership', () => {
   const nextState = () => { const video = { name: 'main', namespaceFields: ['next', 'program'] };
     return { ...selected, revision: 2, scope: { kind: 'render-group' as const, renderGroup: 2 }, video, videoAlternatives: [video] }; };
 
+  it('marks both fallback labels as generated and lets an app rearrange its own copy', async () => {
+    const f = fixture();
+    try {
+      const programs = f.player.programs as Program[], ids = programs.map(p => p.id);
+      expect(programs[0]!.views.map(v => [v.label, v.labelSource])).toEqual([
+        ['View 1', 'generated'], ['other', 'generated'],
+      ]);
+      programs.reverse(); Object.assign(programs[0]!, { label: 'mine' });
+      (programs[1]!.views as View[]).reverse();
+      expect(f.player.programs.map(p => p.id)).toEqual(ids);
+      expect(f.player.programs.map(p => p.label)).not.toContain('mine');
+      expect(f.player.programs[0]!.views.map(v => v.label)).toEqual(['View 1', 'other']);
+    } finally { await f.player.destroy(); }
+  });
+
   it('adopts another program directly on its non-default view', async () => {
     const f = fixture(), select = vi.spyOn(f.engine, 'selectMedia').mockResolvedValue();
     try {
@@ -257,6 +273,9 @@ describe('facade selection notification ownership', () => {
       Object.assign(view.levels[0]!.namespace!, { 0: 'changed' }); Reflect.set(view.levels[0]!, 'trackName', 'changed');
       await f.player.selectView(id);
       expect(select).toHaveBeenLastCalledWith({ renderGroup: 0, videoTrack: { name: 'other', namespace: ['other','view'] } }, undefined);
+
+      expect(f.player.programs[0]!.views[1]!.id).toBe(id);
+      expect(f.player.programs[0]!.views[1]!.levels[0]!.namespace).toEqual(['other', 'view']);
       const sent = select.mock.calls[0]![0];
       Object.assign(sent.videoTrack!.namespace!, { 0: 'engine mutation' });
       await f.player.selectView(id);

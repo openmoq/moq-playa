@@ -1,6 +1,6 @@
 import { identityKey } from '@openmoq/msf';
 import type { CatalogSelection, MediaSelectionSnapshot, SelectableTrack, SelectionConfig } from '@openmoq/player';
-import type { Program } from './types.js';
+import type { Program, View } from './types.js';
 import { mapAudioTracks, mapLevels } from './level-mapper.js';
 
 /** Presentation of the model's scopes and sets; no new grouping or eligibility policy. */
@@ -28,7 +28,7 @@ export function programMenu(model: CatalogSelection, selection: MediaSelectionSn
       && (selection.scope.kind !== 'render-group' || scope.id.kind !== 'render-group'
         || selection.scope.renderGroup === scope.id.renderGroup);
     if (selectedScope) currentProgram = id;
-    const views = scope.video.map(set => {
+    const views = scope.video.map((set): View => {
       const singleton = set.id.kind === 'singleton' ? set.tracks[0] : undefined;
       if (set.id.kind === 'singleton' && singleton === undefined) throw new Error('A singleton view must contain a track');
       const viewId = JSON.stringify([scopeParts, set.id.kind, set.id.kind === 'declared' ? set.id.altGroup
@@ -43,10 +43,13 @@ export function programMenu(model: CatalogSelection, selection: MediaSelectionSn
         identityKey(member.id.namespaceFields, member.id.name) === identityKey(selection.video!.namespaceFields, selection.video!.name))) {
         currentView = viewId;
       }
+      const label = set.tracks.find(member => member.label !== undefined)?.label;
+      const language = set.tracks[0]?.lang;
       return {
         id: viewId,
-        label: set.tracks.find(member => member.label !== undefined)?.label
-          ?? (set.id.kind === 'declared' ? `View ${set.id.altGroup}` : singleton!.id.name),
+        labelSource: label === undefined ? 'generated' : 'catalog',
+        ...(language !== undefined && set.tracks.every(member => member.lang === language) ? { language } : {}),
+        label: label ?? (set.id.kind === 'declared' ? `View ${set.id.altGroup}` : singleton!.id.name),
         ...(set.id.kind === 'declared' ? { altGroup: set.id.altGroup } : {}),
         levels: mapLevels({ version: 1, tracks: set.tracks.map(project) }),
       };

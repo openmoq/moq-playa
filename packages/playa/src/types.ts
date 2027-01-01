@@ -160,6 +160,10 @@ export interface AudioTrack {
 export interface View {
   readonly id: string;
   readonly label: string;
+  /** Track names and numbered fallback labels are generated. Omission means the source is unknown. */
+  readonly labelSource?: 'catalog' | 'generated';
+  /** Present only when every track declares the same language tag. */
+  readonly language?: string;
   /** Absent for a singleton; zero is a valid declared group. */
   readonly altGroup?: number;
   readonly levels: readonly Level[];

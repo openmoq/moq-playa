@@ -43,6 +43,8 @@ export interface PlayerEventMap {
   'levelsloaded': LevelsloadedEvent;
   /** Ordered quality list contents changed after ready. */
   'levelschange': LevelschangeEvent;
+  /** Ordered program, view or track contents changed after ready. */
+  'programschange': { readonly programs: readonly Program[] };
   /** Ordered audio list contents changed after ready. */
   'audiotrackschange': AudiotrackschangeEvent;
   /** Quality level switched (ABR or manual). */

@@ -354,6 +354,15 @@ automatic recovery.
 
 ### Video Views
 
+Read `player.programs` at `ready`, and listen for `programschange` with
+`{ programs }` for later changes, including updates to inactive programs. A
+selection alone does not fire it. Each read returns a new list, so match entries
+by `id`.
+
+A view has `language` only when all its tracks declare the same tag.
+`labelSource` is `'catalog'` for a track label and `'generated'` for a
+numbered view or a fallback track name.
+
 A catalog can carry separate video views, such as landscape and portrait, in
 different `altGroup`s. Set `videoAltGroup` on `Player` or `MoqtPlayer` to choose
 one at tune-in. Group `0` is valid; an unknown group fails rather than falling

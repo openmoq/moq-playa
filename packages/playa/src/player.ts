@@ -170,6 +170,7 @@ export class Player {
   // Keep ready readback stable while reentrant selections commit their final value.
   private readyLiveness: boolean | undefined;
   private reportedLiveness: boolean | undefined;
+  private reportedPrograms = '';
   private reportedLevels = '';
   private reportedAudioTracks = '';
   private liveTracks = new Map<string, CatalogTrack>();
@@ -1098,6 +1099,12 @@ export class Player {
       this.reportedAudioTracks = audioTracks;
       this.emitter.emit('audiotrackschange', { audioTracks: this._audioTracks });
     }
+    if (this.presentationRetired) return;
+    const { programs } = this.programChoices(), key = JSON.stringify(programs);
+    if (key !== this.reportedPrograms) {
+      this.reportedPrograms = key;
+      this.emitter.emit('programschange', { programs });
+    }
   }
 
   private updateLiveness(video: CatalogTrack | undefined, audio: CatalogTrack | undefined, selection?: MediaSelectionSnapshot): void {
@@ -1136,6 +1143,7 @@ export class Player {
 
   private emitCatalogReady(): void {
     if (this.presentationRetired || this._isLive === undefined) return;
+    this.reportedPrograms = JSON.stringify(this.programs);
     this.reportedLevels = this.levelsKey();
     this.reportedAudioTracks = this.audioTracksKey();
     this.readyLiveness = this.reportedLiveness = this._isLive;
@@ -1241,6 +1249,8 @@ export class Player {
       this.latestCatalog = e.catalog;
       if (this.adoptedSelection?.video || this.adoptedSelection?.audio) {
         this.applySelection(this.adoptedSelection, e.catalog, false);
+      } else {
+        this.emitListChanges();
       }
       this.syncClock();
     });
