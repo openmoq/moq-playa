@@ -15,6 +15,10 @@
  * the discarded interval cannot affect either window. Sustained overload can
  * therefore keep the detector unavailable. Callers decide how to use evidence.
  *
+ * After a silence, a short dropout on a fast link and a link that slowed down
+ * look the same at first: both deliver late. They part at once, since the fast
+ * link catches up much faster than real time, so a verdict waits briefly.
+ *
  * @module
  */
 
@@ -32,6 +36,15 @@ export interface DeliveryLagConfig {
 const BUCKET_US = 1_000_000;
 const MAX_SAMPLES = 4096;
 const MAX_BUCKETS = 64;
+/** No arrival for this long (µs) is a silence. */
+const SILENCE_US = 200_000;
+/** After one, wait at most this long (µs) while lag falls quickly... */
+const CATCH_UP_US = 500_000;
+/** ...and this long (µs), or for this many arrivals, to see whether it does. */
+const JUDGE_US = 150_000;
+const JUDGE_ARRIVALS = 3;
+/** Lag falling by at least this much per unit of time is catching up. */
+const CATCH_UP_RATE = 0.5;
 
 function finite(value: number): number {
     if (!Number.isFinite(value)) throw new RangeError('Delivery lag values and arithmetic must be finite');
@@ -54,6 +67,12 @@ export class DeliveryLagDetector {
     private buckets: { startUs: number; minLagUs: number }[] = [];
     private latestCaptureUs: number | null = null;
     private lastClockUs: number | null = null;
+    private lastArrivalUs: number | null = null;
+    /**
+     * The late arrival that ended a silence, and the window minimum before it.
+     * Kept until the excess clears, so one episode waits only once.
+     */
+    private resumed: { readonly atUs: number; readonly lagUs: number; readonly previousUs: number | null; arrivals: number; latestLagUs: number; latestUs: number } | null = null;
     /** Latest observation refused when an evidence epoch exceeded capacity. */
     private refusedThroughUs: number | null = null;
 
@@ -97,6 +116,12 @@ export class DeliveryLagDetector {
         }
 
         this.latestCaptureUs = this.latestCaptureUs === null ? captureUs : Math.max(this.latestCaptureUs, captureUs);
+        const silent = this.lastArrivalUs !== null && arrivalUs - this.lastArrivalUs >= SILENCE_US;
+        this.lastArrivalUs = arrivalUs;
+        if (this.resumed) { this.resumed.arrivals++; this.resumed.latestLagUs = lagUs; this.resumed.latestUs = arrivalUs; }
+        else if (silent && lagUs - this.baseUs() > this.excessThresholdUs) {
+            this.resumed = { atUs: arrivalUs, lagUs, previousUs: this.windowMin(keepFrom, arrivalUs - this.windowUs), arrivals: 1, latestLagUs: lagUs, latestUs: arrivalUs };
+        }
         this.samples.push({ arrivalUs, lagUs });
         if (newBucket) this.buckets.push({ startUs: bucketStart, minLagUs: lagUs });
         else last!.minLagUs = Math.min(last!.minLagUs, lagUs);
@@ -112,8 +137,24 @@ export class DeliveryLagDetector {
 
     /** A rising excess above threshold. False also includes unknown evidence. */
     isCongested(nowUs: number): boolean {
-        const { excess, rising } = this.query(nowUs);
-        return excess !== null && excess > this.excessThresholdUs && rising;
+        const { excess, rising, recent } = this.query(nowUs);
+        if (excess === null) return false;
+        if (excess <= this.excessThresholdUs) { this.resumed = null; return false; }
+        const resumed = this.resumed;
+        if (!resumed) return rising;
+        if (this.mayBeCatchingUp(resumed, nowUs)) return false;
+        // The wait can outlast the earlier samples the rise is measured from.
+        return rising || (resumed.previousUs !== null && recent! > resumed.previousUs && nowUs - resumed.atUs <= this.windowUs);
+    }
+
+    private mayBeCatchingUp(resumed: NonNullable<DeliveryLagDetector['resumed']>, nowUs: number): boolean {
+        const waitedUs = nowUs - resumed.atUs, fellUs = resumed.lagUs - resumed.latestLagUs;
+        if (fellUs > 0 && fellUs >= CATCH_UP_RATE * (resumed.latestUs - resumed.atUs)) return waitedUs < CATCH_UP_US;
+        return waitedUs < JUDGE_US && resumed.arrivals < JUDGE_ARRIVALS;
+    }
+
+    private baseUs(): number {
+        return this.buckets.reduce((base, bucket) => Math.min(base, bucket.minLagUs), Infinity);
     }
 
     /** Release all evidence and begin a new receiver-clock epoch. */
@@ -123,7 +164,7 @@ export class DeliveryLagDetector {
         this.refusedThroughUs = null;
     }
 
-    private query(nowUs: number): { excess: number | null; rising: boolean } {
+    private query(nowUs: number): { excess: number | null; rising: boolean; recent: number | null } {
         this.validateClock(nowUs);
         const recentFrom = finite(nowUs - this.windowUs);
         const keepFrom = finite(nowUs - this.retentionUs);
@@ -134,9 +175,7 @@ export class DeliveryLagDetector {
         const previous = this.windowMin(keepFrom, recentFrom);
         let excess: number | null = null;
         if (!unavailable && recent !== null && this.buckets.length > 0) {
-            let base = this.buckets[0]!.minLagUs;
-            for (const bucket of this.buckets) base = Math.min(base, bucket.minLagUs);
-            excess = finite(recent - base);
+            excess = finite(recent - this.baseUs());
         }
 
         // All admission/arithmetic checks precede mutation, including query time.
@@ -145,7 +184,7 @@ export class DeliveryLagDetector {
         this.expireSamples(keepFrom);
         // Retain partial buckets on queries with recent observations.
         if (recent === null) this.expireBuckets(baseFrom);
-        return { excess, rising: recent !== null && previous !== null && recent > previous };
+        return { excess, rising: recent !== null && previous !== null && recent > previous, recent };
     }
 
     private validateClock(nowUs: number): void {
@@ -159,6 +198,8 @@ export class DeliveryLagDetector {
         this.samples = [];
         this.buckets = [];
         this.latestCaptureUs = null;
+        this.lastArrivalUs = null;
+        this.resumed = null;
     }
 
     private expireRefusal(keepFrom: number): void {
