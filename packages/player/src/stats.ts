@@ -249,6 +249,13 @@ export interface PlayerStats {
    * ongoing episode, and contributes once.
    */
   readonly totalStallDurationMs: number;
+  /**
+   * Elapsed time of the counted stall still in progress, in milliseconds; 0 when
+   * none is. It is measured at read time from the stall's onset, and is not part
+   * of {@link totalStallDurationMs} until the stall completes. A stall that never
+   * recovers otherwise shows only in {@link stallCount}.
+   */
+  readonly currentStallDurationMs: number;
   /** Number of decode errors. */
   readonly decodeErrorCount: number;
   /** Number of pipeline recoveries and player recovery actions, each counted once:
@@ -755,6 +762,8 @@ export class StatsAccumulator {
       gapJumpCount: this._gapJumpCount,
       locmafObjectsRejected: this._locmafObjectsRejected,
       totalStallDurationMs: this._totalStallDurationMs,
+      // Measured by the player, which overlays it at read time.
+      currentStallDurationMs: 0,
       decodeErrorCount: this._decodeErrorCount,
       recoveryActionCount: this._recoveryActionCount,
 

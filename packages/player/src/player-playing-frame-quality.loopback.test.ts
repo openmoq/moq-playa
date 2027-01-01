@@ -421,11 +421,14 @@ it.each(['draw', 'pause', 'refused'] as const)('settles an open seek stall at qu
   f.player.on('stall', stalled); f.player.on('stall_recovered', recovered);
   try {
     video.renderer.onStall?.(700);
+    const elapsed = () => f.player.stats.currentStallDurationMs;
+    expect(elapsed()).toBe(700);
     const operation = f.player.selectVideoTrack({ name: 'alternate-video', namespace: ns }).then(() => 'ok', () => 'failed');
     await flush(512);
     const target = f.outputs[1]!;
     target.renderer.onStall?.(600);
     expect(stalled).toHaveBeenCalledExactlyOnceWith({ type: 'stall', durationMs: 700 });
+    expect(elapsed()).toBeGreaterThanOrEqual(700);
     if (outcome === 'refused') {
       await f.server.rejectFetch(f.fetchIds.at(-1)!, 3n, 'unavailable'); await flush(512);
       expect(await operation).toBe('failed');
@@ -439,8 +442,11 @@ it.each(['draw', 'pause', 'refused'] as const)('settles an open seek stall at qu
       expect(stalled).toHaveBeenCalledOnce();
       expect(recovered).not.toHaveBeenCalled();
       expect(f.player.stats.totalStallDurationMs).toBe(0);
+      // The new rendition is adopted, but the old picture is still frozen on screen.
+      expect(elapsed()).toBeGreaterThanOrEqual(700);
       if (outcome === 'pause') {
         f.player.pause(); await flush(512);
+        expect(elapsed()).toBe(0);
         expect(await operation).toBe('failed');
         target.renderer.onStallRecovered?.(900);
         expect(recovered).not.toHaveBeenCalled();
@@ -453,7 +459,7 @@ it.each(['draw', 'pause', 'refused'] as const)('settles an open seek stall at qu
       target.renderer.onStallRecovered?.(901);
     }
     expect(recovered).toHaveBeenCalledExactlyOnceWith({ type: 'stall_recovered', durationMs: 900 });
-    expect(f.player.stats).toMatchObject({ stallCount: 1, totalStallDurationMs: 900 });
+    expect(f.player.stats).toMatchObject({ stallCount: 1, totalStallDurationMs: 900, currentStallDurationMs: 0 });
     if (outcome === 'draw') {
       target.renderer.onStall?.(600); target.renderer.onStallRecovered?.(750);
       expect(recovered).toHaveBeenCalledTimes(2);

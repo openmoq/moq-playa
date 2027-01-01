@@ -103,7 +103,7 @@ export interface AudioContextStats extends PlayerStatsBase, NonNullable<PlayerDi
   readonly type: 'audio-context';
 }
 type PlaybackMembers = Pick<PlayerStats, 'timeToFirstFrameMs' | 'qualitySwitchCount' | 'qualitySwitchCountByDirection'
-  | 'qualitySwitchCountByReason' | 'qualitySwitchCountByReasonOverflow' | 'seeksStarted' | 'seeksLanded' | 'seeksFailed' | 'stallCount' | 'totalStallDurationMs'
+  | 'qualitySwitchCountByReason' | 'qualitySwitchCountByReasonOverflow' | 'seeksStarted' | 'seeksLanded' | 'seeksFailed' | 'stallCount' | 'totalStallDurationMs' | 'currentStallDurationMs'
   | 'gapCount' | 'gapJumpCount' | 'recoveryActionCount' | 'decodeErrorCount' | 'reconnectCount' | 'videoBufferDepth'
   | 'captureTimestampAgeMs' | 'avSkewMs' | 'avSkewEwmaMs'>;
 /** @experimental Player-owned counters and measured gauges, under their existing names and units.
@@ -144,7 +144,7 @@ function read(connection: MoqtConnection): SessionReceiveStats | undefined {
 type SubscriptionIdentity = Pick<PlayerDiagnosticSubscription, 'namespace' | 'name'> & { readonly mediaType?: string };
 const sources = new WeakMap<PlayerDiagnosticSource, PlayerStatsSource>();
 const playbackKeys = ['timeToFirstFrameMs', 'qualitySwitchCount', 'qualitySwitchCountByDirection', 'qualitySwitchCountByReason', 'qualitySwitchCountByReasonOverflow',
-  'seeksStarted', 'seeksLanded', 'seeksFailed', 'stallCount', 'totalStallDurationMs',
+  'seeksStarted', 'seeksLanded', 'seeksFailed', 'stallCount', 'totalStallDurationMs', 'currentStallDurationMs',
   'recoveryActionCount', 'decodeErrorCount', 'reconnectCount', 'captureTimestampAgeMs', 'avSkewMs', 'avSkewEwmaMs'] as const;
 function present<T extends object>(value: T): Offered<T> {
   return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== null && v !== undefined)) as Offered<T>;

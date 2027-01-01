@@ -381,6 +381,15 @@ export class LocSeekPlayback {
     return this.adopted && this.playing && !this.changingPlayback && !this.frozen && !this.videoDisplaced && this.current();
   }
 
+  /**
+   * Milliseconds since the picture on screen stalled, or null. A quality change
+   * hands the onset to its replacement, so it lasts until a new picture shows.
+   */
+  get stallElapsedMs(): number | null {
+    const onsetMs = this.current() ? (this.activeVideo ?? this).stallOnsetMs : null;
+    return onsetMs === null ? null : Math.max(0, this.options.clock.now() / 1000 - onsetMs);
+  }
+
   private completeStall(durationMs: number, countDuration: boolean): void {
     if (!this.ownsStall() || !countDuration || this.stallOnsetMs === null) return;
     this.stallOnsetMs = null;
