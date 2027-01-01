@@ -720,7 +720,10 @@ describe.each([18, 22] as const)('throwing recovery d%s', draft => {
 });
 
 describe.each([18, 22] as const)('gap recovery ownership, draft %s', draft => {
-  it('refuses recovery inside a hole while a video switch is pending at the bound', async () => {
+  // A switch still preparing has committed nothing, so it yields to the hole's
+  // recovery. It is reported as failed only after the jump, so a listener
+  // cannot start another switch first.
+  it('retires a manual switch still preparing at the bound, recovers, then reports the switch failed', async () => {
     const f = await fixture(draft, { controlledClock: true });
     try {
       const fatal = await enterSharedHole(f);
@@ -735,14 +738,19 @@ describe.each([18, 22] as const)('gap recovery ownership, draft %s', draft => {
         atBound = f.events.slice();
         report(error);
       };
+      const seeksAtFailure: number[] = [];
+      f.player.on('quality_switch_failed', () => { seeksAtFailure.push(f.video.seekCount); });
       await sit(f, 2_000);
-      expect(atBound ?? f.events).toEqual([expect.stringMatching(/^quality_switching@/)]);
-      expect(f.video.seekCount).toBe(0);
-      expect(fatal).toEqual([4356]);
+      expect(atBound).toEqual([expect.stringMatching(/^quality_switching@/)]);
+      expect(f.video.seekCount).toBe(1);
+      expect(seeksAtFailure).toEqual([1]);
+      expect(f.events.filter(e => e.startsWith('quality_switch'))).toEqual([
+        expect.stringMatching(/^quality_switching@/), expect.stringMatching(/^quality_switch_failed@/)]);
+      expect(fatal).toEqual([]);
     } finally { await f.destroy(); }
   });
 
-  it('does not cross while a video switch is pending at the bound', async () => {
+  it('crosses an edge hole after a switch still staging yields at the bound', async () => {
     const f = await fixture(draft, { controlledClock: true });
     try {
       const n = await playOldPartial(f);
@@ -755,7 +763,40 @@ describe.each([18, 22] as const)('gap recovery ownership, draft %s', draft => {
       expect(f.requests.at(-1)?.name).toBe('nextVideo');
       await sit(f, 2_000);
       expect(f.events.some(e => e.startsWith('quality_switched'))).toBe(false);
-      expect(f.video.seekCount).toBe(0); expect(f.fatal).toHaveLength(1);
+      expect(f.events.some(e => e.startsWith('quality_switch_failed'))).toBe(true);
+      expect(f.video.seekCount).toBe(1); expect(f.fatal).toHaveLength(0);
+    } finally { await f.destroy(); }
+  });
+
+  it('CONTROL: a switch past staging at the bound keeps the hole fatal and is not reported', async () => {
+    const f = await fixture(draft, { controlledClock: true });
+    try {
+      const fatal = await enterSharedHole(f);
+      await sit(f, 9_000);
+      void f.player.selectVideoTrack('nextVideo').catch(() => {});
+      await settle();
+      const internal = f.player as unknown as { pendingVideoSwitch: { phase: string } | null };
+      expect(internal.pendingVideoSwitch?.phase).toMatch(/^(preparing|staging)$/);
+      internal.pendingVideoSwitch!.phase = 'committing';
+      await sit(f, 2_000);
+      expect(f.video.seekCount).toBe(0);
+      expect(f.events.some(e => e.startsWith('quality_switch_failed'))).toBe(false);
+      expect(fatal).toEqual([4356]);
+    } finally { await f.destroy(); }
+  });
+
+  it('CONTROL: a switch still preparing stays retired without a report when recovery is refused', async () => {
+    const f = await fixture(draft, { controlledClock: true });
+    try {
+      const fatal = await enterSharedHole(f);
+      await sit(f, 9_000);
+      void f.player.selectVideoTrack('nextVideo').catch(() => {});
+      await settle();
+      f.adapter.tryRecoverBufferedGap = () => false;
+      await sit(f, 2_000);
+      expect(f.video.seekCount).toBe(0);
+      expect(f.events.some(e => e.startsWith('quality_switch_failed'))).toBe(false);
+      expect(fatal).toEqual([4356]);
     } finally { await f.destroy(); }
   });
 
